@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+dist/
+build/
+*.tar.gz
+*.zip
+.DS_Store
+config.toml
+shortcuts.json

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=DynaIS
+Comment=Universal Dynamic Island & Control Center
+Exec=dynais
+Icon=preferences-system-windows
+Terminal=false
+NoDisplay=true
+Type=Application
+Categories=Utility;
+StartupWMClass=dynais

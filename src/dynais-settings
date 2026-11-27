@@ -1,0 +1,1818 @@
+#!/usr/bin/env python3
+"""
+DynaIS Dynamic Island — Responsive Material 3 Grafiksel Özelleştirme Arayüzü
+- 40 lisanssız açık kaynak saat fontu + Orijinal varsayılan font
+- 40 dil desteği (canlı arayüz değişimi)
+- Ayarları ve kısayolları yedekleme / geri yükleme sistemi
+- GitHub Releases üzerinden sürüm denetleme ve otomatik yedekli güncelleme sistemi
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+# Normal xdg-shell window with native window decorations
+os.environ.pop("QT_WAYLAND_SHELL_INTEGRATION", None)
+
+_DYNAIS_SHARE = Path.home() / ".local" / "share" / "dynais"
+if str(_DYNAIS_SHARE) not in sys.path:
+    sys.path.insert(0, str(_DYNAIS_SHARE))
+
+from dynais_core import (
+    APP_VERSION,
+    CLOCK_FONTS,
+    CLOCK_FONT_MAP,
+    DEFAULT_GITHUB_REPO,
+    check_github_update,
+    create_quick_backup,
+    ensure_clock_font_cached,
+    export_backup_to_file,
+    get_latest_quick_backup_path,
+    import_backup_from_file,
+    install_github_update,
+    sanitize_toml_str,
+)
+from dynais_i18n import LANGUAGES, get_translations
+
+from PySide6.QtCore import Property, QEasingCurve, QPropertyAnimation, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFontDatabase, QIcon, QPainter, QPen
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QColorDialog,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSlider,
+    QSpinBox,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+CONFIG_DIR = Path.home() / ".config" / "dynais"
+CONFIG_TOML = CONFIG_DIR / "config.toml"
+STYLE_CSS = CONFIG_DIR / "style.css"
+SHORTCUTS_JSON = CONFIG_DIR / "shortcuts.json"
+DYNAIS_CTL = Path.home() / ".local" / "bin" / "dynais-ctl"
+
+DEFAULT_CONFIG = {
+    "margin_top": 6,
+    "idle_mode": "pill",
+    "idle_width": 92,
+    "idle_height": 24,
+    "search_width": 260,
+    "scale_pct": 100,
+    "clock_24h": True,
+    "show_shortcut_labels": True,
+    "bt_hide_unnamed": False,
+    "power_lock": True,
+    "power_suspend": True,
+    "power_logout": True,
+    "power_reboot": True,
+    "power_poweroff": True,
+    "show_osd": True,
+    "hide_in_fullscreen": True,
+    "show_cpu": True,
+    "show_ram": True,
+    "show_battery": True,
+    "anim_duration_ms": 220,
+    "media_effect": "aurora",
+    "media_collapse_ms": 2800,
+    "slider_timeout_ms": 1400,
+    "notification_timeout_ms": 3200,
+    "hover_expand": True,
+    "reduce_motion": False,
+    "visualizer_bars": 14,
+    "monitor_follow": "focused",
+    "bg_color": "#0d0e13",
+    "bg_opacity": 0.95,
+    "accent_color": "#89b4fa",
+    "text_color": "#f8fafc",
+    "font_size": 11,
+    "clock_font": "original",
+    "language": "tr",
+    "github_repo": DEFAULT_GITHUB_REPO,
+}
+
+DEFAULT_SHORTCUTS = [
+    {"name": "Chrome", "icon": "google-chrome", "cmd": "google-chrome-stable"},
+    {"name": "Dosyalar", "icon": "system-file-manager", "cmd": "dolphin"},
+    {"name": "Terminal", "icon": "utilities-terminal", "cmd": "konsole"},
+    {"name": "Discord", "icon": "discord", "cmd": "discord"},
+    {"name": "Steam", "icon": "steam", "cmd": "steam"},
+]
+
+
+def load_shortcuts() -> list[dict]:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if not SHORTCUTS_JSON.exists():
+        save_shortcuts(DEFAULT_SHORTCUTS)
+        return [dict(x) for x in DEFAULT_SHORTCUTS]
+    try:
+        data = json.loads(SHORTCUTS_JSON.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [
+                {
+                    "name": str(item.get("name", "Uygulama")),
+                    "icon": str(item.get("icon", "application-x-executable")),
+                    "cmd": str(item.get("cmd", "")),
+                }
+                for item in data
+                if isinstance(item, dict) and item.get("cmd")
+            ]
+    except Exception:
+        pass
+    return [dict(x) for x in DEFAULT_SHORTCUTS]
+
+
+def save_shortcuts(shortcuts: list[dict]) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    SHORTCUTS_JSON.write_text(
+        json.dumps(shortcuts, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def scan_installed_desktop_apps() -> list[dict]:
+    apps = []
+    seen = set()
+    dirs = [
+        Path.home() / ".local" / "share" / "applications",
+        Path("/usr/share/applications"),
+    ]
+
+    for d in dirs:
+        if not d.exists():
+            continue
+        for f in sorted(d.glob("*.desktop")):
+            try:
+                content = f.read_text(encoding="utf-8", errors="ignore")
+                if "NoDisplay=true" in content or "Hidden=true" in content:
+                    continue
+                name_m = re.search(r"^Name=(.+)$", content, re.M)
+                exec_m = re.search(r"^Exec=(.+)$", content, re.M)
+                icon_m = re.search(r"^Icon=(.+)$", content, re.M)
+                if not name_m or not exec_m:
+                    continue
+                name = name_m.group(1).strip()
+                cmd = re.sub(r"\s+%[fFuUdDnNickvm]", "", exec_m.group(1).strip()).strip()
+                icon = icon_m.group(1).strip() if icon_m else "application-x-executable"
+                if not name or not cmd or name.lower() in seen:
+                    continue
+                seen.add(name.lower())
+                apps.append({"name": name, "icon": icon, "cmd": cmd})
+            except Exception:
+                continue
+
+    apps.sort(key=lambda x: x["name"].lower())
+    return apps
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if not CONFIG_TOML.exists():
+        return cfg
+    try:
+        text = CONFIG_TOML.read_text(encoding="utf-8")
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = [p.strip() for p in line.split("=", 1)]
+            v_clean = v.strip('"').strip("'")
+            if k in (
+                "margin_top",
+                "idle_width",
+                "idle_height",
+                "search_width",
+                "scale_pct",
+                "anim_duration_ms",
+                "media_collapse_ms",
+                "slider_timeout_ms",
+                "notification_timeout_ms",
+                "visualizer_bars",
+                "font_size",
+            ):
+                try:
+                    cfg[k] = int(v_clean)
+                except ValueError:
+                    pass
+            elif k in (
+                "clock_24h",
+                "show_shortcut_labels",
+                "bt_hide_unnamed",
+                "power_lock",
+                "power_suspend",
+                "power_logout",
+                "power_reboot",
+                "power_poweroff",
+                "hover_expand",
+                "reduce_motion",
+                "show_osd",
+                "hide_in_fullscreen",
+                "show_cpu",
+                "show_ram",
+                "show_battery",
+            ):
+                cfg[k] = v_clean.lower() == "true"
+            elif k in (
+                "idle_mode",
+                "monitor_follow",
+                "bg_color",
+                "accent_color",
+                "text_color",
+                "media_effect",
+                "clock_font",
+                "language",
+                "github_repo",
+            ):
+                cfg[k] = sanitize_toml_str(v_clean)
+            elif k == "bg_opacity":
+                try:
+                    cfg[k] = float(v_clean)
+                except ValueError:
+                    pass
+    except Exception:
+        pass
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "# DynaIS Dynamic Island Configuration",
+        f"margin_top = {int(cfg['margin_top'])}",
+        f'idle_mode = "{sanitize_toml_str(cfg["idle_mode"], 16)}"',
+        f"idle_width = {int(cfg['idle_width'])}",
+        f"idle_height = {int(cfg['idle_height'])}",
+        f"search_width = {int(cfg.get('search_width', 260))}",
+        f"scale_pct = {int(cfg['scale_pct'])}",
+        f"clock_24h = {'true' if cfg.get('clock_24h', True) else 'false'}",
+        f"show_shortcut_labels = {'true' if cfg.get('show_shortcut_labels', True) else 'false'}",
+        f"bt_hide_unnamed = {'true' if cfg.get('bt_hide_unnamed', False) else 'false'}",
+        f"power_lock = {'true' if cfg.get('power_lock', True) else 'false'}",
+        f"power_suspend = {'true' if cfg.get('power_suspend', True) else 'false'}",
+        f"power_logout = {'true' if cfg.get('power_logout', True) else 'false'}",
+        f"power_reboot = {'true' if cfg.get('power_reboot', True) else 'false'}",
+        f"power_poweroff = {'true' if cfg.get('power_poweroff', True) else 'false'}",
+        f"show_osd = {'true' if cfg['show_osd'] else 'false'}",
+        f"hide_in_fullscreen = {'true' if cfg.get('hide_in_fullscreen', True) else 'false'}",
+        f"show_cpu = {'true' if cfg.get('show_cpu', True) else 'false'}",
+        f"show_ram = {'true' if cfg.get('show_ram', True) else 'false'}",
+        f"show_battery = {'true' if cfg.get('show_battery', True) else 'false'}",
+        f"anim_duration_ms = {int(cfg.get('anim_duration_ms', 220))}",
+        f'media_effect = "{sanitize_toml_str(cfg.get("media_effect", "aurora"), 24)}"',
+        f"media_collapse_ms = {int(cfg['media_collapse_ms'])}",
+        f"slider_timeout_ms = {int(cfg['slider_timeout_ms'])}",
+        f"notification_timeout_ms = {int(cfg['notification_timeout_ms'])}",
+        f"hover_expand = {'true' if cfg['hover_expand'] else 'false'}",
+        f"reduce_motion = {'true' if cfg['reduce_motion'] else 'false'}",
+        f"visualizer_bars = {int(cfg['visualizer_bars'])}",
+        f'monitor_follow = "{sanitize_toml_str(cfg.get("monitor_follow", "focused"), 24)}"',
+        f'bg_color = "{sanitize_toml_str(cfg["bg_color"], 16)}"',
+        f"bg_opacity = {float(cfg['bg_opacity']):.2f}",
+        f'accent_color = "{sanitize_toml_str(cfg["accent_color"], 16)}"',
+        f'text_color = "{sanitize_toml_str(cfg["text_color"], 16)}"',
+        f"font_size = {int(cfg['font_size'])}",
+        f'clock_font = "{sanitize_toml_str(cfg.get("clock_font", "original"), 40)}"',
+        f'language = "{sanitize_toml_str(cfg.get("language", "tr"), 12)}"',
+        f'github_repo = "{sanitize_toml_str(cfg.get("github_repo", ""), 128)}"',
+        "",
+    ]
+    CONFIG_TOML.write_text("\n".join(lines), encoding="utf-8")
+
+
+def make_m3_card(title: str, subtitle: str = "") -> tuple[QFrame, QVBoxLayout]:
+    card = QFrame()
+    card.setObjectName("m3Card")
+    card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+    vbox = QVBoxLayout(card)
+    vbox.setContentsMargins(16, 14, 16, 14)
+    vbox.setSpacing(10)
+
+    header_box = QVBoxLayout()
+    header_box.setSpacing(2)
+    lbl_title = QLabel(title)
+    lbl_title.setObjectName("m3CardTitle")
+    lbl_title.setWordWrap(True)
+    header_box.addWidget(lbl_title)
+
+    if subtitle:
+        lbl_sub = QLabel(subtitle)
+        lbl_sub.setObjectName("m3CardSubtitle")
+        lbl_sub.setWordWrap(True)
+        header_box.addWidget(lbl_sub)
+
+    vbox.addLayout(header_box)
+    return card, vbox
+
+
+def make_slider_block(title: str, min_v: int, max_v: int, cur_v: int, fmt_fn, on_change) -> tuple[QFrame, QSlider, QLabel]:
+    container = QFrame()
+    container.setObjectName("settingRow")
+    container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+    vbox = QVBoxLayout(container)
+    vbox.setContentsMargins(12, 8, 12, 8)
+    vbox.setSpacing(4)
+
+    top_row = QHBoxLayout()
+    lbl_title = QLabel(title)
+    lbl_title.setWordWrap(True)
+    lbl_title.setContentsMargins(5, 0, 0, 0)
+    lbl_title.setStyleSheet("font-weight: 600; color: #E2E2E9;")
+
+    lbl_val = QLabel(fmt_fn(cur_v))
+    lbl_val.setObjectName("valueBadge")
+    lbl_val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+    top_row.addWidget(lbl_title, 1)
+    top_row.addWidget(lbl_val)
+    vbox.addLayout(top_row)
+
+    slider = QSlider(Qt.Horizontal)
+    slider.setRange(min_v, max_v)
+    slider.setValue(cur_v)
+    slider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    slider.valueChanged.connect(on_change)
+    vbox.addWidget(slider)
+
+    return container, slider, lbl_val
+
+
+class M3Switch(QWidget):
+    """Material 3 animated toggle switch: circular ring slides left when off, slides right when on."""
+
+    toggled = Signal(bool)
+
+    def __init__(self, checked: bool = False, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(52, 28)
+        self.setCursor(Qt.PointingHandCursor)
+        self._checked = bool(checked)
+        self._pos = 1.0 if self._checked else 0.0
+
+        self._anim = QPropertyAnimation(self, b"thumbPos", self)
+        self._anim.setDuration(170)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+
+    def isChecked(self) -> bool:
+        return self._checked
+
+    def setChecked(self, state: bool) -> None:
+        state = bool(state)
+        if self._checked == state:
+            return
+        self._checked = state
+        self._anim.stop()
+        self._anim.setStartValue(self._pos)
+        self._anim.setEndValue(1.0 if state else 0.0)
+        self._anim.start()
+        self.toggled.emit(self._checked)
+
+    def getThumbPos(self) -> float:
+        return self._pos
+
+    def setThumbPos(self, val: float) -> None:
+        self._pos = float(val)
+        self.update()
+
+    thumbPos = Property(float, getThumbPos, setThumbPos)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.setChecked(not self._checked)
+            event.accept()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+
+        w, h = self.width(), self.height()
+        t = self._pos
+
+        bg_off = QColor("#282A31")
+        bg_on = QColor("#A8C7FA")
+        bg_r = int(bg_off.red() + (bg_on.red() - bg_off.red()) * t)
+        bg_g = int(bg_off.green() + (bg_on.green() - bg_off.green()) * t)
+        bg_b = int(bg_off.blue() + (bg_on.blue() - bg_off.blue()) * t)
+        track_col = QColor(bg_r, bg_g, bg_b)
+
+        bd_off = QColor("#8E9099")
+        bd_r = int(bd_off.red() + (bg_on.red() - bd_off.red()) * t)
+        bd_g = int(bd_off.green() + (bg_on.green() - bd_off.green()) * t)
+        bd_b = int(bd_off.blue() + (bg_on.blue() - bd_off.blue()) * t)
+        border_col = QColor(bd_r, bd_g, bd_b)
+
+        track_rect = QRectF(1.5, 1.5, w - 3.0, h - 3.0)
+        p.setPen(QPen(border_col, 2.0))
+        p.setBrush(track_col)
+        p.drawRoundedRect(track_rect, (h - 3.0) / 2.0, (h - 3.0) / 2.0)
+
+        thumb_d = 16.0 + 4.0 * t
+        min_x = 6.0
+        max_x = w - 6.0 - thumb_d
+        cx = min_x + (max_x - min_x) * t
+        cy = (h - thumb_d) / 2.0
+
+        th_off = QColor("#9AA0AC")
+        th_on = QColor("#062E6F")
+        th_r = int(th_off.red() + (th_on.red() - th_off.red()) * t)
+        th_g = int(th_off.green() + (th_on.green() - th_off.green()) * t)
+        th_b = int(th_off.blue() + (th_on.blue() - th_off.blue()) * t)
+        thumb_col = QColor(th_r, th_g, th_b)
+
+        p.setPen(Qt.NoPen)
+        p.setBrush(thumb_col)
+        p.drawEllipse(QRectF(cx, cy, thumb_d, thumb_d))
+
+        inner_d = thumb_d * 0.44
+        icx = cx + (thumb_d - inner_d) / 2.0
+        icy = cy + (thumb_d - inner_d) / 2.0
+        inner_col = QColor("#D3E3FD") if t > 0.5 else QColor("#282A31")
+        p.setBrush(inner_col)
+        p.drawEllipse(QRectF(icx, icy, inner_d, inner_d))
+
+
+def make_toggle_row(title: str, checked: bool, on_toggle) -> tuple[QFrame, M3Switch]:
+    row_w = QFrame()
+    row_w.setObjectName("settingRow")
+    row_w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+    hbox = QHBoxLayout(row_w)
+    hbox.setContentsMargins(14, 8, 8, 8)
+    hbox.setSpacing(12)
+
+    lbl = QLabel(title)
+    lbl.setWordWrap(True)
+    lbl.setContentsMargins(5, 0, 0, 0)
+    lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+    hbox.addWidget(lbl, 1)
+
+    sw = M3Switch(checked)
+    sw.toggled.connect(on_toggle)
+    hbox.addWidget(sw, 0, Qt.AlignRight | Qt.AlignVCenter)
+    return row_w, sw
+
+
+def make_field_row(title: str, control: QWidget) -> QFrame:
+    row_w = QFrame()
+    row_w.setObjectName("settingRow")
+    row_w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+    hbox = QHBoxLayout(row_w)
+    hbox.setContentsMargins(14, 8, 8, 8)
+    hbox.setSpacing(12)
+
+    lbl = QLabel(title)
+    lbl.setWordWrap(True)
+    lbl.setContentsMargins(5, 0, 0, 0)
+    lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+    hbox.addWidget(lbl, 1)
+    hbox.addWidget(control, 0, Qt.AlignRight | Qt.AlignVCenter)
+    return row_w
+
+
+def wrap_scroll(widget: QWidget) -> QScrollArea:
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    scroll.setWidget(widget)
+    return scroll
+
+
+class DynaisSettingsWindow(QMainWindow):
+    _updateCheckFinished = Signal(object, str)
+    _updateInstallFinished = Signal(bool, str)
+    _fontCacheFinished = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(460, 540)
+        self.resize(740, 720)
+        self.cfg = load_config()
+        self.tr = get_translations(self.cfg.get("language", "tr"))
+        self.shortcuts = load_shortcuts()
+        self.installed_apps = scan_installed_desktop_apps()
+        self.accent_color = QColor(self.cfg["accent_color"])
+        self.bg_color = QColor(self.cfg["bg_color"])
+        self.text_color = QColor(self.cfg.get("text_color", "#f8fafc"))
+        self._latest_release_info: dict | None = None
+        self._rebuilding = False
+
+        self._updateCheckFinished.connect(self._on_update_check_finished)
+        self._updateInstallFinished.connect(self._on_update_install_finished)
+        self._fontCacheFinished.connect(self._on_font_cache_finished)
+
+        self._apply_material3_stylesheet()
+        self._build_ui(active_tab=0)
+
+    def _apply_material3_stylesheet(self):
+        self.setStyleSheet("""
+            QMainWindow, QWidget {
+                background-color: #111318;
+                color: #E2E2E9;
+                font-family: "Inter", "Roboto", "Cantarell", "Noto Sans", sans-serif;
+                font-size: 13px;
+            }
+            QFrame#topBar {
+                background-color: #191C22;
+                border-bottom: 1px solid #282A31;
+            }
+            QFrame#navBar {
+                background-color: #15181E;
+                border-bottom: 1px solid #252830;
+            }
+            QPushButton#navBtn {
+                background-color: transparent;
+                color: #C4C6D0;
+                border: 1px solid transparent;
+                border-radius: 15px;
+                min-height: 20px;
+                padding: 6px 8px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton#navBtn:hover {
+                background-color: #23262E;
+                color: #E2E2E9;
+            }
+            QPushButton#navBtn:checked {
+                background-color: #1F3760;
+                border: 1px solid #365A96;
+                color: #D3E3FD;
+                font-weight: 700;
+            }
+            QFrame#m3Card {
+                background-color: #1D2026;
+                border: 1px solid #2E313A;
+                border-radius: 18px;
+            }
+            QFrame#settingRow {
+                background-color: #14171D;
+                border: 1px solid #262A33;
+                border-radius: 22px;
+            }
+            QLabel#m3CardTitle {
+                color: #A8C7FA;
+                font-size: 14.5px;
+                font-weight: 700;
+                background: transparent;
+            }
+            QLabel#m3CardSubtitle {
+                color: #8E9099;
+                font-size: 11.5px;
+                background: transparent;
+            }
+            QLabel#valueBadge {
+                background-color: #1F3760;
+                color: #D3E3FD;
+                border-radius: 9px;
+                padding: 2px 10px;
+                font-size: 12px;
+                font-weight: 700;
+            }
+            QLabel {
+                background: transparent;
+                color: #E2E2E9;
+            }
+            QPushButton {
+                background-color: #282A31;
+                color: #E2E2E9;
+                border: 1px solid #44474F;
+                border-radius: 14px;
+                min-height: 20px;
+                padding: 6px 12px;
+                font-size: 12.5px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: #33353C;
+                border-color: #A8C7FA;
+            }
+            QPushButton:disabled {
+                background-color: #1B1D23;
+                color: #5E616B;
+                border-color: #282A31;
+            }
+            QPushButton#filledBtn {
+                background-color: #A8C7FA;
+                color: #062E6F;
+                border: 1px solid #A8C7FA;
+                border-radius: 14px;
+                min-height: 20px;
+                padding: 6px 14px;
+                font-weight: 700;
+            }
+            QPushButton#filledBtn:hover {
+                background-color: #D3E3FD;
+                border-color: #D3E3FD;
+            }
+            QPushButton#filledBtn:disabled {
+                background-color: #252B36;
+                color: #6B7280;
+                border-color: #2E3440;
+            }
+            QPushButton#tonalBtn {
+                background-color: #1F3760;
+                color: #D3E3FD;
+                border: 1px solid #2B4675;
+                border-radius: 14px;
+                min-height: 20px;
+                padding: 6px 12px;
+                font-weight: 600;
+            }
+            QPushButton#tonalBtn:hover {
+                background-color: #2B4675;
+                border-color: #A8C7FA;
+            }
+            QPushButton#errorBtn {
+                background-color: #5C191D;
+                color: #FFDAD6;
+                border: 1px solid #7D2329;
+                border-radius: 14px;
+                min-height: 20px;
+                padding: 6px 12px;
+                font-weight: 700;
+            }
+            QPushButton#errorBtn:hover {
+                background-color: #7D2329;
+                border-color: #FFB4AB;
+            }
+            QComboBox, QSpinBox, QLineEdit {
+                background-color: #282A31;
+                border: 1px solid #44474F;
+                border-radius: 14px;
+                min-height: 20px;
+                padding: 5px 12px;
+                color: #E2E2E9;
+            }
+            QComboBox:focus, QSpinBox:focus, QLineEdit:focus {
+                border: 1px solid #A8C7FA;
+            }
+            QComboBox::drop-down {
+                border: none;
+                width: 20px;
+            }
+            QSpinBox::up-button, QSpinBox::down-button {
+                border: none;
+                background: transparent;
+                width: 16px;
+            }
+            QListWidget {
+                background-color: #14161B;
+                border: 1px solid #2E313A;
+                border-radius: 14px;
+                padding: 6px;
+                color: #E2E2E9;
+                outline: none;
+            }
+            QListWidget::item {
+                padding: 8px 10px;
+                border-radius: 10px;
+                margin-bottom: 2px;
+            }
+            QListWidget::item:hover {
+                background-color: #23262E;
+            }
+            QListWidget::item:selected {
+                background-color: #1F3760;
+                color: #D3E3FD;
+                font-weight: 600;
+            }
+            QSlider {
+                min-height: 28px;
+                background: transparent;
+            }
+            QSlider::groove:horizontal {
+                height: 6px;
+                background: #33353C;
+                border-radius: 3px;
+                margin: 0 8px;
+            }
+            QSlider::sub-page:horizontal {
+                background: #A8C7FA;
+                border-radius: 3px;
+                margin: 0 8px;
+            }
+            QSlider::handle:horizontal {
+                background: #D3E3FD;
+                border: 2px solid #062E6F;
+                width: 16px;
+                height: 16px;
+                margin: -7px -8px;
+                border-radius: 10px;
+            }
+            QSlider::handle:horizontal:hover {
+                background: #FFFFFF;
+            }
+            QScrollArea {
+                background: transparent;
+                border: none;
+            }
+            QScrollBar:vertical {
+                background: #14161B;
+                width: 8px;
+                margin: 2px;
+                border-radius: 4px;
+            }
+            QScrollBar::handle:vertical {
+                background: #33353C;
+                min-height: 28px;
+                border-radius: 4px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #A8C7FA;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0px;
+            }
+        """)
+
+    def _t(self, key: str) -> str:
+        return self.tr.get(key, key)
+
+    def _build_ui(self, active_tab: int = 0):
+        self._rebuilding = True
+        self.setWindowTitle(self._t("win_title"))
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root_vbox = QVBoxLayout(central)
+        root_vbox.setContentsMargins(0, 0, 0, 0)
+        root_vbox.setSpacing(0)
+
+        # 1. Top App Bar
+        top_bar = QFrame()
+        top_bar.setObjectName("topBar")
+        top_hbox = QHBoxLayout(top_bar)
+        top_hbox.setContentsMargins(16, 12, 16, 12)
+        top_hbox.setSpacing(10)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(1)
+        brand_title = QLabel("DynaIS")
+        brand_title.setStyleSheet("font-size: 18px; font-weight: 800; color: #E2E2E9;")
+        brand_sub = QLabel(self._t("brand_sub"))
+        brand_sub.setStyleSheet("font-size: 11.5px; color: #8E9099;")
+        title_col.addWidget(brand_title)
+        title_col.addWidget(brand_sub)
+        top_hbox.addLayout(title_col, 1)
+
+        toggle_btn = QPushButton(self._t("btn_toggle_island"))
+        toggle_btn.setObjectName("tonalBtn")
+        toggle_btn.clicked.connect(lambda: self._run_ctl(["toggle"]))
+        top_hbox.addWidget(toggle_btn)
+
+        close_btn = QPushButton(self._t("btn_close"))
+        close_btn.setObjectName("errorBtn")
+        close_btn.clicked.connect(self.close)
+        top_hbox.addWidget(close_btn)
+        root_vbox.addWidget(top_bar)
+
+        # 2. Segmented Pill Navigation Bar (5 Tabs)
+        nav_bar = QFrame()
+        nav_bar.setObjectName("navBar")
+        nav_hbox = QHBoxLayout(nav_bar)
+        nav_hbox.setContentsMargins(12, 8, 12, 8)
+        nav_hbox.setSpacing(6)
+
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+
+        nav_items = [
+            self._t("tab_size"),
+            self._t("tab_shortcuts"),
+            self._t("tab_behavior"),
+            self._t("tab_theme"),
+            self._t("tab_system"),
+        ]
+
+        for idx, text in enumerate(nav_items):
+            btn = QPushButton(text)
+            btn.setObjectName("navBtn")
+            btn.setCheckable(True)
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            if idx == active_tab:
+                btn.setChecked(True)
+            self.nav_group.addButton(btn, idx)
+            nav_hbox.addWidget(btn)
+
+        root_vbox.addWidget(nav_bar)
+
+        # 3. Main Content Area
+        content_wrap = QWidget()
+        content_vbox = QVBoxLayout(content_wrap)
+        content_vbox.setContentsMargins(16, 14, 16, 14)
+        content_vbox.setSpacing(12)
+
+        self.pages = QStackedWidget()
+        self.pages.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.pages.addWidget(wrap_scroll(self._build_size_page()))
+        self.pages.addWidget(wrap_scroll(self._build_shortcuts_page()))
+        self.pages.addWidget(wrap_scroll(self._build_behavior_page()))
+        self.pages.addWidget(wrap_scroll(self._build_theme_page()))
+        self.pages.addWidget(wrap_scroll(self._build_system_page()))
+        self.pages.setCurrentIndex(active_tab)
+        content_vbox.addWidget(self.pages, 1)
+
+        self.nav_group.idClicked.connect(self.pages.setCurrentIndex)
+
+        # 4. Bottom Live Preview Card
+        test_card, test_vbox = make_m3_card(
+            self._t("preview_title"),
+            self._t("preview_sub"),
+        )
+        test_grid = QGridLayout()
+        test_grid.setSpacing(8)
+
+        btn_notif = QPushButton(self._t("test_notif"))
+        btn_notif.setObjectName("filledBtn")
+        btn_notif.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_notif.clicked.connect(
+            lambda: self._run_ctl(["notify", "DynaIS", self._t("test_notif_body")])
+        )
+
+        btn_vol = QPushButton(self._t("test_vol"))
+        btn_vol.setObjectName("tonalBtn")
+        btn_vol.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_vol.clicked.connect(lambda: self._run_ctl(["show", "volume", "75"]))
+
+        btn_bri = QPushButton(self._t("test_bri"))
+        btn_bri.setObjectName("tonalBtn")
+        btn_bri.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_bri.clicked.connect(lambda: self._run_ctl(["show", "brightness", "85"]))
+
+        btn_bat = QPushButton(self._t("test_bat"))
+        btn_bat.setObjectName("tonalBtn")
+        btn_bat.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_bat.clicked.connect(lambda: self._run_ctl(["show", "battery", "92", "charging"]))
+
+        test_grid.addWidget(btn_notif, 0, 0)
+        test_grid.addWidget(btn_vol, 0, 1)
+        test_grid.addWidget(btn_bri, 1, 0)
+        test_grid.addWidget(btn_bat, 1, 1)
+        test_vbox.addLayout(test_grid)
+        content_vbox.addWidget(test_card)
+
+        root_vbox.addWidget(content_wrap, 1)
+        self._rebuilding = False
+
+    def _build_size_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(2, 2, 6, 2)
+        layout.setSpacing(12)
+
+        card, vbox = make_m3_card(
+            self._t("size_card_title"),
+            self._t("size_card_sub"),
+        )
+
+        blk_scale, self.scale_slider, self.scale_lbl = make_slider_block(
+            self._t("lbl_scale"),
+            60,
+            150,
+            self.cfg["scale_pct"],
+            lambda v: f"%{v}",
+            self._on_size_changed,
+        )
+        vbox.addWidget(blk_scale)
+
+        blk_w, self.w_slider, self.w_lbl = make_slider_block(
+            self._t("lbl_idle_w"),
+            64,
+            180,
+            self.cfg["idle_width"],
+            lambda v: f"{v} px",
+            self._on_size_changed,
+        )
+        vbox.addWidget(blk_w)
+
+        blk_h, self.h_slider, self.h_lbl = make_slider_block(
+            self._t("lbl_idle_h"),
+            18,
+            42,
+            self.cfg["idle_height"],
+            lambda v: f"{v} px",
+            self._on_size_changed,
+        )
+        vbox.addWidget(blk_h)
+
+        blk_sw, self.sw_slider, self.sw_lbl = make_slider_block(
+            self._t("lbl_search_w"),
+            140,
+            460,
+            self.cfg.get("search_width", 260),
+            lambda v: f"{v} px",
+            self._on_size_changed,
+        )
+        vbox.addWidget(blk_sw)
+
+        blk_m, self.margin_slider, self.margin_lbl = make_slider_block(
+            self._t("lbl_margin_top"),
+            0,
+            50,
+            self.cfg["margin_top"],
+            lambda v: f"{v} px",
+            self._on_size_changed,
+        )
+        vbox.addWidget(blk_m)
+
+        self.font_spin = QSpinBox()
+        self.font_spin.setRange(9, 18)
+        self.font_spin.setValue(self.cfg["font_size"])
+        self.font_spin.setSuffix(" px")
+        self.font_spin.setFixedWidth(95)
+        self.font_spin.valueChanged.connect(self._save_from_widgets)
+        vbox.addWidget(make_field_row(self._t("lbl_font_size"), self.font_spin))
+
+        self.clock_combo = QComboBox()
+        self.clock_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.clock_combo.setMinimumContentsLength(10)
+        self.clock_combo.setFixedWidth(150)
+        self.clock_combo.addItem(self._t("clock_24h"), True)
+        self.clock_combo.addItem(self._t("clock_12h"), False)
+        self.clock_combo.setCurrentIndex(0 if self.cfg.get("clock_24h", True) else 1)
+        self.clock_combo.currentIndexChanged.connect(self._save_from_widgets)
+        vbox.addWidget(make_field_row(self._t("lbl_clock_fmt"), self.clock_combo))
+
+        # 40 License-Free Open-Source Clock Fonts + Original Default
+        self.clock_font_combo = QComboBox()
+        self.clock_font_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.clock_font_combo.setMinimumContentsLength(14)
+        self.clock_font_combo.setFixedWidth(210)
+        cur_cf = self.cfg.get("clock_font", "original")
+        cf_sel_idx = 0
+        for idx, (fid, fam, _rel) in enumerate(CLOCK_FONTS):
+            disp_label = self._t("font_original") if fid == "original" else fam
+            self.clock_font_combo.addItem(disp_label, fid)
+            if fid == cur_cf:
+                cf_sel_idx = idx
+        self.clock_font_combo.setCurrentIndex(cf_sel_idx)
+        self.clock_font_combo.currentIndexChanged.connect(self._on_clock_font_selected)
+        vbox.addWidget(make_field_row(self._t("lbl_clock_font"), self.clock_font_combo))
+
+        self.idle_combo = QComboBox()
+        self.idle_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.idle_combo.setMinimumContentsLength(14)
+        self.idle_combo.setFixedWidth(220)
+        self.idle_combo.addItem(self._t("idle_always"), "pill")
+        self.idle_combo.addItem(self._t("idle_hidden"), "hidden")
+        self.idle_combo.setCurrentIndex(0 if self.cfg["idle_mode"] == "pill" else 1)
+        self.idle_combo.currentIndexChanged.connect(self._save_from_widgets)
+        vbox.addWidget(make_field_row(self._t("lbl_idle_mode"), self.idle_combo))
+
+        layout.addWidget(card)
+        layout.addStretch()
+        return page
+
+    def _build_shortcuts_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(2, 2, 6, 2)
+        layout.setSpacing(12)
+
+        list_card, list_vbox = make_m3_card(
+            self._t("sc_card_title"),
+            self._t("sc_card_sub"),
+        )
+
+        r_sc_lbl, self.sc_label_cb = make_toggle_row(
+            self._t("sc_show_labels"),
+            self.cfg.get("show_shortcut_labels", True),
+            lambda _: self._save_from_widgets(),
+        )
+        list_vbox.addWidget(r_sc_lbl)
+
+        self.sc_list = QListWidget()
+        self.sc_list.setMinimumHeight(120)
+        self.sc_list.currentRowChanged.connect(self._on_shortcut_selected)
+        list_vbox.addWidget(self.sc_list)
+
+        btn_grid = QGridLayout()
+        btn_grid.setSpacing(8)
+        btn_up = QPushButton(self._t("btn_move_up"))
+        btn_up.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_up.clicked.connect(lambda: self._move_shortcut(-1))
+
+        btn_down = QPushButton(self._t("btn_move_down"))
+        btn_down.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_down.clicked.connect(lambda: self._move_shortcut(1))
+
+        btn_del = QPushButton(self._t("btn_delete_sel"))
+        btn_del.setObjectName("errorBtn")
+        btn_del.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_del.clicked.connect(self._delete_shortcut)
+
+        btn_reset = QPushButton(self._t("btn_defaults"))
+        btn_reset.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_reset.clicked.connect(self._reset_shortcuts)
+
+        btn_grid.addWidget(btn_up, 0, 0)
+        btn_grid.addWidget(btn_down, 0, 1)
+        btn_grid.addWidget(btn_del, 1, 0)
+        btn_grid.addWidget(btn_reset, 1, 1)
+        list_vbox.addLayout(btn_grid)
+        layout.addWidget(list_card)
+
+        add_card, add_vbox = make_m3_card(
+            self._t("sc_add_title"),
+            self._t("sc_add_sub"),
+        )
+
+        self.app_picker = QComboBox()
+        self.app_picker.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.app_picker.setMinimumContentsLength(12)
+        self.app_picker.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.app_picker.addItem(self._t("sc_pick_placeholder"), None)
+        for app in self.installed_apps:
+            qic = QIcon.fromTheme(app["icon"])
+            short_cmd = app["cmd"] if len(app["cmd"]) <= 32 else (app["cmd"][:29] + "...")
+            self.app_picker.addItem(qic, f"{app['name']} — {short_cmd}", app)
+        self.app_picker.currentIndexChanged.connect(self._on_app_picked)
+        add_vbox.addWidget(self.app_picker)
+
+        inp_grid = QGridLayout()
+        inp_grid.setSpacing(8)
+
+        self.sc_name_edit = QLineEdit()
+        self.sc_name_edit.setPlaceholderText(self._t("sc_name_ph"))
+        self.sc_name_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+        self.sc_icon_edit = QLineEdit("application-x-executable")
+        self.sc_icon_edit.setPlaceholderText(self._t("sc_icon_ph"))
+        self.sc_icon_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+        self.sc_cmd_edit = QLineEdit()
+        self.sc_cmd_edit.setPlaceholderText(self._t("sc_cmd_ph"))
+        self.sc_cmd_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+        inp_grid.addWidget(QLabel(self._t("lbl_name")), 0, 0)
+        inp_grid.addWidget(self.sc_name_edit, 0, 1)
+        inp_grid.addWidget(QLabel(self._t("lbl_icon")), 0, 2)
+        inp_grid.addWidget(self.sc_icon_edit, 0, 3)
+        inp_grid.addWidget(QLabel(self._t("lbl_cmd")), 1, 0)
+        inp_grid.addWidget(self.sc_cmd_edit, 1, 1, 1, 3)
+        add_vbox.addLayout(inp_grid)
+
+        action_grid = QGridLayout()
+        action_grid.setSpacing(8)
+        btn_upd = QPushButton(self._t("btn_update_sel"))
+        btn_upd.setObjectName("tonalBtn")
+        btn_upd.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_upd.clicked.connect(self._update_selected_shortcut)
+
+        btn_add = QPushButton(self._t("btn_add_new"))
+        btn_add.setObjectName("filledBtn")
+        btn_add.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_add.clicked.connect(self._add_shortcut)
+
+        action_grid.addWidget(btn_upd, 0, 0)
+        action_grid.addWidget(btn_add, 0, 1)
+        add_vbox.addLayout(action_grid)
+
+        layout.addWidget(add_card)
+        layout.addStretch()
+        self._refresh_shortcut_list()
+        return page
+
+    def _build_behavior_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(2, 2, 6, 2)
+        layout.setSpacing(12)
+
+        sys_card, sys_vbox = make_m3_card(
+            self._t("sys_metrics_title"),
+            self._t("sys_metrics_sub"),
+        )
+
+        r_bat, self.bat_cb = make_toggle_row(
+            self._t("tgl_show_bat"),
+            self.cfg.get("show_battery", True),
+            lambda _: self._save_from_widgets(),
+        )
+        sys_vbox.addWidget(r_bat)
+
+        r_cpu, self.cpu_cb = make_toggle_row(
+            self._t("tgl_show_cpu"),
+            self.cfg.get("show_cpu", True),
+            lambda _: self._save_from_widgets(),
+        )
+        sys_vbox.addWidget(r_cpu)
+
+        r_ram, self.ram_cb = make_toggle_row(
+            self._t("tgl_show_ram"),
+            self.cfg.get("show_ram", True),
+            lambda _: self._save_from_widgets(),
+        )
+        sys_vbox.addWidget(r_ram)
+        layout.addWidget(sys_card)
+
+        pwr_card, pwr_vbox = make_m3_card(
+            self._t("pwr_card_title"),
+            self._t("pwr_card_sub"),
+        )
+
+        r_plock, self.pwr_lock_cb = make_toggle_row(
+            self._t("tgl_pwr_lock"),
+            self.cfg.get("power_lock", True),
+            lambda _: self._save_from_widgets(),
+        )
+        pwr_vbox.addWidget(r_plock)
+
+        r_psusp, self.pwr_suspend_cb = make_toggle_row(
+            self._t("tgl_pwr_suspend"),
+            self.cfg.get("power_suspend", True),
+            lambda _: self._save_from_widgets(),
+        )
+        pwr_vbox.addWidget(r_psusp)
+
+        r_plogout, self.pwr_logout_cb = make_toggle_row(
+            self._t("tgl_pwr_logout"),
+            self.cfg.get("power_logout", True),
+            lambda _: self._save_from_widgets(),
+        )
+        pwr_vbox.addWidget(r_plogout)
+
+        r_preboot, self.pwr_reboot_cb = make_toggle_row(
+            self._t("tgl_pwr_reboot"),
+            self.cfg.get("power_reboot", True),
+            lambda _: self._save_from_widgets(),
+        )
+        pwr_vbox.addWidget(r_preboot)
+
+        r_poff, self.pwr_poweroff_cb = make_toggle_row(
+            self._t("tgl_pwr_poweroff"),
+            self.cfg.get("power_poweroff", True),
+            lambda _: self._save_from_widgets(),
+        )
+        pwr_vbox.addWidget(r_poff)
+        layout.addWidget(pwr_card)
+
+        card, vbox = make_m3_card(
+            self._t("anim_card_title"),
+            self._t("anim_card_sub"),
+        )
+
+        blk_anim, self.anim_slider, self.anim_lbl = make_slider_block(
+            self._t("lbl_anim_speed"),
+            60,
+            600,
+            self.cfg.get("anim_duration_ms", 220),
+            lambda v: f"{v} ms",
+            self._on_anim_speed_changed,
+        )
+        vbox.addWidget(blk_anim)
+
+        r_bt_un, self.bt_unnamed_cb = make_toggle_row(
+            self._t("tgl_bt_unnamed"),
+            self.cfg.get("bt_hide_unnamed", False),
+            lambda _: self._save_from_widgets(),
+        )
+        vbox.addWidget(r_bt_un)
+
+        r_fs, self.fs_cb = make_toggle_row(
+            self._t("tgl_fs_hide"),
+            self.cfg.get("hide_in_fullscreen", True),
+            lambda _: self._save_from_widgets(),
+        )
+        vbox.addWidget(r_fs)
+
+        r_osd, self.osd_cb = make_toggle_row(
+            self._t("tgl_show_osd"),
+            self.cfg["show_osd"],
+            lambda _: self._save_from_widgets(),
+        )
+        vbox.addWidget(r_osd)
+
+        r_hov, self.hover_cb = make_toggle_row(
+            self._t("tgl_hover_exp"),
+            self.cfg["hover_expand"],
+            lambda _: self._save_from_widgets(),
+        )
+        vbox.addWidget(r_hov)
+
+        r_mot, self.motion_cb = make_toggle_row(
+            self._t("tgl_reduce_motion"),
+            self.cfg["reduce_motion"],
+            lambda _: self._save_from_widgets(),
+        )
+        vbox.addWidget(r_mot)
+
+        self.slider_spin = QSpinBox()
+        self.slider_spin.setRange(600, 6000)
+        self.slider_spin.setSingleStep(200)
+        self.slider_spin.setSuffix(" ms")
+        self.slider_spin.setFixedWidth(105)
+        self.slider_spin.setValue(self.cfg["slider_timeout_ms"])
+        self.slider_spin.valueChanged.connect(self._save_from_widgets)
+        vbox.addWidget(make_field_row(self._t("lbl_slider_timeout"), self.slider_spin))
+
+        self.notif_spin = QSpinBox()
+        self.notif_spin.setRange(1000, 15000)
+        self.notif_spin.setSingleStep(500)
+        self.notif_spin.setSuffix(" ms")
+        self.notif_spin.setFixedWidth(105)
+        self.notif_spin.setValue(self.cfg["notification_timeout_ms"])
+        self.notif_spin.valueChanged.connect(self._save_from_widgets)
+        vbox.addWidget(make_field_row(self._t("lbl_notif_timeout"), self.notif_spin))
+
+        self.media_spin = QSpinBox()
+        self.media_spin.setRange(1000, 15000)
+        self.media_spin.setSingleStep(500)
+        self.media_spin.setSuffix(" ms")
+        self.media_spin.setFixedWidth(105)
+        self.media_spin.setValue(self.cfg["media_collapse_ms"])
+        self.media_spin.valueChanged.connect(self._save_from_widgets)
+        vbox.addWidget(make_field_row(self._t("lbl_media_timeout"), self.media_spin))
+
+        layout.addWidget(card)
+        layout.addStretch()
+        return page
+
+    def _build_theme_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(2, 2, 6, 2)
+        layout.setSpacing(12)
+
+        fx_card, fx_vbox = make_m3_card(
+            self._t("fx_card_title"),
+            self._t("fx_card_sub"),
+        )
+        self.fx_combo = QComboBox()
+        self.fx_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.fx_combo.setMinimumContentsLength(10)
+        self.fx_combo.setFixedWidth(180)
+
+        effects = [
+            (self._t("fx_aurora"), "aurora"),
+            (self._t("fx_pulse"), "pulse"),
+            (self._t("fx_wave"), "wave"),
+            (self._t("fx_particles"), "particles"),
+            (self._t("fx_neon"), "neon"),
+            (self._t("fx_none"), "none"),
+        ]
+        cur_fx = self.cfg.get("media_effect", "aurora")
+        sel_idx = 0
+        for i, (label, val) in enumerate(effects):
+            self.fx_combo.addItem(label, val)
+            if val == cur_fx:
+                sel_idx = i
+        self.fx_combo.setCurrentIndex(sel_idx)
+        self.fx_combo.currentIndexChanged.connect(self._save_from_widgets)
+        fx_vbox.addWidget(make_field_row(self._t("fx_card_title"), self.fx_combo))
+        layout.addWidget(fx_card)
+
+        preset_card, preset_vbox = make_m3_card(
+            self._t("preset_card_title"),
+            self._t("preset_card_sub"),
+        )
+        theme_grid = QGridLayout()
+        theme_grid.setSpacing(8)
+
+        themes = [
+            ("OLED Pure Black", "#08090c", "#89b4fa", "#f8fafc", 96),
+            ("Catppuccin Mocha", "#1e1e2e", "#cba6f7", "#cdd6f4", 95),
+            ("Frosted Glass", "#0f172a", "#38bdf8", "#f1f5f9", 82),
+            ("Cyberpunk Neon", "#0d0221", "#ff2a85", "#00f0ff", 94),
+            ("Dracula", "#282a36", "#bd93f9", "#f8f8f2", 95),
+            ("Nord Aurora", "#2e3440", "#88c0d0", "#eceff4", 94),
+            ("Tokyo Night", "#1a1b26", "#7aa2f7", "#c0caf5", 95),
+            ("Gruvbox Dark", "#282828", "#fabd2f", "#ebdbb2", 95),
+            ("Sunset Rose", "#1f131a", "#fb7185", "#ffe4e6", 93),
+        ]
+
+        for idx, (t_name, bg, acc, txt, op) in enumerate(themes):
+            btn = QPushButton(t_name)
+            btn.setObjectName("tonalBtn")
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            btn.clicked.connect(
+                lambda _, b=bg, a=acc, t=txt, o=op: self._apply_preset(b, a, t, o)
+            )
+            theme_grid.addWidget(btn, idx // 3, idx % 3)
+
+        btn_custom_theme = QPushButton(self._t("btn_custom_theme"))
+        btn_custom_theme.setObjectName("filledBtn")
+        btn_custom_theme.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_custom_theme.clicked.connect(self._open_custom_theme_wizard)
+        theme_grid.addWidget(btn_custom_theme, 3, 0, 1, 3)
+
+        preset_vbox.addLayout(theme_grid)
+        layout.addWidget(preset_card)
+
+        cust_card, cust_vbox = make_m3_card(
+            self._t("cust_card_title"),
+            self._t("cust_card_sub"),
+        )
+
+        op_val = int(round(self.cfg["bg_opacity"] * 100))
+        blk_op, self.op_slider, self.op_lbl = make_slider_block(
+            self._t("lbl_bg_opacity"),
+            30,
+            100,
+            op_val,
+            lambda v: f"%{v}",
+            self._on_opacity_changed,
+        )
+        cust_vbox.addWidget(blk_op)
+
+        color_grid = QGridLayout()
+        color_grid.setSpacing(8)
+        self.btn_bg_color = QPushButton(self._t("btn_pick_bg"))
+        self.btn_bg_color.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.btn_bg_color.clicked.connect(self._pick_bg_color)
+
+        self.btn_accent_color = QPushButton(self._t("btn_pick_accent"))
+        self.btn_accent_color.setObjectName("filledBtn")
+        self.btn_accent_color.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.btn_accent_color.clicked.connect(self._pick_accent_color)
+
+        self.btn_text_color = QPushButton(self._t("btn_pick_text"))
+        self.btn_text_color.setObjectName("tonalBtn")
+        self.btn_text_color.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.btn_text_color.clicked.connect(self._pick_text_color)
+
+        color_grid.addWidget(self.btn_bg_color, 0, 0)
+        color_grid.addWidget(self.btn_accent_color, 0, 1)
+        color_grid.addWidget(self.btn_text_color, 1, 0, 1, 2)
+        cust_vbox.addLayout(color_grid)
+
+        layout.addWidget(cust_card)
+        layout.addStretch()
+        return page
+
+    def _build_system_page(self) -> QWidget:
+        """Tab 5: 40-Language Selector + Settings Backup/Restore + GitHub Releases Updater."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(2, 2, 6, 2)
+        layout.setSpacing(12)
+
+        # 1. Language Selection Card (40 Widely Used Languages)
+        lang_card, lang_vbox = make_m3_card(
+            self._t("lang_card_title"),
+            self._t("lang_card_sub"),
+        )
+        self.lang_combo = QComboBox()
+        self.lang_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.lang_combo.setMinimumContentsLength(14)
+        self.lang_combo.setFixedWidth(220)
+        cur_lang = self.cfg.get("language", "tr")
+        lang_idx = 0
+        for i, (lcode, lname) in enumerate(LANGUAGES):
+            self.lang_combo.addItem(lname, lcode)
+            if lcode == cur_lang:
+                lang_idx = i
+        self.lang_combo.setCurrentIndex(lang_idx)
+        self.lang_combo.currentIndexChanged.connect(self._on_language_changed)
+        lang_vbox.addWidget(make_field_row(self._t("lbl_language"), self.lang_combo))
+        layout.addWidget(lang_card)
+
+        # 2. Settings Backup & Restore Card
+        bkp_card, bkp_vbox = make_m3_card(
+            self._t("backup_card_title"),
+            self._t("backup_card_sub"),
+        )
+        bkp_grid = QGridLayout()
+        bkp_grid.setSpacing(8)
+
+        btn_export = QPushButton(self._t("btn_export_backup"))
+        btn_export.setObjectName("filledBtn")
+        btn_export.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_export.clicked.connect(self._export_backup_dialog)
+
+        btn_import = QPushButton(self._t("btn_import_backup"))
+        btn_import.setObjectName("tonalBtn")
+        btn_import.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_import.clicked.connect(self._import_backup_dialog)
+
+        btn_quick = QPushButton(self._t("btn_quick_backup"))
+        btn_quick.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_quick.clicked.connect(self._create_quick_snapshot)
+
+        btn_latest = QPushButton(self._t("btn_restore_latest"))
+        btn_latest.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        btn_latest.clicked.connect(self._restore_latest_snapshot)
+
+        bkp_grid.addWidget(btn_export, 0, 0)
+        bkp_grid.addWidget(btn_import, 0, 1)
+        bkp_grid.addWidget(btn_quick, 1, 0)
+        bkp_grid.addWidget(btn_latest, 1, 1)
+        bkp_vbox.addLayout(bkp_grid)
+
+        self.bkp_status_lbl = QLabel("")
+        self.bkp_status_lbl.setWordWrap(True)
+        self.bkp_status_lbl.setStyleSheet("color: #A8C7FA; font-size: 11.5px; padding-left: 6px;")
+        self.bkp_status_lbl.setVisible(False)
+        bkp_vbox.addWidget(self.bkp_status_lbl)
+        layout.addWidget(bkp_card)
+
+        # 3. GitHub Releases Update Checker & Installer Card
+        upd_card, upd_vbox = make_m3_card(
+            self._t("upd_card_title"),
+            self._t("upd_card_sub"),
+        )
+
+        ver_badge = QLabel(f"v{APP_VERSION}")
+        ver_badge.setObjectName("valueBadge")
+        upd_vbox.addWidget(make_field_row(self._t("lbl_cur_version"), ver_badge))
+
+        upd_btn_row = QHBoxLayout()
+        upd_btn_row.setSpacing(8)
+
+        self.btn_check_upd = QPushButton(self._t("btn_check_update"))
+        self.btn_check_upd.setObjectName("tonalBtn")
+        self.btn_check_upd.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.btn_check_upd.clicked.connect(self._start_update_check)
+
+        self.btn_install_upd = QPushButton(self._t("btn_install_update"))
+        self.btn_install_upd.setObjectName("filledBtn")
+        self.btn_install_upd.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.btn_install_upd.setEnabled(False)
+        self.btn_install_upd.clicked.connect(self._start_update_install)
+
+        upd_btn_row.addWidget(self.btn_check_upd)
+        upd_btn_row.addWidget(self.btn_install_upd)
+        upd_vbox.addLayout(upd_btn_row)
+
+        self.upd_status_lbl = QLabel(self._t("upd_status_idle"))
+        self.upd_status_lbl.setWordWrap(True)
+        self.upd_status_lbl.setStyleSheet("color: #C4C6D0; font-size: 12px; padding: 4px 6px;")
+        upd_vbox.addWidget(self.upd_status_lbl)
+
+        layout.addWidget(upd_card)
+        layout.addStretch()
+        return page
+
+    # --- Clock Font & Language Handlers ---
+    def _on_clock_font_selected(self):
+        if self._rebuilding:
+            return
+        fid = str(self.clock_font_combo.currentData() or "original")
+        self._save_from_widgets()
+        if fid != "original":
+            def worker():
+                url, _fam = ensure_clock_font_cached(fid, download_if_missing=True)
+                self._fontCacheFinished.emit(url)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+    def _on_font_cache_finished(self, url: str):
+        if url.startswith("file://"):
+            local_p = url[7:]
+            QFontDatabase.addApplicationFont(local_p)
+            # Touch config so dynais reloads FontLoader if download just completed
+            save_config(self.cfg)
+
+    def _on_language_changed(self):
+        if self._rebuilding:
+            return
+        new_lang = str(self.lang_combo.currentData() or "tr")
+        if new_lang == self.cfg.get("language"):
+            return
+        self.cfg["language"] = new_lang
+        self.tr = get_translations(new_lang)
+        save_config(self.cfg)
+        cur_tab = self.pages.currentIndex()
+        self._build_ui(active_tab=cur_tab)
+
+    # --- Backup & Restore Handlers ---
+    def _apply_restored_state(self, new_cfg: dict, new_sc: list[dict]):
+        self.cfg = new_cfg
+        self.tr = get_translations(self.cfg.get("language", "tr"))
+        self.accent_color = QColor(self.cfg["accent_color"])
+        self.bg_color = QColor(self.cfg["bg_color"])
+        self.text_color = QColor(self.cfg.get("text_color", "#f8fafc"))
+        if new_sc:
+            self.shortcuts = new_sc
+            save_shortcuts(self.shortcuts)
+        save_config(self.cfg)
+        cur_tab = self.pages.currentIndex()
+        self._build_ui(active_tab=cur_tab)
+
+    def _export_backup_dialog(self):
+        default_name = str(Path.home() / "dynais_yedek.json")
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            self._t("btn_export_backup"),
+            default_name,
+            "JSON (*.json)",
+        )
+        if not dest:
+            return
+        try:
+            saved = export_backup_to_file(Path(dest), self.cfg, self.shortcuts)
+            self.bkp_status_lbl.setText(f"{self._t('backup_saved_msg')} {saved}")
+            self.bkp_status_lbl.setVisible(True)
+        except Exception as e:
+            QMessageBox.warning(self, "DynaIS", f"{self._t('backup_err_msg')} {e}")
+
+    def _import_backup_dialog(self):
+        src, _ = QFileDialog.getOpenFileName(
+            self,
+            self._t("btn_import_backup"),
+            str(Path.home()),
+            "JSON (*.json)",
+        )
+        if not src:
+            return
+        try:
+            new_cfg, new_sc = import_backup_from_file(Path(src), DEFAULT_CONFIG)
+            self._apply_restored_state(new_cfg, new_sc)
+            self.bkp_status_lbl.setText(self._t("backup_restored_msg"))
+            self.bkp_status_lbl.setVisible(True)
+        except Exception as e:
+            QMessageBox.warning(self, "DynaIS", f"{self._t('backup_err_msg')} {e}")
+
+    def _create_quick_snapshot(self):
+        try:
+            saved = create_quick_backup(self.cfg, self.shortcuts, tag="snapshot")
+            self.bkp_status_lbl.setText(f"{self._t('backup_saved_msg')} {saved.name}")
+            self.bkp_status_lbl.setVisible(True)
+        except Exception as e:
+            QMessageBox.warning(self, "DynaIS", f"{self._t('backup_err_msg')} {e}")
+
+    def _restore_latest_snapshot(self):
+        latest = get_latest_quick_backup_path()
+        if latest is None:
+            QMessageBox.information(self, "DynaIS", f"{self._t('backup_err_msg')} Yedek bulunamadı")
+            return
+        try:
+            new_cfg, new_sc = import_backup_from_file(latest, DEFAULT_CONFIG)
+            self._apply_restored_state(new_cfg, new_sc)
+            self.bkp_status_lbl.setText(f"{self._t('backup_restored_msg')} — {latest.name}")
+            self.bkp_status_lbl.setVisible(True)
+        except Exception as e:
+            QMessageBox.warning(self, "DynaIS", f"{self._t('backup_err_msg')} {e}")
+
+    # --- GitHub Update Handlers ---
+    def _start_update_check(self):
+        repo = (DEFAULT_GITHUB_REPO or self.cfg.get("github_repo", "")).strip()
+        self._save_from_widgets()
+        if not repo:
+            self.upd_status_lbl.setText(self._t("upd_status_no_repo"))
+            return
+        self.btn_check_upd.setEnabled(False)
+        self.btn_install_upd.setEnabled(False)
+        self.upd_status_lbl.setText(self._t("upd_status_checking"))
+
+        def worker():
+            try:
+                info = check_github_update(repo, APP_VERSION)
+                self._updateCheckFinished.emit(info, "")
+            except Exception as e:
+                self._updateCheckFinished.emit(None, str(e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_check_finished(self, info: object, err: str):
+        self.btn_check_upd.setEnabled(True)
+        if err or not isinstance(info, dict):
+            self._latest_release_info = None
+            self.upd_status_lbl.setText(f"{self._t('upd_status_error')} {err}")
+            return
+
+        self._latest_release_info = info
+        if info.get("has_update"):
+            ver = info.get("tag_name", "")
+            notes = info.get("body", "")[:240]
+            msg = f"{self._t('upd_status_available')} {ver}"
+            if notes:
+                msg += f"\n{notes}"
+            self.upd_status_lbl.setText(msg)
+            self.btn_install_upd.setEnabled(True)
+        else:
+            self.upd_status_lbl.setText(f"{self._t('upd_status_uptodate')} — v{APP_VERSION}")
+            self.btn_install_upd.setEnabled(False)
+
+    def _start_update_install(self):
+        if not self._latest_release_info:
+            return
+        self.btn_check_upd.setEnabled(False)
+        self.btn_install_upd.setEnabled(False)
+        self.upd_status_lbl.setText(self._t("upd_status_downloading"))
+
+        rel_info = dict(self._latest_release_info)
+        cfg_copy = dict(self.cfg)
+        sc_copy = [dict(x) for x in self.shortcuts]
+
+        def worker():
+            try:
+                bkp = install_github_update(rel_info, cfg_copy, sc_copy)
+                self._updateInstallFinished.emit(True, str(bkp.name))
+            except Exception as e:
+                self._updateInstallFinished.emit(False, str(e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_install_finished(self, ok: bool, detail: str):
+        self.btn_check_upd.setEnabled(True)
+        if ok:
+            self.upd_status_lbl.setText(self._t("upd_status_done"))
+        else:
+            self.btn_install_upd.setEnabled(True)
+            self.upd_status_lbl.setText(f"{self._t('upd_status_error')} {detail}")
+
+    # --- Existing Shortcut, Slider & Color Handlers ---
+    def _refresh_shortcut_list(self):
+        self.sc_list.clear()
+        for item in self.shortcuts:
+            lw = QListWidgetItem(
+                QIcon.fromTheme(item["icon"]),
+                f"{item['name']}   —   {item['cmd']}",
+            )
+            self.sc_list.addItem(lw)
+
+    def _on_shortcut_selected(self, row: int):
+        if 0 <= row < len(self.shortcuts):
+            sc = self.shortcuts[row]
+            self.sc_icon_edit.setText(sc["icon"])
+            self.sc_name_edit.setText(sc["name"])
+            self.sc_cmd_edit.setText(sc["cmd"])
+
+    def _on_app_picked(self, idx: int):
+        data = self.app_picker.itemData(idx)
+        if isinstance(data, dict):
+            self.sc_icon_edit.setText(data["icon"])
+            self.sc_name_edit.setText(data["name"][:14])
+            self.sc_cmd_edit.setText(data["cmd"])
+
+    def _add_shortcut(self):
+        name = self.sc_name_edit.text().strip() or "Uygulama"
+        icon = self.sc_icon_edit.text().strip() or "application-x-executable"
+        cmd = self.sc_cmd_edit.text().strip()
+        if not cmd:
+            return
+        self.shortcuts.append({"name": name, "icon": icon, "cmd": cmd})
+        save_shortcuts(self.shortcuts)
+        self._refresh_shortcut_list()
+
+    def _update_selected_shortcut(self):
+        row = self.sc_list.currentRow()
+        if not (0 <= row < len(self.shortcuts)):
+            return
+        name = self.sc_name_edit.text().strip() or "Uygulama"
+        icon = self.sc_icon_edit.text().strip() or "application-x-executable"
+        cmd = self.sc_cmd_edit.text().strip()
+        if not cmd:
+            return
+        self.shortcuts[row] = {"name": name, "icon": icon, "cmd": cmd}
+        save_shortcuts(self.shortcuts)
+        self._refresh_shortcut_list()
+        self.sc_list.setCurrentRow(row)
+
+    def _delete_shortcut(self):
+        row = self.sc_list.currentRow()
+        if 0 <= row < len(self.shortcuts):
+            self.shortcuts.pop(row)
+            save_shortcuts(self.shortcuts)
+            self._refresh_shortcut_list()
+
+    def _move_shortcut(self, delta: int):
+        row = self.sc_list.currentRow()
+        new_row = row + delta
+        if 0 <= row < len(self.shortcuts) and 0 <= new_row < len(self.shortcuts):
+            self.shortcuts[row], self.shortcuts[new_row] = self.shortcuts[new_row], self.shortcuts[row]
+            save_shortcuts(self.shortcuts)
+            self._refresh_shortcut_list()
+            self.sc_list.setCurrentRow(new_row)
+
+    def _reset_shortcuts(self):
+        self.shortcuts = [dict(x) for x in DEFAULT_SHORTCUTS]
+        save_shortcuts(self.shortcuts)
+        self._refresh_shortcut_list()
+
+    def _on_size_changed(self):
+        self.scale_lbl.setText(f"%{self.scale_slider.value()}")
+        self.w_lbl.setText(f"{self.w_slider.value()} px")
+        self.h_lbl.setText(f"{self.h_slider.value()} px")
+        self.sw_lbl.setText(f"{self.sw_slider.value()} px")
+        self.margin_lbl.setText(f"{self.margin_slider.value()} px")
+        self._save_from_widgets()
+
+    def _on_anim_speed_changed(self, val: int):
+        self.anim_lbl.setText(f"{val} ms")
+        self._save_from_widgets()
+
+    def _on_opacity_changed(self, val: int):
+        self.op_lbl.setText(f"%{val}")
+        self._save_from_widgets()
+
+    def _apply_preset(self, bg: str, acc: str, txt: str, op_pct: int):
+        self.bg_color = QColor(bg)
+        self.accent_color = QColor(acc)
+        self.text_color = QColor(txt)
+        self.op_slider.setValue(op_pct)
+        self._save_from_widgets()
+
+    def _open_custom_theme_wizard(self):
+        c_bg = QColorDialog.getColor(self.bg_color, self, self._t("btn_pick_bg"))
+        if c_bg.isValid():
+            self.bg_color = c_bg
+        c_acc = QColorDialog.getColor(self.accent_color, self, self._t("btn_pick_accent"))
+        if c_acc.isValid():
+            self.accent_color = c_acc
+        c_txt = QColorDialog.getColor(self.text_color, self, self._t("btn_pick_text"))
+        if c_txt.isValid():
+            self.text_color = c_txt
+        self._save_from_widgets()
+
+    def _pick_bg_color(self):
+        c = QColorDialog.getColor(self.bg_color, self, self._t("btn_pick_bg"))
+        if c.isValid():
+            self.bg_color = c
+            self._save_from_widgets()
+
+    def _pick_accent_color(self):
+        c = QColorDialog.getColor(self.accent_color, self, self._t("btn_pick_accent"))
+        if c.isValid():
+            self.accent_color = c
+            self._save_from_widgets()
+
+    def _pick_text_color(self):
+        c = QColorDialog.getColor(self.text_color, self, self._t("btn_pick_text"))
+        if c.isValid():
+            self.text_color = c
+            self._save_from_widgets()
+
+    def _save_from_widgets(self):
+        if self._rebuilding:
+            return
+        self.cfg["scale_pct"] = self.scale_slider.value()
+        self.cfg["idle_width"] = self.w_slider.value()
+        self.cfg["idle_height"] = self.h_slider.value()
+        self.cfg["search_width"] = self.sw_slider.value()
+        self.cfg["margin_top"] = self.margin_slider.value()
+        self.cfg["font_size"] = self.font_spin.value()
+        self.cfg["clock_24h"] = bool(self.clock_combo.currentData())
+        cf_val = str(self.clock_font_combo.currentData() or "original")
+        if cf_val in CLOCK_FONT_MAP:
+            self.cfg["clock_font"] = cf_val
+        self.cfg["idle_mode"] = self.idle_combo.currentData()
+        self.cfg["show_shortcut_labels"] = self.sc_label_cb.isChecked()
+        self.cfg["bt_hide_unnamed"] = self.bt_unnamed_cb.isChecked()
+        self.cfg["power_lock"] = self.pwr_lock_cb.isChecked()
+        self.cfg["power_suspend"] = self.pwr_suspend_cb.isChecked()
+        self.cfg["power_logout"] = self.pwr_logout_cb.isChecked()
+        self.cfg["power_reboot"] = self.pwr_reboot_cb.isChecked()
+        self.cfg["power_poweroff"] = self.pwr_poweroff_cb.isChecked()
+        self.cfg["show_battery"] = self.bat_cb.isChecked()
+        self.cfg["show_cpu"] = self.cpu_cb.isChecked()
+        self.cfg["show_ram"] = self.ram_cb.isChecked()
+        self.cfg["anim_duration_ms"] = self.anim_slider.value()
+        self.cfg["media_effect"] = self.fx_combo.currentData()
+        self.cfg["hide_in_fullscreen"] = self.fs_cb.isChecked()
+        self.cfg["show_osd"] = self.osd_cb.isChecked()
+        self.cfg["hover_expand"] = self.hover_cb.isChecked()
+        self.cfg["reduce_motion"] = self.motion_cb.isChecked()
+        self.cfg["slider_timeout_ms"] = self.slider_spin.value()
+        self.cfg["notification_timeout_ms"] = self.notif_spin.value()
+        self.cfg["media_collapse_ms"] = self.media_spin.value()
+        self.cfg["bg_color"] = self.bg_color.name()
+        self.cfg["accent_color"] = self.accent_color.name()
+        self.cfg["text_color"] = self.text_color.name()
+        self.cfg["bg_opacity"] = self.op_slider.value() / 100.0
+        self.cfg["github_repo"] = DEFAULT_GITHUB_REPO or self.cfg.get("github_repo", "")
+        if STYLE_CSS.exists():
+            try:
+                STYLE_CSS.unlink()
+            except OSError:
+                pass
+        save_config(self.cfg)
+
+    def _run_ctl(self, args: list[str]):
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = str(Path.home() / ".local" / "lib")
+        try:
+            subprocess.Popen([str(DYNAIS_CTL)] + args, env=env)
+        except Exception as e:
+            QMessageBox.warning(self, "DynaIS", str(e))
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    win = DynaisSettingsWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
