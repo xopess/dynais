@@ -1,6 +1,6 @@
 # DynaIS — Universal Dynamic Island & Control Center for Linux
 
-**DynaIS (`v1.0.0`)** is a lightweight, high-FPS, Apple-inspired **Dynamic Island & Control Center** for Linux desktops (Wayland & X11). Built with Python, PySide6 (QtQuick / QML), and `layer-shell-qt`, it delivers smooth animations, live media controls, system notifications, a Windows-style Task Manager, quick hardware toggles, and a Material 3 Customization Center.
+**DynaIS (`v1.0.0`)** for Linux desktops (Wayland & X11). Built with Python, PySide6 (QtQuick / QML), and `layer-shell-qt`, it delivers smooth animations, live media controls, system notifications, a Windows-style Task Manager, quick hardware toggles, and a Material 3 Customization Center.
 
 ---
 
@@ -18,12 +18,12 @@
   - **Right Page — Extra Toggles & App Shortcuts:** `Hotspot`, `Night Light`, `Airplane Mode`, `Do Not Disturb`, and customizable application shortcuts with right-click context actions (`New Tab`, `New Window`, `Private Window`, `.desktop` actions).
   - Switch pages smoothly using the footer arrows, page dots, or mouse wheel.
 
-- **Material 3 Customization Center (`dynais-settings`)**
+
   - **40 License-Free Clock Fonts** (SIL Open Font License 1.1) + Original default font.
   - **40 Languages** with instant live UI switching.
   - **Theme Presets & Custom Colors:** 9 built-in themes + custom background, accent, text colors, and opacity.
   - **Backup & Restore:** Export/import settings and shortcuts to JSON or create quick snapshots.
-  - **Built-in GitHub Updater:** Checks for new releases and updates binaries atomically while preserving your configuration.
+  
 
 ---
 
