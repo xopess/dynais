@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DynaIS Dynamic Island Daemon v1.0.0 (Wayland Layer-Shell Engine)
+DynaIS Dynamic Island Daemon v2.0.0 (Wayland Layer-Shell Engine)
 - Zero emojis: all system icons are crisp anti-aliased vector Canvas paths
 - All application shortcuts & active media players use genuine desktop application icons
 - iOS-style Multi-Task Split Dynamic Island: primary task in main pill, secondary task in detached circular bubble on the right; tap bubble to swap active tasks
@@ -13,6 +13,7 @@ DynaIS Dynamic Island Daemon v1.0.0 (Wayland Layer-Shell Engine)
 """
 
 import base64
+import calendar
 import ctypes
 import gc
 import glob
@@ -32,6 +33,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 _DYNAIS_SHARE = Path.home() / ".local" / "share" / "dynais"
@@ -79,7 +81,7 @@ from PySide6.QtDBus import QDBusConnection
 from PySide6.QtGui import QColor, QGuiApplication, QIcon, QImage, QMouseEvent, QRegion
 from PySide6.QtQml import QQmlApplicationEngine
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 
 CONFIG_DIR = Path.home() / ".config" / "dynais"
 CONFIG_TOML = CONFIG_DIR / "config.toml"
@@ -105,17 +107,20 @@ DEFAULT_CFG = {
     "power_logout": False,
     "power_reboot": True,
     "power_poweroff": True,
+    "power_compact": False,
     "show_osd": True,
+    "notif_click_activate": True,
     "hide_in_fullscreen": True,
     "show_cpu": True,
     "show_ram": True,
     "show_battery": True,
     "anim_duration_ms": 220,
-    "media_effect": "aurora",
+    "media_effect": "prism",
     "media_collapse_ms": 2800,
     "slider_timeout_ms": 1400,
     "notification_timeout_ms": 3200,
     "hover_expand": True,
+    "media_cc_click_mode": "double",
     "reduce_motion": False,
     "visualizer_bars": 14,
     "bg_color": "#0d0e13",
@@ -625,6 +630,7 @@ def parse_config() -> dict:
                     "hover_expand",
                     "reduce_motion",
                     "show_osd",
+                    "notif_click_activate",
                     "hide_in_fullscreen",
                     "show_cpu",
                     "show_ram",
@@ -637,9 +643,10 @@ def parse_config() -> dict:
                     "power_logout",
                     "power_reboot",
                     "power_poweroff",
+                    "power_compact",
                 ):
                     cfg[k] = v_clean.lower() == "true"
-                elif k in ("idle_mode", "bg_color", "accent_color", "text_color", "media_effect", "clock_font", "language", "github_repo"):
+                elif k in ("idle_mode", "bg_color", "accent_color", "text_color", "media_effect", "media_cc_click_mode", "clock_font", "language", "github_repo"):
                     cfg[k] = sanitize_toml_str(v_clean)
                 elif k == "bg_opacity":
                     try:
@@ -672,17 +679,20 @@ def write_config_key(key: str, value) -> None:
         f"power_logout = {'true' if cfg.get('power_logout', False) else 'false'}",
         f"power_reboot = {'true' if cfg.get('power_reboot', True) else 'false'}",
         f"power_poweroff = {'true' if cfg.get('power_poweroff', True) else 'false'}",
+        f"power_compact = {'true' if cfg.get('power_compact', False) else 'false'}",
         f"show_osd = {'true' if cfg['show_osd'] else 'false'}",
+        f"notif_click_activate = {'true' if cfg.get('notif_click_activate', True) else 'false'}",
         f"hide_in_fullscreen = {'true' if cfg.get('hide_in_fullscreen', True) else 'false'}",
         f"show_cpu = {'true' if cfg.get('show_cpu', True) else 'false'}",
         f"show_ram = {'true' if cfg.get('show_ram', True) else 'false'}",
         f"show_battery = {'true' if cfg.get('show_battery', True) else 'false'}",
         f"anim_duration_ms = {int(cfg.get('anim_duration_ms', 220))}",
-        f'media_effect = "{sanitize_toml_str(cfg.get("media_effect", "aurora"), 24)}"',
+        f'media_effect = "{sanitize_toml_str(cfg.get("media_effect", "prism"), 24)}"',
         f"media_collapse_ms = {int(cfg['media_collapse_ms'])}",
         f"slider_timeout_ms = {int(cfg['slider_timeout_ms'])}",
         f"notification_timeout_ms = {int(cfg['notification_timeout_ms'])}",
         f"hover_expand = {'true' if cfg['hover_expand'] else 'false'}",
+        f'media_cc_click_mode = "{sanitize_toml_str(cfg.get("media_cc_click_mode", "double"), 16)}"',
         f"reduce_motion = {'true' if cfg['reduce_motion'] else 'false'}",
         f"visualizer_bars = {int(cfg['visualizer_bars'])}",
         f'bg_color = "{sanitize_toml_str(cfg["bg_color"], 16)}"',
@@ -745,11 +755,13 @@ class DynaisBridge(QObject):
     searchChanged = Signal()
     fsCursorChanged = Signal()
     taskListChanged = Signal()
+    notifHistoryChanged = Signal()
+    calendarChanged = Signal()
 
     _ipcEvent = Signal(str, str, str)
     _volEvent = Signal(int, bool)
     _briEvent = Signal(int)
-    _notifEvent = Signal(str, str, str, str)
+    _notifEvent = Signal(int, str, str, str, str, list, str, bool)
     _wifiScanDone = Signal(list)
     _btScanDone = Signal(list)
     _artFetched = Signal(str, str, str)
@@ -801,6 +813,21 @@ class DynaisBridge(QObject):
         self._notif_title = ""
         self._notif_body = ""
         self._notif_icon_url = ""
+        self._notif_dbus_id = 0
+        self._notif_actions = []
+        self._notif_desktop_entry = ""
+        self._notif_app_name = ""
+        self._notif_has_default = False
+        self._notif_history = self._load_notif_history()
+        self._notif_seq = max((int(n.get("id", 0)) for n in self._notif_history), default=0)
+
+        now_dt = datetime.now()
+        self._cal_year = now_dt.year
+        self._cal_month = now_dt.month
+        self._cal_selected_date = now_dt.strftime("%Y-%m-%d")
+        self._cal_events = self._load_cal_events()
+        self._cal_seq = max((int(e.get("id", 0)) for e in self._cal_events), default=0)
+        self._cal_input_active = False
 
         self._has_media = False
         self._is_playing = False
@@ -1262,7 +1289,7 @@ class DynaisBridge(QObject):
         return "idle" if self._cfg["idle_mode"] == "pill" else "hidden"
 
     def _on_cc_leave_timeout(self):
-        if self._wifi_password_ssid or self._search_query:
+        if self._wifi_password_ssid or self._search_query or self._cal_input_active:
             return
         self._on_collapse_timeout()
 
@@ -1302,6 +1329,9 @@ class DynaisBridge(QObject):
                     self._primary_player_idx = i
             self._apply_selected_player()
         self._update_secondary_bubble_info()
+        if self._mode == "notification":
+            self._collapse_timer.stop()
+            self._mode = "media_compact"
         self.mediaChanged.emit()
         self.stateChanged.emit()
 
@@ -1347,6 +1377,13 @@ class DynaisBridge(QObject):
                 self._collapse_timer.start(500)
 
     @Slot()
+    def openMediaExpanded(self):
+        if self._has_media:
+            self._collapse_timer.stop()
+            self._mode = "media_expanded"
+            self.stateChanged.emit()
+
+    @Slot()
     def onPillClicked(self):
         self._collapse_timer.stop()
         self._cc_leave_timer.stop()
@@ -1363,6 +1400,323 @@ class DynaisBridge(QObject):
     def closeControlCenter(self):
         self._cc_leave_timer.stop()
         self._on_collapse_timeout()
+
+    @Slot()
+    def dismissNotification(self):
+        self._collapse_timer.stop()
+        if self._mode == "notification":
+            self._on_collapse_timeout()
+
+    def _notif_history_path(self) -> Path:
+        return Path.home() / ".config" / "dynais" / "notifications.json"
+
+    def _load_notif_history(self) -> list:
+        try:
+            p = self._notif_history_path()
+            if p.exists():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return data[:30]
+        except Exception:
+            pass
+        return []
+
+    def _save_notif_history(self):
+        try:
+            p = self._notif_history_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(self._notif_history[:30], ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _record_notification(
+        self,
+        title: str,
+        body: str,
+        icon_url: str,
+        dbus_id: int = 0,
+        actions: list | None = None,
+        desktop_entry: str = "",
+        app_name: str = "",
+        has_default: bool = False,
+    ):
+        self._notif_seq += 1
+        self._notif_history.insert(0, {
+            "id": self._notif_seq,
+            "dbusId": int(dbus_id),
+            "title": title,
+            "body": body,
+            "iconUrl": icon_url,
+            "time": datetime.now().strftime("%H:%M"),
+            "actions": list(actions or []),
+            "desktopEntry": desktop_entry,
+            "appName": app_name,
+            "hasDefault": bool(has_default),
+        })
+        if len(self._notif_history) > 30:
+            self._notif_history = self._notif_history[:30]
+        self._save_notif_history()
+        self.notifHistoryChanged.emit()
+
+    def _invoke_or_focus_app(
+        self,
+        dbus_id: int,
+        action_key: str,
+        desktop_entry: str,
+        app_name: str,
+        has_default: bool,
+        fallback_launch: bool,
+    ):
+        invoked_dbus = False
+        if dbus_id > 0 and (action_key != "default" or has_default):
+            try:
+                import dbus
+
+                bus = getattr(self, "_suppress_bus", None) or dbus.SessionBus()
+                nm = dbus.Interface(
+                    bus.get_object("org.freedesktop.Notifications", "/org/freedesktop/Notifications"),
+                    "org.kde.NotificationManager",
+                )
+                nm.InvokeAction(dbus.UInt32(dbus_id), str(action_key))
+                invoked_dbus = True
+            except Exception:
+                pass
+
+        if fallback_launch and not invoked_dbus:
+            if not self._desktop_apps:
+                self._desktop_apps = scan_desktop_applications()
+            de_low = (desktop_entry or "").strip().lower()
+            if de_low.endswith(".desktop"):
+                de_low = de_low[:-8]
+            an_low = (app_name or "").strip().lower()
+            target_cmd = ""
+            for app in self._desktop_apps:
+                aid = str(app.get("id", "")).lower()
+                if aid.endswith(".desktop"):
+                    aid = aid[:-8]
+                aname = str(app.get("name", "")).lower()
+                if (de_low and (aid == de_low or de_low in aid)) or (an_low and (aname == an_low or aid == an_low)):
+                    target_cmd = str(app.get("cmd", ""))
+                    break
+            if target_cmd:
+                self.launchShortcut(target_cmd)
+
+    @Slot(str)
+    def invokeCurrentNotificationAction(self, action_key: str):
+        self._invoke_or_focus_app(
+            self._notif_dbus_id,
+            action_key,
+            self._notif_desktop_entry,
+            self._notif_app_name,
+            self._notif_has_default,
+            False,
+        )
+        self.dismissNotification()
+
+    @Slot()
+    def activateCurrentNotification(self):
+        if not self._cfg.get("notif_click_activate", True):
+            self.onPillClicked()
+            return
+        self._invoke_or_focus_app(
+            self._notif_dbus_id,
+            "default",
+            self._notif_desktop_entry,
+            self._notif_app_name,
+            self._notif_has_default,
+            True,
+        )
+        self.dismissNotification()
+
+    @Slot(int, str)
+    def invokeHistoryNotificationAction(self, hist_id: int, action_key: str):
+        for n in self._notif_history:
+            if n.get("id") == hist_id:
+                self._invoke_or_focus_app(
+                    int(n.get("dbusId", 0)),
+                    action_key,
+                    str(n.get("desktopEntry", "")),
+                    str(n.get("appName", "") or n.get("title", "")),
+                    bool(n.get("hasDefault", False)),
+                    False,
+                )
+                break
+
+    @Slot(int)
+    def activateHistoryNotification(self, hist_id: int):
+        if not self._cfg.get("notif_click_activate", True):
+            return
+        for n in self._notif_history:
+            if n.get("id") == hist_id:
+                self._invoke_or_focus_app(
+                    int(n.get("dbusId", 0)),
+                    "default",
+                    str(n.get("desktopEntry", "")),
+                    str(n.get("appName", "") or n.get("title", "")),
+                    bool(n.get("hasDefault", False)),
+                    True,
+                )
+                self.closeControlCenter()
+                break
+
+    @Slot(int)
+    def removeNotification(self, notif_id: int):
+        self._notif_history = [n for n in self._notif_history if n.get("id") != notif_id]
+        self._save_notif_history()
+        self.notifHistoryChanged.emit()
+
+    @Slot()
+    def clearNotifications(self):
+        self._notif_history = []
+        self._save_notif_history()
+        self.notifHistoryChanged.emit()
+
+    # --- In-Island Calendar & Planner Methods ---
+    def _cal_events_path(self) -> Path:
+        return Path.home() / ".config" / "dynais" / "calendar_events.json"
+
+    def _load_cal_events(self) -> list:
+        try:
+            p = self._cal_events_path()
+            if p.exists():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return data
+        except Exception:
+            pass
+        return []
+
+    def _save_cal_events(self):
+        try:
+            p = self._cal_events_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(self._cal_events, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _cal_month_names(self) -> list[str]:
+        lang = str(self._cfg.get("language", "tr")).lower()
+        if lang == "tr":
+            return ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"]
+        return ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+    def _cal_weekday_headers(self) -> list[str]:
+        lang = str(self._cfg.get("language", "tr")).lower()
+        if lang == "tr":
+            return ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"]
+        return ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+    def _build_cal_month_title(self) -> str:
+        names = self._cal_month_names()
+        m_name = names[max(0, min(11, self._cal_month - 1))]
+        return f"{m_name} {self._cal_year}"
+
+    def _build_cal_selected_date_text(self) -> str:
+        try:
+            y, m, d = [int(x) for x in self._cal_selected_date.split("-")]
+            names = self._cal_month_names()
+            return f"{d} {names[max(0, min(11, m - 1))]} {y}"
+        except Exception:
+            return self._cal_selected_date
+
+    def _build_cal_days(self) -> list:
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        counts: dict[str, int] = {}
+        for ev in self._cal_events:
+            ds = str(ev.get("date", ""))
+            counts[ds] = counts.get(ds, 0) + 1
+        cal = calendar.Calendar(firstweekday=0)
+        dates = list(cal.itermonthdates(self._cal_year, self._cal_month))
+        while len(dates) < 42:
+            last_d = dates[-1]
+            dates.append(datetime.fromordinal(last_d.toordinal() + 1).date())
+        dates = dates[:42]
+        cells = []
+        for d in dates:
+            ds = d.strftime("%Y-%m-%d")
+            cells.append({
+                "dateStr": ds,
+                "dayNum": d.day,
+                "inMonth": d.month == self._cal_month,
+                "isToday": ds == today_str,
+                "isSelected": ds == self._cal_selected_date,
+                "eventCount": counts.get(ds, 0),
+            })
+        return cells
+
+    def _build_cal_selected_events(self) -> list:
+        items = [dict(e) for e in self._cal_events if e.get("date") == self._cal_selected_date]
+        items.sort(key=lambda x: (str(x.get("time", "") or "99:99"), int(x.get("id", 0))))
+        return items
+
+    @Slot(int)
+    def calChangeMonth(self, delta: int):
+        if delta == 0:
+            now_dt = datetime.now()
+            self._cal_year = now_dt.year
+            self._cal_month = now_dt.month
+            self._cal_selected_date = now_dt.strftime("%Y-%m-%d")
+        else:
+            m = self._cal_month + delta
+            y = self._cal_year
+            while m < 1:
+                m += 12
+                y -= 1
+            while m > 12:
+                m -= 12
+                y += 1
+            self._cal_year = y
+            self._cal_month = m
+        self.calendarChanged.emit()
+
+    @Slot(str)
+    def calSelectDate(self, date_str: str):
+        if not date_str:
+            return
+        self._cal_selected_date = date_str
+        try:
+            y, m, _ = [int(x) for x in date_str.split("-")]
+            self._cal_year = y
+            self._cal_month = m
+        except Exception:
+            pass
+        self.calendarChanged.emit()
+
+    @Slot(str, str)
+    def calAddEvent(self, time_str: str, title: str):
+        clean_title = (title or "").strip()
+        if not clean_title:
+            return
+        clean_time = (time_str or "").strip()
+        self._cal_seq += 1
+        self._cal_events.append({
+            "id": self._cal_seq,
+            "date": self._cal_selected_date,
+            "time": clean_time,
+            "title": clean_title,
+            "done": False,
+        })
+        self._save_cal_events()
+        self.calendarChanged.emit()
+
+    @Slot(int)
+    def calToggleEventDone(self, event_id: int):
+        for ev in self._cal_events:
+            if ev.get("id") == event_id:
+                ev["done"] = not bool(ev.get("done", False))
+                break
+        self._save_cal_events()
+        self.calendarChanged.emit()
+
+    @Slot(int)
+    def calRemoveEvent(self, event_id: int):
+        self._cal_events = [e for e in self._cal_events if e.get("id") != event_id]
+        self._save_cal_events()
+        self.calendarChanged.emit()
+
+    @Slot(bool)
+    def setCalInputActive(self, active: bool):
+        self._cal_input_active = bool(active)
 
     # --- In-Island Wi-Fi & Bluetooth Sub-Menu Methods ---
     @Slot(str)
@@ -2754,17 +3108,47 @@ class DynaisBridge(QObject):
         self.stateChanged.emit()
         self._collapse_timer.start(max(600, int(self._cfg["slider_timeout_ms"])))
 
-    def _handle_notif_event(self, app_name: str, app_icon: str, title: str, body: str):
-        if self._dnd_on or self._mode == "control_center":
+    def _handle_notif_event(
+        self,
+        dbus_id: int,
+        app_name: str,
+        app_icon: str,
+        title: str,
+        body: str,
+        actions: list,
+        desktop_entry: str,
+        has_default: bool,
+    ):
+        if self._dnd_on:
             return
         clean_title = title.strip() or app_name.strip() or self._tr.get("notif_default", "Bildirim")
         clean_body = re.sub(r"<[^>]+>", "", body).strip()
         if not clean_body and app_name.strip() and app_name.strip().lower() != clean_title.lower():
             clean_body = app_name.strip()
-        icon_url = resolve_icon_to_url(app_icon, app_name, app_name)
+        icon_hint = app_icon or desktop_entry or app_name
+        icon_url = resolve_icon_to_url(icon_hint, desktop_entry or app_name, app_name)
+        clean_icon = icon_url if icon_url and "application-x-executable" not in icon_url else ""
+        clean_actions = list(actions or [])[:3]
+        self._record_notification(
+            clean_title,
+            clean_body,
+            clean_icon,
+            dbus_id=dbus_id,
+            actions=clean_actions,
+            desktop_entry=desktop_entry,
+            app_name=app_name,
+            has_default=has_default,
+        )
+        if self._mode == "control_center":
+            return
         self._notif_title = clean_title
         self._notif_body = clean_body
-        self._notif_icon_url = icon_url if icon_url and "application-x-executable" not in icon_url else ""
+        self._notif_icon_url = clean_icon
+        self._notif_dbus_id = int(dbus_id)
+        self._notif_actions = clean_actions
+        self._notif_desktop_entry = desktop_entry
+        self._notif_app_name = app_name
+        self._notif_has_default = bool(has_default)
         self._mode = "notification"
         self.stateChanged.emit()
         self._collapse_timer.start(max(1000, int(self._cfg["notification_timeout_ms"])))
@@ -2803,9 +3187,15 @@ class DynaisBridge(QObject):
             self.stateChanged.emit()
             self._collapse_timer.start(max(600, int(self._cfg["slider_timeout_ms"])))
         elif kind == "notify":
+            self._record_notification(arg1, arg2, "")
             self._notif_title = arg1
             self._notif_body = arg2
             self._notif_icon_url = ""
+            self._notif_dbus_id = 0
+            self._notif_actions = []
+            self._notif_desktop_entry = ""
+            self._notif_app_name = arg1
+            self._notif_has_default = False
             self._mode = "notification"
             self.stateChanged.emit()
             self._collapse_timer.start(max(1000, int(self._cfg["notification_timeout_ms"])))
@@ -2847,6 +3237,9 @@ class DynaisBridge(QObject):
     notifTitle = Property(str, lambda self: self._notif_title, notify=stateChanged)
     notifBody = Property(str, lambda self: self._notif_body, notify=stateChanged)
     notifIconUrl = Property(str, lambda self: self._notif_icon_url, notify=stateChanged)
+    notifDbusId = Property(int, lambda self: int(self._notif_dbus_id), notify=stateChanged)
+    notifActions = Property("QVariantList", lambda self: list(self._notif_actions), notify=stateChanged)
+    notifClickActivate = Property(bool, lambda self: bool(self._cfg.get("notif_click_activate", True)), notify=configChanged)
 
     hasMedia = Property(bool, lambda self: self._has_media, notify=mediaChanged)
     isPlaying = Property(bool, lambda self: self._is_playing, notify=mediaChanged)
@@ -2904,6 +3297,13 @@ class DynaisBridge(QObject):
     taskSort = Property(str, lambda self: self._task_sort, notify=taskListChanged)
     netTotalText = Property(str, lambda self: self._net_total_text, notify=taskListChanged)
     powerButtons = Property("QVariantList", _enabled_power_buttons, notify=configChanged)
+    powerCompact = Property(bool, lambda self: bool(self._cfg.get("power_compact", False)), notify=configChanged)
+    notifHistory = Property("QVariantList", lambda self: list(self._notif_history), notify=notifHistoryChanged)
+    calMonthTitle = Property(str, _build_cal_month_title, notify=calendarChanged)
+    calWeekdayHeaders = Property("QVariantList", _cal_weekday_headers, notify=configChanged)
+    calDays = Property("QVariantList", _build_cal_days, notify=calendarChanged)
+    calSelectedDateText = Property(str, _build_cal_selected_date_text, notify=calendarChanged)
+    calSelectedEvents = Property("QVariantList", _build_cal_selected_events, notify=calendarChanged)
     showShortcutLabels = Property(bool, lambda self: bool(self._cfg.get("show_shortcut_labels", True)), notify=configChanged)
     clock24h = Property(bool, lambda self: bool(self._cfg.get("clock_24h", True)), notify=configChanged)
     clockFontUrl = Property(str, lambda self: self._clock_font_url, notify=configChanged)
@@ -2915,7 +3315,9 @@ class DynaisBridge(QObject):
     idleHeight = Property(int, lambda self: int(self._cfg["idle_height"]), notify=configChanged)
     scaleFactor = Property(float, lambda self: float(self._cfg["scale_pct"]) / 100.0, notify=configChanged)
     animDuration = Property(int, lambda self: max(60, int(self._cfg.get("anim_duration_ms", 220))), notify=configChanged)
-    mediaEffect = Property(str, lambda self: str(self._cfg.get("media_effect", "aurora")), notify=configChanged)
+    mediaEffect = Property(str, lambda self: str(self._cfg.get("media_effect", "prism")), notify=configChanged)
+    hoverExpand = Property(bool, lambda self: bool(self._cfg.get("hover_expand", True)), notify=configChanged)
+    mediaCcClickMode = Property(str, lambda self: str(self._cfg.get("media_cc_click_mode", "double")), notify=configChanged)
     bgColor = Property(str, lambda self: str(self._cfg["bg_color"]), notify=configChanged)
     bgOpacity = Property(float, lambda self: float(self._cfg["bg_opacity"]), notify=configChanged)
     accentColor = Property(str, lambda self: str(self._cfg["accent_color"]), notify=configChanged)
@@ -3056,48 +3458,78 @@ def start_brightness_watcher(bridge: DynaisBridge):
 
 
 def start_notification_watcher(bridge: DynaisBridge):
-    """Intercepts org.freedesktop.Notifications.Notify calls across all Linux DEs and suppresses native corner popups."""
+    """Intercepts notifications with full actions, desktop-entry hints, and KDE NotificationWatcher IDs."""
 
-    def suppress_native_popups():
+    def suppress_native_popups() -> bool:
+        has_kde_watcher = False
         try:
             import dbus
 
             bus = dbus.SessionBus()
-            notif = dbus.Interface(
-                bus.get_object("org.freedesktop.Notifications", "/org/freedesktop/Notifications"),
-                "org.freedesktop.Notifications",
-            )
-            # Keep a reference on bridge so the session DBus connection stays open until dynais exits
+            obj = bus.get_object("org.freedesktop.Notifications", "/org/freedesktop/Notifications")
+            notif = dbus.Interface(obj, "org.freedesktop.Notifications")
             bridge._suppress_bus = bus
             bridge._suppress_cookie = int(
                 notif.Inhibit("dynais", "DynaIS bildirimleri gosteriyor", dbus.Dictionary({}, signature="sv"))
             )
+            try:
+                nm = dbus.Interface(obj, "org.kde.NotificationManager")
+                nm.RegisterWatcher()
+                has_kde_watcher = True
+            except Exception:
+                pass
         except Exception:
             pass
+        return has_kde_watcher
 
     def run():
-        suppress_native_popups()
+        has_kde_watcher = suppress_native_popups()
+        match_expr = (
+            "type='method_call',interface='org.kde.NotificationWatcher',member='Notify'"
+            if has_kde_watcher
+            else "type='method_call',interface='org.freedesktop.Notifications',member='Notify'"
+        )
         try:
             proc = subprocess.Popen(
-                [
-                    "dbus-monitor",
-                    "--session",
-                    "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
-                ],
+                ["dbus-monitor", "--session", match_expr],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
             )
             in_notify = False
+            top_uints = []
             str_args = []
             collecting_str = False
             cur_str = []
+            array_idx = 0
+            raw_actions = []
+            desktop_entry = ""
+            awaiting_de_val = False
 
             def flush_notify():
                 if len(str_args) >= 4:
                     app_name, app_icon, summary, body = str_args[0], str_args[1], str_args[2], str_args[3]
                     if app_name.lower() != "dynais":
-                        bridge._notifEvent.emit(app_name, app_icon, summary, body)
+                        dbus_id = int(top_uints[0]) if (has_kde_watcher and top_uints) else 0
+                        actions_list = []
+                        has_default = False
+                        for i in range(0, len(raw_actions) - 1, 2):
+                            k = raw_actions[i]
+                            lbl = raw_actions[i + 1].strip()
+                            if k == "default":
+                                has_default = True
+                            elif k and lbl:
+                                actions_list.append({"key": k, "label": lbl})
+                        bridge._notifEvent.emit(
+                            dbus_id,
+                            app_name,
+                            app_icon,
+                            summary,
+                            body,
+                            actions_list,
+                            desktop_entry,
+                            has_default,
+                        )
 
             for raw_line in proc.stdout:
                 line = raw_line.rstrip("\n")
@@ -3105,9 +3537,14 @@ def start_notification_watcher(bridge: DynaisBridge):
                     if in_notify:
                         flush_notify()
                     in_notify = True
+                    top_uints = []
                     str_args = []
                     collecting_str = False
                     cur_str = []
+                    array_idx = 0
+                    raw_actions = []
+                    desktop_entry = ""
+                    awaiting_de_val = False
                     continue
 
                 if not in_notify:
@@ -3129,16 +3566,41 @@ def start_notification_watcher(bridge: DynaisBridge):
                         cur_str.append(line)
                     continue
 
-                if line.startswith('   string "'):
-                    rest = line[len('   string "'):]
-                    if rest.endswith('"') and not rest.endswith('\\"'):
-                        str_args.append(rest[:-1].replace('\\"', '"'))
-                    else:
-                        collecting_str = True
-                        cur_str = [rest]
-                elif line.startswith("   array [") and len(str_args) >= 4:
-                    flush_notify()
-                    in_notify = False
+                if array_idx == 0:
+                    if line.startswith("   uint32 "):
+                        try:
+                            top_uints.append(int(line.split()[1]))
+                        except Exception:
+                            pass
+                    elif line.startswith('   string "'):
+                        rest = line[len('   string "'):]
+                        if rest.endswith('"') and not rest.endswith('\\"'):
+                            str_args.append(rest[:-1].replace('\\"', '"'))
+                        else:
+                            collecting_str = True
+                            cur_str = [rest]
+                    elif line.startswith("   array ["):
+                        array_idx = 1
+                elif array_idx == 1:
+                    if line.startswith('      string "') and line.endswith('"'):
+                        val = line[len('      string "'):-1].replace('\\"', '"')
+                        raw_actions.append(val)
+                    elif line.startswith("   array ["):
+                        array_idx = 2
+                    elif line.startswith("   int32 "):
+                        flush_notify()
+                        in_notify = False
+                elif array_idx == 2:
+                    if line.strip() == 'string "desktop-entry"':
+                        awaiting_de_val = True
+                    elif awaiting_de_val and 'string "' in line:
+                        m = re.search(r'string "(.*)"', line)
+                        if m:
+                            desktop_entry = m.group(1)
+                        awaiting_de_val = False
+                    elif line.startswith("   int32 "):
+                        flush_notify()
+                        in_notify = False
         except Exception:
             pass
 
@@ -3149,6 +3611,7 @@ def start_notification_watcher(bridge: DynaisBridge):
 QML_SOURCE = """
 import QtQuick
 import QtQuick.Window
+import QtQuick.Effects
 import org.kde.layershell 1.0 as LayerShell
 
 Window {
@@ -3174,7 +3637,7 @@ Window {
     property bool fsPeek: false
     property bool powerMenuOpen: false
     property bool btSettingsOpen: false
-    property int ccPage: 1
+    property int ccPage: 2
     property int ctxTaskIdx: -1
     property var ctxTaskData: ({})
     property double lastWheelMs: 0
@@ -3190,7 +3653,7 @@ Window {
     property bool isSearching: Bridge.searchQuery !== ""
     property int searchSelIdx: 0
     property bool isActivePopup: mode === "slider" || mode === "notification" || mode === "media_expanded" || mode === "control_center" || isSearching
-    property bool hasSecondTask: root.mode === "media_compact" && Bridge.hasMedia && !root.isSearching
+    property bool hasSecondTask: (root.mode === "media_compact" || root.mode === "notification") && Bridge.hasMedia && !root.isSearching
     readonly property string defaultFontFamily: Qt.application.font.family
 
     FontLoader {
@@ -3213,7 +3676,7 @@ Window {
         var dy = event.angleDelta ? event.angleDelta.y : 0;
         var delta = Math.abs(dx) > Math.abs(dy) ? dx : dy;
         if (delta < -10) {
-            root.ccPage = Math.min(2, root.ccPage + 1);
+            root.ccPage = Math.min(4, root.ccPage + 1);
             root.lastWheelMs = now;
         } else if (delta > 10) {
             root.ccPage = Math.max(0, root.ccPage - 1);
@@ -3245,66 +3708,318 @@ Window {
         property color col2: Bridge.coverColor2
         property real cornerRadius: height * 0.5
         property bool activeAnim: Bridge.isPlaying && visible && effectKind !== "none" && !Bridge.reduceMotion
+        property real beatPhase: 0.0
 
         anchors.fill: parent
         opacity: Bridge.isPlaying && effectKind !== "none" ? 1.0 : 0.0
         Behavior on opacity { NumberAnimation { duration: 250 } }
 
-        Rectangle {
-            id: mfxOrb1
-            width: Math.max(40, parent.width * 0.62)
-            height: Math.max(40, parent.height * 1.45)
-            radius: height * 0.5
-            x: parent.width * 0.05
-            y: -parent.height * 0.22
-            visible: mfx.effectKind !== "none"
-            gradient: Gradient {
-                orientation: Gradient.Horizontal
-                GradientStop { position: 0.0; color: Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.38) }
-                GradientStop { position: 1.0; color: "transparent" }
-            }
-            SequentialAnimation on x {
-                running: mfx.activeAnim
-                loops: Animation.Infinite
-                NumberAnimation { to: mfx.width * 0.35; duration: 2600; easing.type: Easing.InOutSine }
-                NumberAnimation { to: mfx.width * 0.02; duration: 2600; easing.type: Easing.InOutSine }
-            }
-            SequentialAnimation on scale {
-                running: mfx.activeAnim && mfx.effectKind === "pulse"
-                loops: Animation.Infinite
-                NumberAnimation { to: 1.28; duration: 900; easing.type: Easing.InOutSine }
-                NumberAnimation { to: 0.92; duration: 900; easing.type: Easing.InOutSine }
-            }
+        SequentialAnimation on beatPhase {
+            running: mfx.activeAnim && mfx.effectKind === "pulse"
+            loops: Animation.Infinite
+            NumberAnimation { to: 1.0; duration: 260; easing.type: Easing.OutCubic }
+            NumberAnimation { to: 0.0; duration: 640; easing.type: Easing.InOutQuad }
         }
 
-        Rectangle {
-            id: mfxOrb2
-            width: Math.max(40, parent.width * 0.58)
-            height: Math.max(40, parent.height * 1.40)
-            radius: height * 0.5
-            x: parent.width * 0.42
-            y: -parent.height * 0.18
-            visible: mfx.effectKind !== "none"
-            gradient: Gradient {
-                orientation: Gradient.Horizontal
-                GradientStop { position: 0.0; color: "transparent" }
-                GradientStop { position: 1.0; color: Qt.rgba(mfx.col2.r, mfx.col2.g, mfx.col2.b, 0.34) }
-            }
-            SequentialAnimation on x {
-                running: mfx.activeAnim
-                loops: Animation.Infinite
-                NumberAnimation { to: mfx.width * 0.12; duration: 3100; easing.type: Easing.InOutSine }
-                NumberAnimation { to: mfx.width * 0.45; duration: 3100; easing.type: Easing.InOutSine }
-            }
-        }
-
+        // 1A. PRISM: Sweeping glass-refraction light sheen across album & accent colors
         Rectangle {
             anchors.fill: parent
             radius: mfx.cornerRadius
-            color: "transparent"
-            border.width: mfx.effectKind === "neon" ? 2 * root.s : 0
-            border.color: Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.72)
+            visible: mfx.effectKind === "prism"
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.10) }
+                GradientStop {
+                    position: 0.22
+                    color: Qt.rgba(mfx.col2.r, mfx.col2.g, mfx.col2.b, 0.34)
+                    SequentialAnimation on position {
+                        running: mfx.activeAnim && mfx.effectKind === "prism"
+                        loops: Animation.Infinite
+                        NumberAnimation { from: 0.12; to: 0.82; duration: 2400; easing.type: Easing.InOutSine }
+                        NumberAnimation { from: 0.82; to: 0.12; duration: 2400; easing.type: Easing.InOutSine }
+                    }
+                }
+                GradientStop {
+                    position: 0.50
+                    color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.28)
+                    SequentialAnimation on position {
+                        running: mfx.activeAnim && mfx.effectKind === "prism"
+                        loops: Animation.Infinite
+                        NumberAnimation { from: 0.28; to: 0.92; duration: 2400; easing.type: Easing.InOutSine }
+                        NumberAnimation { from: 0.92; to: 0.28; duration: 2400; easing.type: Easing.InOutSine }
+                    }
+                }
+                GradientStop { position: 1.0; color: Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.10) }
+            }
+        }
+
+        // 1B. RIPPLE: Expanding water ripples clipped cleanly to rounded corners
+        Canvas {
+            id: rippleCanvas
+            anchors.fill: parent
+            visible: mfx.effectKind === "ripple"
+            property real ripPhase: 0.0
+            Timer {
+                interval: 33
+                running: mfx.activeAnim && mfx.effectKind === "ripple"
+                repeat: true
+                onTriggered: {
+                    rippleCanvas.ripPhase = (rippleCanvas.ripPhase + 0.018) % 1.0;
+                    rippleCanvas.requestPaint();
+                }
+            }
+            onWidthChanged: if (visible) requestPaint()
+            onHeightChanged: if (visible) requestPaint()
+            onPaint: {
+                var ctx = getContext("2d");
+                ctx.clearRect(0, 0, width, height);
+                if (width <= 0 || height <= 0) return;
+                ctx.save();
+                ctx.beginPath();
+                ctx.roundedRect(0, 0, width, height, mfx.cornerRadius, mfx.cornerRadius);
+                ctx.clip();
+
+                ctx.fillStyle = Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.12);
+                ctx.fillRect(0, 0, width, height);
+
+                var cx = width * 0.5;
+                var cy = height * 0.5;
+                for (var i = 0; i < 3; i++) {
+                    var p = (ripPhase + i / 3.0) % 1.0;
+                    var rx = width * (0.12 + 0.48 * p);
+                    var ry = height * (0.15 + 0.55 * p);
+                    var col = i % 2 === 0 ? mfx.col1 : mfx.col2;
+                    ctx.beginPath();
+                    ctx.ellipse(cx - rx, cy - ry, rx * 2, ry * 2);
+                    ctx.strokeStyle = Qt.rgba(col.r, col.g, col.b, (1.0 - p) * 0.58);
+                    ctx.lineWidth = 2.0 * root.s;
+                    ctx.stroke();
+                }
+                ctx.restore();
+            }
+        }
+
+        // 1C. STARFIELD: Twinkling cosmic stars in album & starlight colors
+        Rectangle {
+            anchors.fill: parent
+            radius: mfx.cornerRadius
+            visible: mfx.effectKind === "starfield"
+            color: Qt.rgba(mfx.col2.r, mfx.col2.g, mfx.col2.b, 0.12)
+        }
+        Repeater {
+            model: mfx.effectKind === "starfield" ? 18 : 0
+            Rectangle {
+                id: starDot
+                required property int index
+                property var sx: [0.08, 0.19, 0.28, 0.37, 0.46, 0.55, 0.64, 0.73, 0.84, 0.13, 0.24, 0.33, 0.49, 0.59, 0.70, 0.79, 0.89, 0.42]
+                property var sy: [0.22, 0.68, 0.34, 0.76, 0.18, 0.62, 0.28, 0.74, 0.40, 0.52, 0.20, 0.64, 0.46, 0.22, 0.58, 0.30, 0.66, 0.80]
+                property real safePadX: Math.max(8, mfx.cornerRadius * 0.32)
+                width: (2.2 + (index % 3) * 1.4) * root.s
+                height: width
+                radius: width * 0.5
+                color: index % 3 === 0 ? "#ffffff" : (index % 3 === 1 ? mfx.col1 : mfx.col2)
+                x: safePadX + Math.max(10, mfx.width - safePadX * 2 - width) * sx[index % 18]
+                y: 5 + Math.max(8, mfx.height - 10 - height) * sy[index % 18]
+                opacity: 0.15
+                SequentialAnimation on opacity {
+                    running: mfx.activeAnim && mfx.effectKind === "starfield"
+                    loops: Animation.Infinite
+                    PauseAnimation { duration: (starDot.index % 6) * 210 }
+                    NumberAnimation { to: 0.92; duration: 650 + (starDot.index % 4) * 190; easing.type: Easing.InOutSine }
+                    NumberAnimation { to: 0.10; duration: 750 + (starDot.index % 5) * 170; easing.type: Easing.InOutSine }
+                }
+                SequentialAnimation on scale {
+                    running: mfx.activeAnim && mfx.effectKind === "starfield"
+                    loops: Animation.Infinite
+                    PauseAnimation { duration: (starDot.index % 6) * 210 }
+                    NumberAnimation { to: 1.55; duration: 650 + (starDot.index % 4) * 190; easing.type: Easing.InOutSine }
+                    NumberAnimation { to: 0.75; duration: 750 + (starDot.index % 5) * 170; easing.type: Easing.InOutSine }
+                }
+            }
+        }
+
+        // 2. PULSE: Rhythmic beat glow + expanding concentric pill rings
+        Rectangle {
+            anchors.fill: parent
+            radius: mfx.cornerRadius
+            visible: mfx.effectKind === "pulse"
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.10 + 0.24 * mfx.beatPhase) }
+                GradientStop { position: 0.5; color: Qt.rgba(mfx.col2.r, mfx.col2.g, mfx.col2.b, 0.16 + 0.34 * mfx.beatPhase) }
+                GradientStop { position: 1.0; color: Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.10 + 0.24 * mfx.beatPhase) }
+            }
+        }
+        Repeater {
+            model: mfx.effectKind === "pulse" ? 2 : 0
+            Rectangle {
+                required property int index
+                property real ringProg: 0.0
+                anchors.centerIn: parent
+                width: mfx.width * (0.45 + 0.53 * ringProg)
+                height: mfx.height * (0.45 + 0.53 * ringProg)
+                radius: Math.min(mfx.cornerRadius, height * 0.5)
+                color: "transparent"
+                border.width: 1.6 * root.s
+                border.color: index === 0 ? mfx.col1 : mfx.col2
+                opacity: (1.0 - ringProg) * 0.55
+                SequentialAnimation on ringProg {
+                    running: mfx.activeAnim && mfx.effectKind === "pulse"
+                    loops: Animation.Infinite
+                    PauseAnimation { duration: index * 450 }
+                    NumberAnimation { from: 0.0; to: 1.0; duration: 900; easing.type: Easing.OutCubic }
+                }
+            }
+        }
+
+        // 3. WAVE: Smooth flowing sine waves clipped cleanly to rounded corners
+        Canvas {
+            id: waveCanvas
+            anchors.fill: parent
+            visible: mfx.effectKind === "wave"
+            property real phase: 0.0
+            Timer {
+                interval: 33
+                running: mfx.activeAnim && mfx.effectKind === "wave"
+                repeat: true
+                onTriggered: {
+                    waveCanvas.phase += 0.11;
+                    waveCanvas.requestPaint();
+                }
+            }
+            onWidthChanged: if (visible) requestPaint()
+            onHeightChanged: if (visible) requestPaint()
+            onPaint: {
+                var ctx = getContext("2d");
+                ctx.clearRect(0, 0, width, height);
+                if (width <= 0 || height <= 0) return;
+                ctx.save();
+                ctx.beginPath();
+                ctx.roundedRect(0, 0, width, height, mfx.cornerRadius, mfx.cornerRadius);
+                ctx.clip();
+
+                var waves = [
+                    { amp: height * 0.16, freq: 0.026, speed: 1.0, base: height * 0.62, col: mfx.col1, alpha: 0.26 },
+                    { amp: height * 0.13, freq: 0.034, speed: -1.35, base: height * 0.68, col: mfx.col2, alpha: 0.24 },
+                    { amp: height * 0.10, freq: 0.045, speed: 1.7, base: height * 0.74, col: mfx.col1, alpha: 0.18 }
+                ];
+                for (var w = 0; w < waves.length; w++) {
+                    var cfg = waves[w];
+                    ctx.beginPath();
+                    ctx.moveTo(0, height);
+                    for (var x = 0; x <= width; x += 6) {
+                        var y = cfg.base + Math.sin(x * cfg.freq + phase * cfg.speed + w * 1.4) * cfg.amp;
+                        ctx.lineTo(x, y);
+                    }
+                    ctx.lineTo(width, height);
+                    ctx.closePath();
+                    ctx.fillStyle = Qt.rgba(cfg.col.r, cfg.col.g, cfg.col.b, cfg.alpha);
+                    ctx.fill();
+                }
+                ctx.restore();
+            }
+        }
+
+        // 4. PARTICLES / ORBS: Theme-colored backdrop + organically scattering album-cover orbs
+        Rectangle {
+            anchors.fill: parent
+            radius: mfx.cornerRadius
+            visible: mfx.effectKind === "particles"
+            color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.16)
+        }
+        Repeater {
+            model: mfx.effectKind === "particles" ? 14 : 0
+            Rectangle {
+                id: orbItem
+                required property int index
+                property var xSeeds: [0.14, 0.78, 0.36, 0.61, 0.22, 0.85, 0.48, 0.30, 0.69, 0.18, 0.54, 0.82, 0.41, 0.64]
+                property var ySeeds: [0.24, 0.68, 0.18, 0.74, 0.56, 0.30, 0.42, 0.76, 0.22, 0.44, 0.66, 0.54, 0.32, 0.60]
+                property var xTargets: [0.34, 0.52, 0.16, 0.81, 0.45, 0.62, 0.28, 0.55, 0.40, 0.38, 0.74, 0.58, 0.19, 0.83]
+                property var yTargets: [0.68, 0.22, 0.62, 0.28, 0.20, 0.72, 0.74, 0.26, 0.64, 0.70, 0.24, 0.18, 0.70, 0.24]
+                property real safePadX: Math.max(8, mfx.cornerRadius * 0.35)
+                property real usableW: Math.max(20, mfx.width - safePadX * 2 - width)
+                property real usableH: Math.max(12, mfx.height - 10 - height)
+
+                width: (6 + (index % 4) * 3.5) * root.s
+                height: width
+                radius: width * 0.5
+                color: index % 2 === 0 ? mfx.col1 : mfx.col2
+                x: safePadX + usableW * xSeeds[index % 14]
+                y: 5 + usableH * ySeeds[index % 14]
+                opacity: 0.30
+
+                SequentialAnimation on x {
+                    running: mfx.activeAnim && mfx.effectKind === "particles"
+                    loops: Animation.Infinite
+                    NumberAnimation {
+                        to: orbItem.safePadX + orbItem.usableW * orbItem.xTargets[orbItem.index % 14]
+                        duration: 2100 + (orbItem.index % 5) * 470
+                        easing.type: Easing.InOutSine
+                    }
+                    NumberAnimation {
+                        to: orbItem.safePadX + orbItem.usableW * orbItem.xSeeds[orbItem.index % 14]
+                        duration: 2300 + (orbItem.index % 4) * 430
+                        easing.type: Easing.InOutSine
+                    }
+                }
+                SequentialAnimation on y {
+                    running: mfx.activeAnim && mfx.effectKind === "particles"
+                    loops: Animation.Infinite
+                    NumberAnimation {
+                        to: 5 + orbItem.usableH * orbItem.yTargets[orbItem.index % 14]
+                        duration: 1750 + (orbItem.index % 6) * 390
+                        easing.type: Easing.InOutSine
+                    }
+                    NumberAnimation {
+                        to: 5 + orbItem.usableH * orbItem.ySeeds[orbItem.index % 14]
+                        duration: 1950 + (orbItem.index % 5) * 350
+                        easing.type: Easing.InOutSine
+                    }
+                }
+                SequentialAnimation on opacity {
+                    running: mfx.activeAnim && mfx.effectKind === "particles"
+                    loops: Animation.Infinite
+                    NumberAnimation { to: 0.72; duration: 1100 + (orbItem.index % 4) * 290; easing.type: Easing.InOutSine }
+                    NumberAnimation { to: 0.14; duration: 1250 + (orbItem.index % 3) * 310; easing.type: Easing.InOutSine }
+                }
+                SequentialAnimation on scale {
+                    running: mfx.activeAnim && mfx.effectKind === "particles"
+                    loops: Animation.Infinite
+                    NumberAnimation { to: 1.38; duration: 1400 + (orbItem.index % 5) * 260; easing.type: Easing.InOutSine }
+                    NumberAnimation { to: 0.68; duration: 1500 + (orbItem.index % 4) * 240; easing.type: Easing.InOutSine }
+                }
+            }
+        }
+
+        // 5. NEON: Sweeping cyber light beam + color-cycling neon border
+        Rectangle {
+            anchors.fill: parent
+            radius: mfx.cornerRadius
             visible: mfx.effectKind === "neon"
+            color: "transparent"
+            border.width: 2 * root.s
+            border.color: mfx.col1
+            SequentialAnimation on border.color {
+                running: mfx.activeAnim && mfx.effectKind === "neon"
+                loops: Animation.Infinite
+                ColorAnimation { to: mfx.col2; duration: 1100; easing.type: Easing.InOutSine }
+                ColorAnimation { to: mfx.col1; duration: 1100; easing.type: Easing.InOutSine }
+            }
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.10) }
+                GradientStop {
+                    position: 0.25
+                    color: Qt.rgba(mfx.col2.r, mfx.col2.g, mfx.col2.b, 0.34)
+                    SequentialAnimation on position {
+                        running: mfx.activeAnim && mfx.effectKind === "neon"
+                        loops: Animation.Infinite
+                        NumberAnimation { from: 0.10; to: 0.90; duration: 1800; easing.type: Easing.InOutSine }
+                        NumberAnimation { from: 0.90; to: 0.10; duration: 1800; easing.type: Easing.InOutSine }
+                    }
+                }
+                GradientStop { position: 1.0; color: Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.10) }
+            }
         }
     }
 
@@ -3463,6 +4178,7 @@ Window {
         Text {
             id: msbPosTxt
             anchors.left: parent.left
+            anchors.leftMargin: 5 * root.s
             anchors.verticalCenter: parent.verticalCenter
             text: Bridge.trackPosText
             color: "#cbd5e1"
@@ -3474,6 +4190,7 @@ Window {
         Text {
             id: msbLenTxt
             anchors.right: parent.right
+            anchors.rightMargin: 5 * root.s
             anchors.verticalCenter: parent.verticalCenter
             text: Bridge.trackLenText
             color: "#94a3b8"
@@ -3934,7 +4651,9 @@ Window {
         if (root.isHovered) {
             searchLeaveTimer.stop();
             if (root.mode === "control_center" && root.subMenu === "") {
-                root.focusCcSearch();
+                if (root.ccPage !== 0) {
+                    root.focusCcSearch();
+                }
             } else if (root.mode !== "control_center") {
                 islandSearchInput.forceActiveFocus();
             }
@@ -3957,8 +4676,8 @@ Window {
         }
         if (mode === "media_expanded") return 296 * s;
         if (mode === "slider") return 188 * s;
-        if (mode === "notification") return 276 * s;
-        if (mode === "control_center") return Math.max(root.ccPage === 0 ? 396 : 340, Bridge.searchWidth + 24) * s;
+        if (mode === "notification") return (Bridge.notifActions.length > 0 ? 300 : 276) * s;
+        if (mode === "control_center") return Math.max((root.ccPage === 0 || root.ccPage === 1) ? 396 : 340, Bridge.searchWidth + 24) * s;
         return Bridge.idleWidth * s;
     }
 
@@ -3976,7 +4695,7 @@ Window {
         if (mode === "media_compact") return Math.max(26, Bridge.idleHeight + 2) * s;
         if (mode === "media_expanded") return 78 * s;
         if (mode === "slider") return 30 * s;
-        if (mode === "notification") return 48 * s;
+        if (mode === "notification") return (Bridge.notifActions.length > 0 ? 74 : 48) * s;
         if (mode === "control_center") {
             if (root.subMenu === "wifi") {
                 return (Bridge.wifiPasswordSsid !== "" ? 268 : 230) * s;
@@ -3993,11 +4712,12 @@ Window {
         if (mode !== "control_center") {
             root.powerMenuOpen = false;
             root.btSettingsOpen = false;
-            root.ccPage = 1;
+            root.ccPage = 2;
             root.ctxTaskIdx = -1;
             root.ctxAppIdx = -1;
             root.ctxSearchIdx = -1;
             Bridge.setTaskManagerActive(false);
+            Bridge.setCalInputActive(false);
             if (!hoverHandler.hovered && !secHoverHandler.hovered) {
                 peekHideTimer.restart();
             }
@@ -4005,15 +4725,20 @@ Window {
                 islandSearchInput.forceActiveFocus();
             }
         } else if (root.subMenu === "") {
-            Bridge.setTaskManagerActive(root.ccPage === 0);
-            root.focusCcSearch();
+            Bridge.setTaskManagerActive(root.ccPage === 1);
+            if (root.ccPage !== 0) {
+                root.focusCcSearch();
+            }
         }
         updateMask();
     }
     onCcPageChanged: {
         root.ctxAppIdx = -1;
         root.ctxTaskIdx = -1;
-        Bridge.setTaskManagerActive(root.mode === "control_center" && root.subMenu === "" && root.ccPage === 0);
+        if (root.ccPage !== 0) {
+            Bridge.setCalInputActive(false);
+        }
+        Bridge.setTaskManagerActive(root.mode === "control_center" && root.subMenu === "" && root.ccPage === 1);
         updateMask();
     }
     onSubMenuChanged: updateMask()
@@ -4146,7 +4871,7 @@ Window {
         y: Bridge.marginTop
         width: root.targetW
         height: root.targetH
-        radius: (root.mode === "control_center" || (root.isSearching && Bridge.searchResults.length > 0)) ? 22 * root.s : height / 2
+        radius: (root.mode === "control_center" || (root.mode === "notification" && Bridge.notifActions.length > 0) || (root.isSearching && Bridge.searchResults.length > 0)) ? 22 * root.s : height / 2
         color: Bridge.bgColor
         opacity: root.mode === "hidden" ? 0.0 : ((root.fsHidden && !root.fsPeek && !Bridge.cursorPeek && !root.isActivePopup) ? 0.004 : Bridge.bgOpacity)
         border.width: 1
@@ -4192,6 +4917,13 @@ Window {
             }
         }
 
+        Timer {
+            id: mediaClickTimer
+            interval: 230
+            repeat: false
+            onTriggered: Bridge.openMediaExpanded()
+        }
+
         MouseArea {
             anchors.fill: parent
             hoverEnabled: true
@@ -4202,6 +4934,12 @@ Window {
             }
             onExited: {
                 peekHideTimer.restart();
+            }
+            onDoubleClicked: function(mouse) {
+                if (mouse.button === Qt.LeftButton && !Bridge.hoverExpand && Bridge.mediaCcClickMode === "double" && (root.mode === "media_compact" || root.mode === "media_expanded")) {
+                    mediaClickTimer.stop();
+                    Bridge.onPillClicked();
+                }
             }
             onClicked: function(mouse) {
                 if (root.isSearching && root.mode !== "control_center") {
@@ -4218,6 +4956,10 @@ Window {
                     Bridge.openGuiSettings();
                 } else if (mouse.button === Qt.MiddleButton) {
                     Bridge.mediaPlayPause();
+                } else if (mouse.button === Qt.LeftButton && root.mode === "notification") {
+                    Bridge.activateCurrentNotification();
+                } else if (mouse.button === Qt.LeftButton && root.mode === "media_compact" && !Bridge.hoverExpand && Bridge.mediaCcClickMode === "double") {
+                    mediaClickTimer.restart();
                 } else {
                     Bridge.onPillClicked();
                 }
@@ -4464,8 +5206,16 @@ Window {
                         radius: 10 * root.s
                         color: Qt.rgba(1, 1, 1, 0.10)
                         anchors.left: parent.left
+                        anchors.leftMargin: 5 * root.s
                         anchors.verticalCenter: parent.verticalCenter
-                        clip: true
+
+                        Rectangle {
+                            id: expArtMask
+                            anchors.fill: parent
+                            radius: 10 * root.s
+                            layer.enabled: true
+                            visible: false
+                        }
 
                         Image {
                             id: artImg
@@ -4475,7 +5225,15 @@ Window {
                             asynchronous: true
                             sourceSize.width: 96
                             sourceSize.height: 96
-                            visible: status === Image.Ready
+                            visible: false
+                        }
+
+                        MultiEffect {
+                            anchors.fill: artImg
+                            source: artImg
+                            maskEnabled: true
+                            maskSource: expArtMask
+                            visible: artImg.status === Image.Ready
                         }
 
                         SysIcon {
@@ -4492,7 +5250,9 @@ Window {
                         id: expBtnRow
                         spacing: 5 * root.s
                         anchors.right: parent.right
+                        anchors.rightMargin: 5 * root.s
                         anchors.verticalCenter: parent.verticalCenter
+                        anchors.verticalCenterOffset: 3 * root.s
 
                         Rectangle {
                             width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
@@ -4612,59 +5372,137 @@ Window {
             anchors.rightMargin: 12 * root.s
             visible: root.mode === "notification"
 
-            Rectangle {
-                id: notifBadgeBox
-                width: 26 * root.s
-                height: 26 * root.s
-                radius: 13 * root.s
-                color: Qt.rgba(1, 1, 1, 0.1)
+            Item {
+                id: notifTopRow
                 anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-                clip: true
+                anchors.right: parent.right
+                anchors.top: parent.top
+                height: (Bridge.notifActions.length > 0 ? 44 : parent.height) * (Bridge.notifActions.length > 0 ? root.s : 1)
 
-                Image {
-                    id: notifAppImg
-                    anchors.fill: parent
-                    anchors.margins: 3 * root.s
-                    source: Bridge.notifIconUrl
-                    fillMode: Image.PreserveAspectFit
-                    smooth: true
-                    mipmap: true
-                    visible: Bridge.notifIconUrl !== "" && status === Image.Ready
+                Rectangle {
+                    id: notifBadgeBox
+                    width: 26 * root.s
+                    height: 26 * root.s
+                    radius: 13 * root.s
+                    color: Qt.rgba(1, 1, 1, 0.1)
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    clip: true
+
+                    Image {
+                        id: notifAppImg
+                        anchors.fill: parent
+                        anchors.margins: 3 * root.s
+                        source: Bridge.notifIconUrl
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                        mipmap: true
+                        visible: Bridge.notifIconUrl !== "" && status === Image.Ready
+                    }
+
+                    SysIcon {
+                        anchors.centerIn: parent
+                        kind: "bell"
+                        iconColor: Bridge.accentColor
+                        width: 14 * root.s
+                        height: 14 * root.s
+                        visible: Bridge.notifIconUrl === "" || notifAppImg.status !== Image.Ready
+                    }
                 }
 
-                SysIcon {
-                    anchors.centerIn: parent
-                    kind: "bell"
-                    iconColor: Bridge.accentColor
-                    width: 14 * root.s
-                    height: 14 * root.s
-                    visible: Bridge.notifIconUrl === "" || notifAppImg.status !== Image.Ready
+                Column {
+                    anchors.left: notifBadgeBox.right
+                    anchors.right: notifCloseBtn.left
+                    anchors.leftMargin: 10 * root.s
+                    anchors.rightMargin: 6 * root.s
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 1
+
+                    Text {
+                        text: Bridge.notifTitle
+                        color: Bridge.textColor
+                        font.pixelSize: Bridge.fontSize * root.s
+                        font.bold: true
+                        elide: Text.ElideRight
+                        width: parent.width
+                    }
+
+                    Text {
+                        text: Bridge.notifBody
+                        color: "#cbd5e1"
+                        font.pixelSize: Math.max(9, Bridge.fontSize - 1) * root.s
+                        elide: Text.ElideRight
+                        width: parent.width
+                    }
+                }
+
+                Rectangle {
+                    id: notifCloseBtn
+                    width: 16 * root.s
+                    height: 16 * root.s
+                    radius: 8 * root.s
+                    anchors.top: parent.top
+                    anchors.right: parent.right
+                    anchors.topMargin: 5 * root.s
+                    color: notifCloseMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.24) : Qt.rgba(1, 1, 1, 0.12)
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: "✕"
+                        color: Bridge.textColor
+                        font.pixelSize: 9 * root.s
+                        font.bold: true
+                    }
+
+                    MouseArea {
+                        id: notifCloseMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: Bridge.dismissNotification()
+                    }
                 }
             }
 
-            Column {
-                anchors.left: notifBadgeBox.right
+            Row {
+                anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.leftMargin: 10 * root.s
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: 1
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 6 * root.s
+                height: 22 * root.s
+                spacing: 6 * root.s
+                visible: Bridge.notifActions.length > 0
 
-                Text {
-                    text: Bridge.notifTitle
-                    color: Bridge.textColor
-                    font.pixelSize: Bridge.fontSize * root.s
-                    font.bold: true
-                    elide: Text.ElideRight
-                    width: parent.width
-                }
+                Repeater {
+                    model: Bridge.notifActions
+                    Rectangle {
+                        property int acnt: Math.max(1, Bridge.notifActions.length)
+                        width: (parent.width - (acnt - 1) * 6 * root.s) / acnt
+                        height: 22 * root.s
+                        radius: 11 * root.s
+                        color: nActMouse.containsMouse
+                            ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.32)
+                            : Qt.rgba(1, 1, 1, 0.12)
+                        border.width: 1
+                        border.color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.45)
 
-                Text {
-                    text: Bridge.notifBody
-                    color: "#cbd5e1"
-                    font.pixelSize: Math.max(9, Bridge.fontSize - 1) * root.s
-                    elide: Text.ElideRight
-                    width: parent.width
+                        Text {
+                            anchors.centerIn: parent
+                            width: parent.width - 10 * root.s
+                            text: modelData.label || ""
+                            color: Bridge.textColor
+                            font.pixelSize: 9.5 * root.s
+                            font.bold: true
+                            horizontalAlignment: Text.AlignHCenter
+                            elide: Text.ElideRight
+                        }
+
+                        MouseArea {
+                            id: nActMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            onClicked: Bridge.invokeCurrentNotificationAction(modelData.key)
+                        }
+                    }
                 }
             }
         }
@@ -4736,16 +5574,17 @@ Window {
             // Customizable Dynamic Power Menu Row
             Row {
                 width: parent.width
-                height: 36 * root.s
+                height: (Bridge.powerCompact ? 32 : 40) * root.s
                 spacing: 6 * root.s
                 visible: root.powerMenuOpen && Bridge.powerButtons.length > 0
 
                 Repeater {
                     model: Bridge.powerButtons
                     Rectangle {
+                        id: pwrBtnItem
                         property int cnt: Math.max(1, Bridge.powerButtons.length)
                         width: (parent.width - (cnt - 1) * 6 * root.s) / cnt
-                        height: 36 * root.s
+                        height: (Bridge.powerCompact ? 32 : 40) * root.s
                         radius: 9 * root.s
                         color: modelData.tone === "danger"
                             ? Qt.rgba(239/255, 68/255, 68/255, 0.25)
@@ -4759,22 +5598,36 @@ Window {
                             ? "#f87171"
                             : (modelData.tone === "warn" ? "#fbbf24" : Bridge.textColor)
 
-                        Row {
+                        SysIcon {
                             anchors.centerIn: parent
-                            spacing: 4 * root.s
+                            kind: modelData.icon
+                            iconColor: pwrBtnItem.itemFg
+                            width: 14 * root.s
+                            height: 14 * root.s
+                            visible: Bridge.powerCompact
+                        }
+
+                        Column {
+                            anchors.centerIn: parent
+                            width: parent.width - 6 * root.s
+                            spacing: 3 * root.s
+                            visible: !Bridge.powerCompact
+
                             SysIcon {
                                 kind: modelData.icon
-                                iconColor: parent.parent.itemFg
-                                width: 11 * root.s
-                                height: 11 * root.s
-                                anchors.verticalCenter: parent.verticalCenter
+                                iconColor: pwrBtnItem.itemFg
+                                width: 12 * root.s
+                                height: 12 * root.s
+                                anchors.horizontalCenter: parent.horizontalCenter
                             }
                             Text {
+                                width: parent.width
                                 text: modelData.label
-                                color: parent.parent.itemFg
-                                font.pixelSize: 9.5 * root.s
+                                color: pwrBtnItem.itemFg
+                                font.pixelSize: 8.5 * root.s
                                 font.bold: true
-                                anchors.verticalCenter: parent.verticalCenter
+                                horizontalAlignment: Text.AlignHCenter
+                                elide: Text.ElideRight
                             }
                         }
 
@@ -4793,29 +5646,482 @@ Window {
             Item {
                 id: ccPagesBox
                 width: parent.width
-                height: root.ccPage === 0 ? ccPage0.implicitHeight : (root.ccPage === 1 ? ccPage1.implicitHeight : ccPage2.implicitHeight)
+                height: root.ccPage === 0 ? ccCalPage.implicitHeight : (root.ccPage === 1 ? ccPage0.implicitHeight : (root.ccPage === 2 ? ccPage1.implicitHeight : (root.ccPage === 3 ? ccPage2.implicitHeight : ccPage3.implicitHeight)))
                 clip: true
 
                 WheelHandler {
                     onWheel: function(event) {
                         var dx = event.angleDelta ? event.angleDelta.x : 0;
                         var dy = event.angleDelta ? event.angleDelta.y : 0;
-                        if (root.ccPage === 0 && Math.abs(dy) >= Math.abs(dx)) {
+                        if ((root.ccPage === 0 || root.ccPage === 1) && Math.abs(dy) >= Math.abs(dx)) {
                             return;
                         }
                         root.switchPageByWheel(event);
                     }
                 }
 
-                // PAGE 0 (LEFT): WINDOWS-STYLE TASK MANAGER (CPU, RAM, DISK, NETWORK + RIGHT-CLICK ACTIONS)
+                // PAGE 0 (FAR LEFT): CALENDAR & PLANNER
                 Column {
-                    id: ccPage0
+                    id: ccCalPage
                     width: parent.width
                     spacing: 6 * root.s
                     x: (0 - root.ccPage) * (width + 24 * root.s)
                     opacity: root.ccPage === 0 ? 1.0 : 0.0
                     visible: opacity > 0.01
                     enabled: root.ccPage === 0
+                    Behavior on x { enabled: !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
+                    Behavior on opacity { NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
+
+                    Row {
+                        width: parent.width
+                        height: 194 * root.s
+                        spacing: 8 * root.s
+
+                        // Left Column: Interactive Month Calendar Grid
+                        Column {
+                            width: 172 * root.s
+                            height: parent.height
+                            spacing: 4 * root.s
+
+                            // Month Header Bar
+                            Item {
+                                width: parent.width
+                                height: 22 * root.s
+
+                                Rectangle {
+                                    width: 20 * root.s
+                                    height: 20 * root.s
+                                    radius: 10 * root.s
+                                    color: calPrevMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.08)
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "‹"
+                                        color: Bridge.textColor
+                                        font.pixelSize: 12 * root.s
+                                        font.bold: true
+                                    }
+                                    MouseArea {
+                                        id: calPrevMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        onClicked: Bridge.calChangeMonth(-1)
+                                    }
+                                }
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: Bridge.calMonthTitle
+                                    color: Bridge.textColor
+                                    font.pixelSize: 10 * root.s
+                                    font.bold: true
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: Bridge.calChangeMonth(0)
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: 20 * root.s
+                                    height: 20 * root.s
+                                    radius: 10 * root.s
+                                    color: calNextMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.08)
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "›"
+                                        color: Bridge.textColor
+                                        font.pixelSize: 12 * root.s
+                                        font.bold: true
+                                    }
+                                    MouseArea {
+                                        id: calNextMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        onClicked: Bridge.calChangeMonth(1)
+                                    }
+                                }
+                            }
+
+                            // Weekday Headers Row
+                            Row {
+                                width: parent.width
+                                height: 14 * root.s
+                                spacing: 1.5 * root.s
+                                Repeater {
+                                    model: Bridge.calWeekdayHeaders
+                                    Text {
+                                        width: 23 * root.s
+                                        height: 14 * root.s
+                                        text: modelData
+                                        color: "#94a3b8"
+                                        font.pixelSize: 8 * root.s
+                                        font.bold: true
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                }
+                            }
+
+                            // 42-Cell Days Grid (6 rows x 7 cols)
+                            Grid {
+                                width: parent.width
+                                columns: 7
+                                columnSpacing: 1.5 * root.s
+                                rowSpacing: 2 * root.s
+
+                                Repeater {
+                                    model: Bridge.calDays
+                                    Rectangle {
+                                        width: 23 * root.s
+                                        height: 22 * root.s
+                                        radius: 6 * root.s
+                                        color: modelData.isSelected
+                                            ? Bridge.accentColor
+                                            : (calDayMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : (modelData.isToday ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.22) : Qt.rgba(1, 1, 1, 0.04)))
+                                        border.width: modelData.isToday && !modelData.isSelected ? 1 : 0
+                                        border.color: Bridge.accentColor
+                                        opacity: modelData.inMonth ? 1.0 : 0.38
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            anchors.verticalCenterOffset: modelData.eventCount > 0 ? (-2 * root.s) : 0
+                                            text: String(modelData.dayNum || "")
+                                            color: modelData.isSelected ? "#0d0e13" : Bridge.textColor
+                                            font.pixelSize: 8.8 * root.s
+                                            font.bold: modelData.isSelected || modelData.isToday
+                                        }
+
+                                        // Event Indicator Dot
+                                        Rectangle {
+                                            width: 4 * root.s
+                                            height: 4 * root.s
+                                            radius: 2 * root.s
+                                            anchors.horizontalCenter: parent.horizontalCenter
+                                            anchors.bottom: parent.bottom
+                                            anchors.bottomMargin: 2 * root.s
+                                            color: modelData.isSelected ? "#0d0e13" : Bridge.accentColor
+                                            visible: modelData.eventCount > 0
+                                        }
+
+                                        MouseArea {
+                                            id: calDayMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            onClicked: Bridge.calSelectDate(modelData.dateStr)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Right Column: Selected Day Plans & Add Plan Form
+                        Column {
+                            width: parent.width - 180 * root.s
+                            height: parent.height
+                            spacing: 5 * root.s
+
+                            // Selected Date Title + Today Button
+                            Item {
+                                width: parent.width
+                                height: 22 * root.s
+
+                                Text {
+                                    anchors.left: parent.left
+                                    anchors.right: calTodayBtn.left
+                                    anchors.rightMargin: 4 * root.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: Bridge.calSelectedDateText
+                                    color: Bridge.textColor
+                                    font.pixelSize: 10 * root.s
+                                    font.bold: true
+                                    elide: Text.ElideRight
+                                }
+
+                                Rectangle {
+                                    id: calTodayBtn
+                                    width: 44 * root.s
+                                    height: 19 * root.s
+                                    radius: 9.5 * root.s
+                                    color: calTodayMouse.containsMouse ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.28) : Qt.rgba(1, 1, 1, 0.10)
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: Bridge.tr.cal_today || "Bugün"
+                                        color: Bridge.accentColor
+                                        font.pixelSize: 8.5 * root.s
+                                        font.bold: true
+                                    }
+
+                                    MouseArea {
+                                        id: calTodayMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        onClicked: Bridge.calChangeMonth(0)
+                                    }
+                                }
+                            }
+
+                            // Add Plan / Event Bar (Time + Title + '+' Button)
+                            Row {
+                                width: parent.width
+                                height: 26 * root.s
+                                spacing: 4 * root.s
+
+                                Rectangle {
+                                    width: 42 * root.s
+                                    height: parent.height
+                                    radius: 7 * root.s
+                                    color: Qt.rgba(1, 1, 1, 0.09)
+                                    border.width: calTimeInput.activeFocus ? 1 : 0
+                                    border.color: Bridge.accentColor
+
+                                    TextInput {
+                                        id: calTimeInput
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 5 * root.s
+                                        anchors.rightMargin: 5 * root.s
+                                        verticalAlignment: TextInput.AlignVCenter
+                                        horizontalAlignment: TextInput.AlignHCenter
+                                        color: Bridge.textColor
+                                        font.pixelSize: 9 * root.s
+                                        clip: true
+                                        maximumLength: 5
+                                        onActiveFocusChanged: Bridge.setCalInputActive(activeFocus || calTitleInput.activeFocus || text !== "" || calTitleInput.text !== "")
+                                        onTextChanged: Bridge.setCalInputActive(activeFocus || calTitleInput.activeFocus || text !== "" || calTitleInput.text !== "")
+                                        onAccepted: calTitleInput.forceActiveFocus()
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: Bridge.tr.cal_time_hint || "Saat"
+                                            color: "#64748b"
+                                            font.pixelSize: 8.5 * root.s
+                                            visible: !calTimeInput.text && !calTimeInput.activeFocus
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: parent.width - 74 * root.s
+                                    height: parent.height
+                                    radius: 7 * root.s
+                                    color: Qt.rgba(1, 1, 1, 0.09)
+                                    border.width: calTitleInput.activeFocus ? 1 : 0
+                                    border.color: Bridge.accentColor
+
+                                    TextInput {
+                                        id: calTitleInput
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 7 * root.s
+                                        anchors.rightMargin: 7 * root.s
+                                        verticalAlignment: TextInput.AlignVCenter
+                                        color: Bridge.textColor
+                                        font.pixelSize: 9.2 * root.s
+                                        clip: true
+                                        onActiveFocusChanged: Bridge.setCalInputActive(activeFocus || calTimeInput.activeFocus || text !== "" || calTimeInput.text !== "")
+                                        onTextChanged: Bridge.setCalInputActive(activeFocus || calTimeInput.activeFocus || text !== "" || calTimeInput.text !== "")
+                                        onAccepted: {
+                                            if (calTitleInput.text.trim() !== "") {
+                                                Bridge.calAddEvent(calTimeInput.text, calTitleInput.text);
+                                                calTimeInput.text = "";
+                                                calTitleInput.text = "";
+                                            }
+                                        }
+
+                                        Text {
+                                            anchors.left: parent.left
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: Bridge.tr.cal_add_hint || "Plan / etkinlik ekle..."
+                                            color: "#64748b"
+                                            font.pixelSize: 8.8 * root.s
+                                            visible: !calTitleInput.text
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: 24 * root.s
+                                    height: parent.height
+                                    radius: 7 * root.s
+                                    color: calAddBtnMouse.containsMouse ? Qt.lighter(Bridge.accentColor, 1.12) : Bridge.accentColor
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "+"
+                                        color: "#0d0e13"
+                                        font.pixelSize: 14 * root.s
+                                        font.bold: true
+                                    }
+
+                                    MouseArea {
+                                        id: calAddBtnMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        onClicked: {
+                                            if (calTitleInput.text.trim() !== "") {
+                                                Bridge.calAddEvent(calTimeInput.text, calTitleInput.text);
+                                                calTimeInput.text = "";
+                                                calTitleInput.text = "";
+                                            } else {
+                                                calTitleInput.forceActiveFocus();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Empty State when no plans for selected date
+                            Rectangle {
+                                width: parent.width
+                                height: 136 * root.s
+                                radius: 9 * root.s
+                                color: Qt.rgba(1, 1, 1, 0.04)
+                                visible: Bridge.calSelectedEvents.length === 0
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    width: parent.width - 16 * root.s
+                                    text: Bridge.tr.cal_no_events || "Bu gün için plan yok"
+                                    color: "#94a3b8"
+                                    font.pixelSize: 9.5 * root.s
+                                    horizontalAlignment: Text.AlignHCenter
+                                    wrapMode: Text.WordWrap
+                                }
+                            }
+
+                            // Plans / Events ListView for Selected Date
+                            ListView {
+                                id: calEventsListView
+                                width: parent.width
+                                height: 136 * root.s
+                                clip: true
+                                spacing: 4 * root.s
+                                visible: Bridge.calSelectedEvents.length > 0
+                                model: Bridge.calSelectedEvents
+
+                                delegate: Rectangle {
+                                    width: calEventsListView.width
+                                    height: 28 * root.s
+                                    radius: 7 * root.s
+                                    color: Qt.rgba(1, 1, 1, 0.07)
+
+                                    // Check / Toggle Done Circle
+                                    Rectangle {
+                                        id: calDoneCheck
+                                        width: 15 * root.s
+                                        height: 15 * root.s
+                                        radius: 7.5 * root.s
+                                        anchors.left: parent.left
+                                        anchors.leftMargin: 7 * root.s
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        color: modelData.done ? Bridge.accentColor : "transparent"
+                                        border.width: 1.5
+                                        border.color: modelData.done ? Bridge.accentColor : "#94a3b8"
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "✓"
+                                            color: "#0d0e13"
+                                            font.pixelSize: 9 * root.s
+                                            font.bold: true
+                                            visible: modelData.done
+                                        }
+
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            anchors.margins: -4
+                                            onClicked: Bridge.calToggleEventDone(modelData.id)
+                                        }
+                                    }
+
+                                    // Time Badge (optional) + Title
+                                    Row {
+                                        anchors.left: calDoneCheck.right
+                                        anchors.right: calDelBtn.left
+                                        anchors.leftMargin: 6 * root.s
+                                        anchors.rightMargin: 5 * root.s
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        spacing: 5 * root.s
+
+                                        Rectangle {
+                                            width: calEvTimeTxt.implicitWidth + 8 * root.s
+                                            height: 16 * root.s
+                                            radius: 5 * root.s
+                                            color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.20)
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            visible: (modelData.time || "") !== ""
+
+                                            Text {
+                                                id: calEvTimeTxt
+                                                anchors.centerIn: parent
+                                                text: modelData.time || ""
+                                                color: Bridge.accentColor
+                                                font.pixelSize: 8.2 * root.s
+                                                font.bold: true
+                                            }
+                                        }
+
+                                        Text {
+                                            width: parent.width - ((modelData.time || "") !== "" ? (calEvTimeTxt.implicitWidth + 14 * root.s) : 0)
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: modelData.title || ""
+                                            color: modelData.done ? "#64748b" : Bridge.textColor
+                                            font.pixelSize: 9.3 * root.s
+                                            font.strikeout: modelData.done
+                                            elide: Text.ElideRight
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                onClicked: Bridge.calToggleEventDone(modelData.id)
+                                            }
+                                        }
+                                    }
+
+                                    // Delete Plan Button
+                                    Rectangle {
+                                        id: calDelBtn
+                                        width: 17 * root.s
+                                        height: 17 * root.s
+                                        radius: 8.5 * root.s
+                                        anchors.right: parent.right
+                                        anchors.rightMargin: 6 * root.s
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        color: calDelMouse.containsMouse ? Qt.rgba(239/255, 68/255, 68/255, 0.30) : Qt.rgba(1, 1, 1, 0.08)
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "✕"
+                                            color: calDelMouse.containsMouse ? "#f87171" : "#94a3b8"
+                                            font.pixelSize: 8.5 * root.s
+                                            font.bold: true
+                                        }
+
+                                        MouseArea {
+                                            id: calDelMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            onClicked: Bridge.calRemoveEvent(modelData.id)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // PAGE 1 (LEFT): WINDOWS-STYLE TASK MANAGER (CPU, RAM, DISK, NETWORK + RIGHT-CLICK ACTIONS)
+                Column {
+                    id: ccPage0
+                    width: parent.width
+                    spacing: 6 * root.s
+                    x: (1 - root.ccPage) * (width + 24 * root.s)
+                    opacity: root.ccPage === 1 ? 1.0 : 0.0
+                    visible: opacity > 0.01
+                    enabled: root.ccPage === 1
                     Behavior on x { enabled: !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
                     Behavior on opacity { NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
 
@@ -5132,15 +6438,15 @@ Window {
                     }
                 }
 
-                // PAGE 1 (CENTER): MAIN CONTROLS + SLIDERS + MEDIA
+                // PAGE 2 (CENTER): MAIN CONTROLS + SLIDERS + MEDIA
                 Column {
                     id: ccPage1
                     width: parent.width
                     spacing: 8 * root.s
-                    x: (1 - root.ccPage) * (width + 24 * root.s)
-                    opacity: root.ccPage === 1 ? 1.0 : 0.0
+                    x: (2 - root.ccPage) * (width + 24 * root.s)
+                    opacity: root.ccPage === 2 ? 1.0 : 0.0
                     visible: opacity > 0.01
-                    enabled: root.ccPage === 1
+                    enabled: root.ccPage === 2
                     Behavior on x { enabled: !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
                     Behavior on opacity { NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
 
@@ -5526,15 +6832,15 @@ Window {
                     }
                 }
 
-                // PAGE 2 (RIGHT): EXTRA TOGGLES + APP SHORTCUTS
+                // PAGE 3 (RIGHT): EXTRA TOGGLES + APP SHORTCUTS
                 Column {
                     id: ccPage2
                     width: parent.width
                     spacing: 8 * root.s
-                    x: (2 - root.ccPage) * (width + 24 * root.s)
-                    opacity: root.ccPage === 2 ? 1.0 : 0.0
+                    x: (3 - root.ccPage) * (width + 24 * root.s)
+                    opacity: root.ccPage === 3 ? 1.0 : 0.0
                     visible: opacity > 0.01
-                    enabled: root.ccPage === 2
+                    enabled: root.ccPage === 3
                     Behavior on x { enabled: !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
                     Behavior on opacity { NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
 
@@ -5733,6 +7039,278 @@ Window {
                 }
             }
                 }
+
+                // PAGE 4 (FAR RIGHT): NOTIFICATIONS PANEL
+                Column {
+                    id: ccPage3
+                    width: parent.width
+                    x: (4 - root.ccPage) * (width + 24 * root.s)
+                    opacity: root.ccPage === 4 ? 1.0 : 0.0
+                    visible: opacity > 0.01
+                    enabled: root.ccPage === 4
+                    spacing: 8 * root.s
+
+                    Behavior on x {
+                        enabled: !Bridge.reduceMotion
+                        NumberAnimation { duration: Math.max(120, Bridge.animDuration); easing.type: Easing.OutCubic }
+                    }
+                    Behavior on opacity {
+                        enabled: !Bridge.reduceMotion
+                        NumberAnimation { duration: 150 }
+                    }
+
+                    Item {
+                        width: parent.width
+                        height: 24 * root.s
+
+                        Row {
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 6 * root.s
+
+                            SysIcon {
+                                kind: "bell"
+                                iconColor: Bridge.accentColor
+                                width: 13 * root.s
+                                height: 13 * root.s
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            Text {
+                                text: (Bridge.tr.notifications_title || "Bildirimler") + " (" + Bridge.notifHistory.length + ")"
+                                color: Bridge.textColor
+                                font.pixelSize: 11 * root.s
+                                font.bold: true
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+
+                        Rectangle {
+                            width: 60 * root.s
+                            height: 22 * root.s
+                            radius: 11 * root.s
+                            color: clearAllMouse.containsMouse ? Qt.rgba(239/255, 68/255, 68/255, 0.28) : Qt.rgba(1, 1, 1, 0.10)
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: Bridge.notifHistory.length > 0
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: Bridge.tr.clear_all || "Temizle"
+                                color: clearAllMouse.containsMouse ? "#f87171" : Bridge.textColor
+                                font.pixelSize: 9.5 * root.s
+                                font.bold: true
+                            }
+
+                            MouseArea {
+                                id: clearAllMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                onClicked: Bridge.clearNotifications()
+                            }
+                        }
+                    }
+
+                    Item {
+                        width: parent.width
+                        height: 162 * root.s
+                        visible: Bridge.notifHistory.length === 0
+
+                        Column {
+                            anchors.centerIn: parent
+                            spacing: 6 * root.s
+
+                            SysIcon {
+                                kind: "bell"
+                                iconColor: Qt.rgba(1, 1, 1, 0.28)
+                                width: 22 * root.s
+                                height: 22 * root.s
+                                anchors.horizontalCenter: parent.horizontalCenter
+                            }
+
+                            Text {
+                                text: Bridge.tr.no_notifications || "Bildirim yok"
+                                color: "#94a3b8"
+                                font.pixelSize: 10.5 * root.s
+                                anchors.horizontalCenter: parent.horizontalCenter
+                            }
+                        }
+                    }
+
+                    ListView {
+                        id: notifListView
+                        width: parent.width
+                        height: 162 * root.s
+                        clip: true
+                        spacing: 5 * root.s
+                        visible: Bridge.notifHistory.length > 0
+                        model: Bridge.notifHistory
+
+                        delegate: Rectangle {
+                            id: nCardRect
+                            property int histId: modelData.id || 0
+                            property var itemActions: modelData.actions || []
+                            width: notifListView.width
+                            height: (itemActions.length > 0 ? 64 : 40) * root.s
+                            radius: 9 * root.s
+                            color: nCardClickMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.11) : Qt.rgba(1, 1, 1, 0.07)
+
+                            MouseArea {
+                                id: nCardClickMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                onClicked: Bridge.activateHistoryNotification(modelData.id)
+                            }
+
+                            Item {
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.leftMargin: 9 * root.s
+                                anchors.rightMargin: 8 * root.s
+                                height: 40 * root.s
+
+                                Rectangle {
+                                    id: nHistBadge
+                                    width: 24 * root.s
+                                    height: 24 * root.s
+                                    radius: 12 * root.s
+                                    color: Qt.rgba(1, 1, 1, 0.10)
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    clip: true
+
+                                    Image {
+                                        id: nHistImg
+                                        anchors.fill: parent
+                                        anchors.margins: 3 * root.s
+                                        source: modelData.iconUrl || ""
+                                        fillMode: Image.PreserveAspectFit
+                                        smooth: true
+                                        mipmap: true
+                                        visible: (modelData.iconUrl || "") !== "" && status === Image.Ready
+                                    }
+
+                                    SysIcon {
+                                        anchors.centerIn: parent
+                                        kind: "bell"
+                                        iconColor: Bridge.accentColor
+                                        width: 12 * root.s
+                                        height: 12 * root.s
+                                        visible: (modelData.iconUrl || "") === "" || nHistImg.status !== Image.Ready
+                                    }
+                                }
+
+                                Column {
+                                    anchors.left: nHistBadge.right
+                                    anchors.right: nHistDelBtn.left
+                                    anchors.leftMargin: 8 * root.s
+                                    anchors.rightMargin: 6 * root.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 1
+
+                                    Row {
+                                        width: parent.width
+                                        spacing: 5 * root.s
+                                        Text {
+                                            text: modelData.title || ""
+                                            color: Bridge.textColor
+                                            font.pixelSize: 10 * root.s
+                                            font.bold: true
+                                            elide: Text.ElideRight
+                                            width: Math.max(20, parent.width - nTimeTxt.implicitWidth - 5 * root.s)
+                                        }
+                                        Text {
+                                            id: nTimeTxt
+                                            text: modelData.time || ""
+                                            color: "#94a3b8"
+                                            font.pixelSize: 8.5 * root.s
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+                                    }
+
+                                    Text {
+                                        width: parent.width
+                                        text: modelData.body || ""
+                                        color: "#cbd5e1"
+                                        font.pixelSize: 9 * root.s
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                Rectangle {
+                                    id: nHistDelBtn
+                                    width: 18 * root.s
+                                    height: 18 * root.s
+                                    radius: 9 * root.s
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: nDelMouse.containsMouse ? Qt.rgba(239/255, 68/255, 68/255, 0.30) : Qt.rgba(1, 1, 1, 0.10)
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "✕"
+                                        color: nDelMouse.containsMouse ? "#f87171" : Bridge.textColor
+                                        font.pixelSize: 9 * root.s
+                                        font.bold: true
+                                    }
+
+                                    MouseArea {
+                                        id: nDelMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        onClicked: Bridge.removeNotification(modelData.id)
+                                    }
+                                }
+                            }
+
+                            Row {
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.bottom: parent.bottom
+                                anchors.leftMargin: 9 * root.s
+                                anchors.rightMargin: 8 * root.s
+                                anchors.bottomMargin: 5 * root.s
+                                height: 19 * root.s
+                                spacing: 5 * root.s
+                                visible: nCardRect.itemActions.length > 0
+
+                                Repeater {
+                                    model: nCardRect.itemActions
+                                    Rectangle {
+                                        property int hcnt: Math.max(1, nCardRect.itemActions.length)
+                                        width: (parent.width - (hcnt - 1) * 5 * root.s) / hcnt
+                                        height: 19 * root.s
+                                        radius: 9.5 * root.s
+                                        color: hActMouse.containsMouse
+                                            ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.32)
+                                            : Qt.rgba(1, 1, 1, 0.12)
+                                        border.width: 1
+                                        border.color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.42)
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            width: parent.width - 8 * root.s
+                                            text: modelData.label || ""
+                                            color: Bridge.textColor
+                                            font.pixelSize: 8.8 * root.s
+                                            font.bold: true
+                                            horizontalAlignment: Text.AlignHCenter
+                                            elide: Text.ElideRight
+                                        }
+
+                                        MouseArea {
+                                            id: hActMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            onClicked: Bridge.invokeHistoryNotificationAction(nCardRect.histId, modelData.key)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Bottom Footer: System Stats (Left) + Center/Right Arrows & Dots + Wheel Scroll to Switch Pages
@@ -5744,7 +7322,7 @@ Window {
                     onWheel: function(event) {
                         var dx = event.angleDelta ? event.angleDelta.x : 0;
                         var dy = event.angleDelta ? event.angleDelta.y : 0;
-                        if (root.ccPage === 0 && Math.abs(dy) >= Math.abs(dx)) {
+                        if ((root.ccPage === 0 || root.ccPage === 1) && Math.abs(dy) >= Math.abs(dx)) {
                             return;
                         }
                         root.switchPageByWheel(event);
@@ -5799,7 +7377,7 @@ Window {
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 5 * root.s
                         Repeater {
-                            model: 3
+                            model: 5
                             Rectangle {
                                 width: (root.ccPage === index ? 16 : 6) * root.s
                                 height: 6 * root.s
@@ -5813,14 +7391,14 @@ Window {
 
                     Text {
                         text: "›"
-                        color: root.ccPage < 2 ? Bridge.textColor : Qt.rgba(1, 1, 1, 0.24)
+                        color: root.ccPage < 4 ? Bridge.textColor : Qt.rgba(1, 1, 1, 0.24)
                         font.pixelSize: 13 * root.s
                         font.bold: true
                         anchors.verticalCenter: parent.verticalCenter
                         MouseArea {
                             anchors.fill: parent
                             anchors.margins: -6
-                            onClicked: if (root.ccPage < 2) root.ccPage += 1
+                            onClicked: if (root.ccPage < 4) root.ccPage += 1
                         }
                     }
                 }
@@ -5919,7 +7497,7 @@ Window {
                         }
 
                         Text {
-                            text: Bridge.wifiPasswordSsid + " şifresi..."
+                            text: Bridge.wifiPasswordSsid + " " + (Bridge.tr.wifi_pass_hint || "şifresi...")
                             color: "#94a3b8"
                             font.pixelSize: 10 * root.s
                             visible: !wifiPassInput.text
@@ -5932,7 +7510,7 @@ Window {
                         color: Bridge.accentColor
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        Text { anchors.centerIn: parent; text: "Bağlan"; color: "#0d0e13"; font.pixelSize: 9.5 * root.s; font.bold: true }
+                        Text { anchors.centerIn: parent; text: Bridge.tr.connect || "Bağlan"; color: "#0d0e13"; font.pixelSize: 9.5 * root.s; font.bold: true }
                         MouseArea {
                             anchors.fill: parent
                             onClicked: {
@@ -5991,7 +7569,7 @@ Window {
                             id: wnStatus
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
-                            text: modelData.connected ? "Bağlı • " + modelData.signal + "%" : (modelData.signal + "% • " + (modelData.saved ? "Kayıtlı" : modelData.security))
+                            text: modelData.connected ? ((Bridge.tr.connected || "Bağlı") + " • " + modelData.signal + "%") : (modelData.signal + "% • " + (modelData.saved ? (Bridge.tr.saved || "Kayıtlı") : modelData.security))
                             color: modelData.connected ? "#4ade80" : "#94a3b8"
                             font.pixelSize: 9.5 * root.s
                             font.bold: true

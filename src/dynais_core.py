@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DynaIS Shared Core Module (v1.0.0)
+DynaIS Shared Core Module (v2.0.0)
 - 40 SIL Open Font License (OFL) clock fonts + Original default font
 - Settings & Shortcuts Backup / Restore engine with strict schema validation
 - GitHub Releases Update Checker & Atomic Installer (preserving user settings)
@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "2.0.0"
 DEFAULT_GITHUB_REPO = "xopess/dynais"
 
 SHARE_DIR = Path.home() / ".local" / "share" / "dynais"
@@ -272,7 +272,9 @@ BOOL_KEYS = {
     "power_logout",
     "power_reboot",
     "power_poweroff",
+    "power_compact",
     "show_osd",
+    "notif_click_activate",
     "hide_in_fullscreen",
     "show_cpu",
     "show_ram",
@@ -313,8 +315,10 @@ def validate_and_sanitize_config(raw_cfg: dict, defaults: dict) -> dict:
     if raw_cfg.get("idle_mode") in ("pill", "hidden"):
         clean["idle_mode"] = raw_cfg["idle_mode"]
 
-    if raw_cfg.get("media_effect") in ("aurora", "pulse", "wave", "particles", "neon", "none"):
+    if raw_cfg.get("media_effect") in ("prism", "ripple", "starfield", "pulse", "wave", "particles", "neon", "none"):
         clean["media_effect"] = raw_cfg["media_effect"]
+    if raw_cfg.get("media_cc_click_mode") in ("double", "single"):
+        clean["media_cc_click_mode"] = raw_cfg["media_cc_click_mode"]
 
     if "clock_font" in raw_cfg and str(raw_cfg["clock_font"]) in CLOCK_FONT_MAP:
         clean["clock_font"] = str(raw_cfg["clock_font"])

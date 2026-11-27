@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -69,6 +70,7 @@ CONFIG_DIR = Path.home() / ".config" / "dynais"
 CONFIG_TOML = CONFIG_DIR / "config.toml"
 STYLE_CSS = CONFIG_DIR / "style.css"
 SHORTCUTS_JSON = CONFIG_DIR / "shortcuts.json"
+CUSTOM_THEMES_JSON = CONFIG_DIR / "custom_themes.json"
 DYNAIS_CTL = Path.home() / ".local" / "bin" / "dynais-ctl"
 
 DEFAULT_CONFIG = {
@@ -86,17 +88,20 @@ DEFAULT_CONFIG = {
     "power_logout": True,
     "power_reboot": True,
     "power_poweroff": True,
+    "power_compact": False,
     "show_osd": True,
+    "notif_click_activate": True,
     "hide_in_fullscreen": True,
     "show_cpu": True,
     "show_ram": True,
     "show_battery": True,
     "anim_duration_ms": 220,
-    "media_effect": "aurora",
+    "media_effect": "prism",
     "media_collapse_ms": 2800,
     "slider_timeout_ms": 1400,
     "notification_timeout_ms": 3200,
     "hover_expand": True,
+    "media_cc_click_mode": "double",
     "reduce_motion": False,
     "visualizer_bars": 14,
     "monitor_follow": "focused",
@@ -222,9 +227,11 @@ def load_config() -> dict:
                 "power_logout",
                 "power_reboot",
                 "power_poweroff",
+                "power_compact",
                 "hover_expand",
                 "reduce_motion",
                 "show_osd",
+                "notif_click_activate",
                 "hide_in_fullscreen",
                 "show_cpu",
                 "show_ram",
@@ -238,6 +245,7 @@ def load_config() -> dict:
                 "accent_color",
                 "text_color",
                 "media_effect",
+                "media_cc_click_mode",
                 "clock_font",
                 "language",
                 "github_repo",
@@ -271,17 +279,20 @@ def save_config(cfg: dict) -> None:
         f"power_logout = {'true' if cfg.get('power_logout', True) else 'false'}",
         f"power_reboot = {'true' if cfg.get('power_reboot', True) else 'false'}",
         f"power_poweroff = {'true' if cfg.get('power_poweroff', True) else 'false'}",
+        f"power_compact = {'true' if cfg.get('power_compact', False) else 'false'}",
         f"show_osd = {'true' if cfg['show_osd'] else 'false'}",
+        f"notif_click_activate = {'true' if cfg.get('notif_click_activate', True) else 'false'}",
         f"hide_in_fullscreen = {'true' if cfg.get('hide_in_fullscreen', True) else 'false'}",
         f"show_cpu = {'true' if cfg.get('show_cpu', True) else 'false'}",
         f"show_ram = {'true' if cfg.get('show_ram', True) else 'false'}",
         f"show_battery = {'true' if cfg.get('show_battery', True) else 'false'}",
         f"anim_duration_ms = {int(cfg.get('anim_duration_ms', 220))}",
-        f'media_effect = "{sanitize_toml_str(cfg.get("media_effect", "aurora"), 24)}"',
+        f'media_effect = "{sanitize_toml_str(cfg.get("media_effect", "prism"), 24)}"',
         f"media_collapse_ms = {int(cfg['media_collapse_ms'])}",
         f"slider_timeout_ms = {int(cfg['slider_timeout_ms'])}",
         f"notification_timeout_ms = {int(cfg['notification_timeout_ms'])}",
         f"hover_expand = {'true' if cfg['hover_expand'] else 'false'}",
+        f'media_cc_click_mode = "{sanitize_toml_str(cfg.get("media_cc_click_mode", "double"), 16)}"',
         f"reduce_motion = {'true' if cfg['reduce_motion'] else 'false'}",
         f"visualizer_bars = {int(cfg['visualizer_bars'])}",
         f'monitor_follow = "{sanitize_toml_str(cfg.get("monitor_follow", "focused"), 24)}"',
@@ -1163,6 +1174,15 @@ class DynaisSettingsWindow(QMainWindow):
             lambda _: self._save_from_widgets(),
         )
         pwr_vbox.addWidget(r_poff)
+
+        self.pwr_style_combo = QComboBox()
+        self.pwr_style_combo.setMinimumContentsLength(10)
+        self.pwr_style_combo.setFixedWidth(180)
+        self.pwr_style_combo.addItem(self._t("pwr_style_normal"), False)
+        self.pwr_style_combo.addItem(self._t("pwr_style_compact"), True)
+        self.pwr_style_combo.setCurrentIndex(1 if self.cfg.get("power_compact", False) else 0)
+        self.pwr_style_combo.currentIndexChanged.connect(self._save_from_widgets)
+        pwr_vbox.addWidget(make_field_row(self._t("lbl_pwr_style"), self.pwr_style_combo))
         layout.addWidget(pwr_card)
 
         card, vbox = make_m3_card(
@@ -1201,12 +1221,32 @@ class DynaisSettingsWindow(QMainWindow):
         )
         vbox.addWidget(r_osd)
 
+        r_nact, self.notif_act_cb = make_toggle_row(
+            self._t("tgl_notif_click_activate"),
+            self.cfg.get("notif_click_activate", True),
+            lambda _: self._save_from_widgets(),
+        )
+        vbox.addWidget(r_nact)
+
         r_hov, self.hover_cb = make_toggle_row(
             self._t("tgl_hover_exp"),
             self.cfg["hover_expand"],
-            lambda _: self._save_from_widgets(),
+            self._on_hover_expand_toggled,
         )
         vbox.addWidget(r_hov)
+
+        self.media_click_combo = QComboBox()
+        self.media_click_combo.setMinimumContentsLength(10)
+        self.media_click_combo.setFixedWidth(250)
+        self.media_click_combo.addItem(self._t("media_click_double"), "double")
+        self.media_click_combo.addItem(self._t("media_click_single"), "single")
+        self.media_click_combo.setCurrentIndex(
+            1 if self.cfg.get("media_cc_click_mode", "double") == "single" else 0
+        )
+        self.media_click_combo.currentIndexChanged.connect(self._save_from_widgets)
+        self.media_click_row = make_field_row(self._t("lbl_media_click_mode"), self.media_click_combo)
+        self.media_click_row.setVisible(not self.cfg["hover_expand"])
+        vbox.addWidget(self.media_click_row)
 
         r_mot, self.motion_cb = make_toggle_row(
             self._t("tgl_reduce_motion"),
@@ -1262,14 +1302,16 @@ class DynaisSettingsWindow(QMainWindow):
         self.fx_combo.setFixedWidth(180)
 
         effects = [
-            (self._t("fx_aurora"), "aurora"),
+            (self._t("fx_prism"), "prism"),
+            (self._t("fx_ripple"), "ripple"),
+            (self._t("fx_starfield"), "starfield"),
             (self._t("fx_pulse"), "pulse"),
             (self._t("fx_wave"), "wave"),
             (self._t("fx_particles"), "particles"),
             (self._t("fx_neon"), "neon"),
             (self._t("fx_none"), "none"),
         ]
-        cur_fx = self.cfg.get("media_effect", "aurora")
+        cur_fx = self.cfg.get("media_effect", "prism")
         sel_idx = 0
         for i, (label, val) in enumerate(effects):
             self.fx_combo.addItem(label, val)
@@ -1284,37 +1326,20 @@ class DynaisSettingsWindow(QMainWindow):
             self._t("preset_card_title"),
             self._t("preset_card_sub"),
         )
-        theme_grid = QGridLayout()
-        theme_grid.setSpacing(8)
-
-        themes = [
-            ("OLED Pure Black", "#08090c", "#89b4fa", "#f8fafc", 96),
-            ("Catppuccin Mocha", "#1e1e2e", "#cba6f7", "#cdd6f4", 95),
-            ("Frosted Glass", "#0f172a", "#38bdf8", "#f1f5f9", 82),
-            ("Cyberpunk Neon", "#0d0221", "#ff2a85", "#00f0ff", 94),
-            ("Dracula", "#282a36", "#bd93f9", "#f8f8f2", 95),
-            ("Nord Aurora", "#2e3440", "#88c0d0", "#eceff4", 94),
-            ("Tokyo Night", "#1a1b26", "#7aa2f7", "#c0caf5", 95),
-            ("Gruvbox Dark", "#282828", "#fabd2f", "#ebdbb2", 95),
-            ("Sunset Rose", "#1f131a", "#fb7185", "#ffe4e6", 93),
-        ]
-
-        for idx, (t_name, bg, acc, txt, op) in enumerate(themes):
-            btn = QPushButton(t_name)
-            btn.setObjectName("tonalBtn")
-            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            btn.clicked.connect(
-                lambda _, b=bg, a=acc, t=txt, o=op: self._apply_preset(b, a, t, o)
-            )
-            theme_grid.addWidget(btn, idx // 3, idx % 3)
+        self.theme_combo = QComboBox()
+        self.theme_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.theme_combo.setMinimumContentsLength(10)
+        self.theme_combo.setFixedWidth(200)
+        self._populate_theme_combo()
+        self.theme_combo.currentIndexChanged.connect(self._on_theme_combo_changed)
+        preset_vbox.addWidget(make_field_row(self._t("lbl_theme_select"), self.theme_combo))
 
         btn_custom_theme = QPushButton(self._t("btn_custom_theme"))
         btn_custom_theme.setObjectName("filledBtn")
         btn_custom_theme.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         btn_custom_theme.clicked.connect(self._open_custom_theme_wizard)
-        theme_grid.addWidget(btn_custom_theme, 3, 0, 1, 3)
+        preset_vbox.addWidget(btn_custom_theme)
 
-        preset_vbox.addLayout(theme_grid)
         layout.addWidget(preset_card)
 
         cust_card, cust_vbox = make_m3_card(
@@ -1722,6 +1747,72 @@ class DynaisSettingsWindow(QMainWindow):
         self.op_slider.setValue(op_pct)
         self._save_from_widgets()
 
+    def _on_hover_expand_toggled(self, checked: bool):
+        if hasattr(self, "media_click_row"):
+            self.media_click_row.setVisible(not checked)
+        self._save_from_widgets()
+
+    def _load_custom_themes(self) -> list:
+        try:
+            if CUSTOM_THEMES_JSON.exists():
+                data = json.loads(CUSTOM_THEMES_JSON.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return data
+        except Exception:
+            pass
+        return []
+
+    def _save_custom_themes(self, themes: list):
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            CUSTOM_THEMES_JSON.write_text(json.dumps(themes, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _populate_theme_combo(self, select_name: str = ""):
+        builtin_themes = [
+            ("OLED Pure Black", "#08090c", "#89b4fa", "#f8fafc", 96),
+            ("Catppuccin Mocha", "#1e1e2e", "#cba6f7", "#cdd6f4", 95),
+            ("Frosted Glass", "#0f172a", "#38bdf8", "#f1f5f9", 82),
+            ("Cyberpunk Neon", "#0d0221", "#ff2a85", "#00f0ff", 94),
+            ("Dracula", "#282a36", "#bd93f9", "#f8f8f2", 95),
+            ("Nord Aurora", "#2e3440", "#88c0d0", "#eceff4", 94),
+            ("Tokyo Night", "#1a1b26", "#7aa2f7", "#c0caf5", 95),
+            ("Gruvbox Dark", "#282828", "#fabd2f", "#ebdbb2", 95),
+            ("Sunset Rose", "#1f131a", "#fb7185", "#ffe4e6", 93),
+        ]
+        all_themes = list(builtin_themes)
+        for ct in self._load_custom_themes():
+            if isinstance(ct, dict) and ct.get("name"):
+                all_themes.append((
+                    str(ct["name"]),
+                    str(ct.get("bg", "#08090c")),
+                    str(ct.get("accent", "#89b4fa")),
+                    str(ct.get("text", "#f8fafc")),
+                    int(ct.get("opacity", 95)),
+                ))
+        self.theme_combo.blockSignals(True)
+        self.theme_combo.clear()
+        cur_bg = str(self.cfg.get("bg_color", "")).lower()
+        cur_acc = str(self.cfg.get("accent_color", "")).lower()
+        cur_txt = str(self.cfg.get("text_color", "")).lower()
+        sel_idx = -1
+        for i, (t_name, bg, acc, txt, op) in enumerate(all_themes):
+            self.theme_combo.addItem(t_name, (bg, acc, txt, op))
+            if select_name and t_name == select_name:
+                sel_idx = i
+            elif not select_name and sel_idx == -1 and bg.lower() == cur_bg and acc.lower() == cur_acc and txt.lower() == cur_txt:
+                sel_idx = i
+        if sel_idx >= 0:
+            self.theme_combo.setCurrentIndex(sel_idx)
+        self.theme_combo.blockSignals(False)
+
+    def _on_theme_combo_changed(self, idx: int):
+        data = self.theme_combo.itemData(idx)
+        if data:
+            bg, acc, txt, op = data
+            self._apply_preset(bg, acc, txt, op)
+
     def _open_custom_theme_wizard(self):
         c_bg = QColorDialog.getColor(self.bg_color, self, self._t("btn_pick_bg"))
         if c_bg.isValid():
@@ -1732,6 +1823,24 @@ class DynaisSettingsWindow(QMainWindow):
         c_txt = QColorDialog.getColor(self.text_color, self, self._t("btn_pick_text"))
         if c_txt.isValid():
             self.text_color = c_txt
+        name, ok = QInputDialog.getText(
+            self,
+            self._t("btn_custom_theme"),
+            self._t("lbl_theme_name"),
+            text="Özel Tema",
+        )
+        if ok and name.strip():
+            clean_name = name.strip()
+            customs = [c for c in self._load_custom_themes() if c.get("name") != clean_name]
+            customs.append({
+                "name": clean_name,
+                "bg": self.bg_color.name(),
+                "accent": self.accent_color.name(),
+                "text": self.text_color.name(),
+                "opacity": self.op_slider.value(),
+            })
+            self._save_custom_themes(customs)
+            self._populate_theme_combo(select_name=clean_name)
         self._save_from_widgets()
 
     def _pick_bg_color(self):
@@ -1773,6 +1882,7 @@ class DynaisSettingsWindow(QMainWindow):
         self.cfg["power_logout"] = self.pwr_logout_cb.isChecked()
         self.cfg["power_reboot"] = self.pwr_reboot_cb.isChecked()
         self.cfg["power_poweroff"] = self.pwr_poweroff_cb.isChecked()
+        self.cfg["power_compact"] = bool(self.pwr_style_combo.currentData())
         self.cfg["show_battery"] = self.bat_cb.isChecked()
         self.cfg["show_cpu"] = self.cpu_cb.isChecked()
         self.cfg["show_ram"] = self.ram_cb.isChecked()
@@ -1780,7 +1890,9 @@ class DynaisSettingsWindow(QMainWindow):
         self.cfg["media_effect"] = self.fx_combo.currentData()
         self.cfg["hide_in_fullscreen"] = self.fs_cb.isChecked()
         self.cfg["show_osd"] = self.osd_cb.isChecked()
+        self.cfg["notif_click_activate"] = self.notif_act_cb.isChecked()
         self.cfg["hover_expand"] = self.hover_cb.isChecked()
+        self.cfg["media_cc_click_mode"] = self.media_click_combo.currentData() or "double"
         self.cfg["reduce_motion"] = self.motion_cb.isChecked()
         self.cfg["slider_timeout_ms"] = self.slider_spin.value()
         self.cfg["notification_timeout_ms"] = self.notif_spin.value()
