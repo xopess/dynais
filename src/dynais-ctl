@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""DynaIS CLI Controller (dynais-ctl)"""
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+_DYNAIS_SHARE = Path.home() / ".local" / "share" / "dynais"
+if str(_DYNAIS_SHARE) not in sys.path:
+    sys.path.insert(0, str(_DYNAIS_SHARE))
+
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+SOCKET_PATH = RUNTIME_DIR / "dynais.sock"
+
+
+def send_cmd(line: str) -> str:
+    clean = line.replace("\r", "").replace("\n", "")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(2.0)
+        s.connect(str(SOCKET_PATH))
+        s.sendall((clean + "\n").encode("utf-8"))
+        return s.recv(1024).decode("utf-8", errors="replace").strip()
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print("Kullanım: dynais-ctl [ping | toggle | notify <başlık> <mesaj> | show volume|brightness|battery <değer> | backup [dosya] | check-update <owner/repo>]")
+        sys.exit(1)
+
+    cmd = args[0].lower()
+    if cmd == "ping":
+        print(send_cmd("PING"))
+    elif cmd == "toggle":
+        send_cmd("TOGGLE")
+    elif cmd == "notify" and len(args) >= 3:
+        send_cmd(f"NOTIFY\t{args[1]}\t{args[2]}")
+    elif cmd == "show" and len(args) >= 3:
+        sub = args[1].lower()
+        if sub == "volume":
+            send_cmd(f"VOLUME\t{args[2]}")
+        elif sub == "brightness":
+            send_cmd(f"BRIGHTNESS\t{args[2]}")
+        elif sub == "battery":
+            st = args[3] if len(args) >= 4 else "charging"
+            send_cmd(f"BATTERY\t{args[2]}\t{st}")
+    elif cmd == "backup":
+        from dynais_core import CONFIG_TOML, SHORTCUTS_JSON, create_quick_backup, export_backup_to_file
+
+        # Load current config via dynais-settings helper or raw files
+        sys.path.insert(0, str(Path.home() / ".local" / "bin"))
+        cfg = {}
+        if CONFIG_TOML.exists():
+            for ln in CONFIG_TOML.read_text(encoding="utf-8").splitlines():
+                if "=" in ln and not ln.strip().startswith("#"):
+                    k, v = [p.strip() for p in ln.split("=", 1)]
+                    cfg[k] = v.strip('"').strip("'")
+        sc = json.loads(SHORTCUTS_JSON.read_text(encoding="utf-8")) if SHORTCUTS_JSON.exists() else []
+        if len(args) >= 2:
+            out = export_backup_to_file(Path(args[1]), cfg, sc)
+        else:
+            out = create_quick_backup(cfg, sc, tag="cli")
+        print(f"Yedek kaydedildi: {out}")
+    elif cmd == "check-update" and len(args) >= 2:
+        from dynais_core import APP_VERSION, check_github_update
+
+        info = check_github_update(args[1], APP_VERSION)
+        if info["has_update"]:
+            print(f"Yeni sürüm mevcut: {info['tag_name']} (kurulu: v{APP_VERSION})")
+        else:
+            print(f"Güncel: v{APP_VERSION}")
+
+
+if __name__ == "__main__":
+    main()
