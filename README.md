@@ -1,6 +1,6 @@
 # DynaIS — Universal Dynamic Island & Control Center for Linux
 
-**DynaIS (`v2.0.0`)** for Linux desktops (Wayland & X11). Built with Python, PySide6 (QtQuick / QML), and `layer-shell-qt`, it delivers smooth animations, live media controls, system notifications, a Windows-style Task Manager, quick hardware toggles, and a Material 3 Customization Center.
+**DynaIS (`v2.1.0`)** for Linux desktops (Wayland & X11). Built with Python, PySide6 (QtQuick / QML), and `layer-shell-qt`, it delivers smooth animations, live media controls, system notifications, a Windows-style Task Manager, quick hardware toggles, and a Material 3 Customization Center.
 
 ---
 

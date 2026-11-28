@@ -102,6 +102,7 @@ DEFAULT_CONFIG = {
     "notification_timeout_ms": 3200,
     "hover_expand": True,
     "media_cc_click_mode": "double",
+    "default_cc_tab": "controls",
     "reduce_motion": False,
     "visualizer_bars": 14,
     "monitor_follow": "focused",
@@ -246,6 +247,7 @@ def load_config() -> dict:
                 "text_color",
                 "media_effect",
                 "media_cc_click_mode",
+                "default_cc_tab",
                 "clock_font",
                 "language",
                 "github_repo",
@@ -293,6 +295,7 @@ def save_config(cfg: dict) -> None:
         f"notification_timeout_ms = {int(cfg['notification_timeout_ms'])}",
         f"hover_expand = {'true' if cfg['hover_expand'] else 'false'}",
         f'media_cc_click_mode = "{sanitize_toml_str(cfg.get("media_cc_click_mode", "double"), 16)}"',
+        f'default_cc_tab = "{sanitize_toml_str(cfg.get("default_cc_tab", "controls"), 24)}"',
         f"reduce_motion = {'true' if cfg['reduce_motion'] else 'false'}",
         f"visualizer_bars = {int(cfg['visualizer_bars'])}",
         f'monitor_follow = "{sanitize_toml_str(cfg.get("monitor_follow", "focused"), 24)}"',
@@ -1248,6 +1251,26 @@ class DynaisSettingsWindow(QMainWindow):
         self.media_click_row.setVisible(not self.cfg["hover_expand"])
         vbox.addWidget(self.media_click_row)
 
+        self.default_tab_combo = QComboBox()
+        self.default_tab_combo.setMinimumContentsLength(12)
+        self.default_tab_combo.setFixedWidth(250)
+        default_tab_opts = [
+            (self._t("tab_opt_controls"), "controls"),
+            (self._t("tab_opt_calendar"), "calendar"),
+            (self._t("tab_opt_tasks"), "tasks"),
+            (self._t("tab_opt_apps"), "apps"),
+            (self._t("tab_opt_notifications"), "notifications"),
+        ]
+        cur_def_tab = self.cfg.get("default_cc_tab", "controls")
+        sel_def_idx = 0
+        for tidx, (tlbl, tval) in enumerate(default_tab_opts):
+            self.default_tab_combo.addItem(tlbl, tval)
+            if tval == cur_def_tab:
+                sel_def_idx = tidx
+        self.default_tab_combo.setCurrentIndex(sel_def_idx)
+        self.default_tab_combo.currentIndexChanged.connect(self._save_from_widgets)
+        vbox.addWidget(make_field_row(self._t("lbl_default_cc_tab"), self.default_tab_combo))
+
         r_mot, self.motion_cb = make_toggle_row(
             self._t("tgl_reduce_motion"),
             self.cfg["reduce_motion"],
@@ -1893,6 +1916,7 @@ class DynaisSettingsWindow(QMainWindow):
         self.cfg["notif_click_activate"] = self.notif_act_cb.isChecked()
         self.cfg["hover_expand"] = self.hover_cb.isChecked()
         self.cfg["media_cc_click_mode"] = self.media_click_combo.currentData() or "double"
+        self.cfg["default_cc_tab"] = self.default_tab_combo.currentData() or "controls"
         self.cfg["reduce_motion"] = self.motion_cb.isChecked()
         self.cfg["slider_timeout_ms"] = self.slider_spin.value()
         self.cfg["notification_timeout_ms"] = self.notif_spin.value()

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DynaIS Shared Core Module (v2.0.0)
+DynaIS Shared Core Module (v2.1.0)
 - 40 SIL Open Font License (OFL) clock fonts + Original default font
 - Settings & Shortcuts Backup / Restore engine with strict schema validation
 - GitHub Releases Update Checker & Atomic Installer (preserving user settings)
@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 DEFAULT_GITHUB_REPO = "xopess/dynais"
 
 SHARE_DIR = Path.home() / ".local" / "share" / "dynais"
@@ -319,6 +319,8 @@ def validate_and_sanitize_config(raw_cfg: dict, defaults: dict) -> dict:
         clean["media_effect"] = raw_cfg["media_effect"]
     if raw_cfg.get("media_cc_click_mode") in ("double", "single"):
         clean["media_cc_click_mode"] = raw_cfg["media_cc_click_mode"]
+    if raw_cfg.get("default_cc_tab") in ("controls", "calendar", "tasks", "apps", "notifications"):
+        clean["default_cc_tab"] = raw_cfg["default_cc_tab"]
 
     if "clock_font" in raw_cfg and str(raw_cfg["clock_font"]) in CLOCK_FONT_MAP:
         clean["clock_font"] = str(raw_cfg["clock_font"])
