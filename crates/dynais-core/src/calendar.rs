@@ -1,0 +1,256 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+
+use crate::config::config_dir;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarEvent {
+    pub id: i64,
+    pub date: String,
+    pub time: String,
+    pub title: String,
+    pub done: bool,
+}
+
+/// Returns `(year, month 1..=12, day 1..=31, hour 0..=23, min 0..=59, sec 0..=60, weekday_mon0 0..=6)`
+pub fn local_now_parts() -> (i32, u32, u32, u32, u32, u32, u32) {
+    unsafe {
+        let mut t: libc::time_t = 0;
+        libc::time(&mut t);
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        let year = tm.tm_year + 1900;
+        let month = (tm.tm_mon + 1).clamp(1, 12) as u32;
+        let day = tm.tm_mday.clamp(1, 31) as u32;
+        let hour = tm.tm_hour.clamp(0, 23) as u32;
+        let min = tm.tm_min.clamp(0, 59) as u32;
+        let sec = tm.tm_sec.clamp(0, 60) as u32;
+        // tm_wday: Sunday = 0 .. Saturday = 6 -> Monday = 0 .. Sunday = 6
+        let wday_mon0 = ((tm.tm_wday + 6) % 7) as u32;
+        (year, month, day, hour, min, sec, wday_mon0)
+    }
+}
+
+pub fn today_ymd_string() -> String {
+    let (y, m, d, _, _, _, _) = local_now_parts();
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
+pub fn now_hm_string() -> String {
+    let (_, _, _, h, m, _, _) = local_now_parts();
+    format!("{:02}:{:02}", h, m)
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+pub fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(year) { 29 } else { 28 },
+        _ => 30,
+    }
+}
+
+/// Sakamoto / Howard Hinnant civil weekday: returns Monday = 0 .. Sunday = 6
+pub fn weekday_mon0(year: i32, month: u32, day: u32) -> u32 {
+    let t = [0i32, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let mut y = year;
+    if month < 3 {
+        y -= 1;
+    }
+    let sun0 = (y + y / 4 - y / 100 + y / 400 + t[(month as usize - 1) % 12] + day as i32)
+        .rem_euclid(7) as u32;
+    (sun0 + 6) % 7
+}
+
+pub fn month_names(lang: &str) -> [&'static str; 12] {
+    if lang.eq_ignore_ascii_case("tr") {
+        [
+            "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül",
+            "Ekim", "Kasım", "Aralık",
+        ]
+    } else {
+        [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ]
+    }
+}
+
+pub fn weekday_headers(lang: &str) -> Vec<&'static str> {
+    if lang.eq_ignore_ascii_case("tr") {
+        vec!["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"]
+    } else {
+        vec!["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    }
+}
+
+pub fn build_today_date_str(lang: &str) -> String {
+    let (_y, m, d, _, _, _, wday) = local_now_parts();
+    let m_name = month_names(lang)[(m.saturating_sub(1) as usize).min(11)];
+    if lang.eq_ignore_ascii_case("tr") {
+        let wdays = [
+            "Pazartesi",
+            "Salı",
+            "Çarşamba",
+            "Perşembe",
+            "Cuma",
+            "Cumartesi",
+            "Pazar",
+        ];
+        format!("{} {} {}", d, m_name, wdays[(wday as usize).min(6)])
+    } else {
+        let wdays_en = [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        ];
+        format!("{}, {} {}", wdays_en[(wday as usize).min(6)], m_name, d)
+    }
+}
+
+pub fn build_cal_month_title(year: i32, month: u32, lang: &str) -> String {
+    let names = month_names(lang);
+    let m_name = names[(month.saturating_sub(1) as usize).min(11)];
+    format!("{} {}", m_name, year)
+}
+
+pub fn build_cal_selected_date_text(selected_date: &str, lang: &str) -> String {
+    let parts: Vec<&str> = selected_date.split('-').collect();
+    if parts.len() == 3 {
+        if let (Ok(_y), Ok(m), Ok(d)) = (
+            parts[0].parse::<i32>(),
+            parts[1].parse::<usize>(),
+            parts[2].parse::<u32>(),
+        ) {
+            let names = month_names(lang);
+            let m_name = names[m.saturating_sub(1).min(11)];
+            return format!("{} {} {}", d, m_name, parts[0]);
+        }
+    }
+    selected_date.to_string()
+}
+
+pub fn build_cal_days(
+    year: i32,
+    month: u32,
+    selected_date: &str,
+    events: &[CalendarEvent],
+) -> Vec<serde_json::Value> {
+    let today = today_ymd_string();
+    let mut counts: HashMap<&str, i32> = HashMap::new();
+    for ev in events {
+        *counts.entry(ev.date.as_str()).or_insert(0) += 1;
+    }
+
+    let first_wd = weekday_mon0(year, month, 1) as i32;
+    let (prev_y, prev_m) = if month == 1 {
+        (year - 1, 12)
+    } else {
+        (year, month - 1)
+    };
+    let (next_y, next_m) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let prev_days = days_in_month(prev_y, prev_m) as i32;
+    let cur_days = days_in_month(year, month) as i32;
+
+    let mut cells = Vec::with_capacity(42);
+    for idx in 0..42i32 {
+        let offset = idx - first_wd;
+        let (cy, cm, cd, in_month) = if offset < 0 {
+            (prev_y, prev_m, (prev_days + offset + 1) as u32, false)
+        } else if offset < cur_days {
+            (year, month, (offset + 1) as u32, true)
+        } else {
+            (next_y, next_m, (offset - cur_days + 1) as u32, false)
+        };
+        let ds = format!("{:04}-{:02}-{:02}", cy, cm, cd);
+        let ev_cnt = counts.get(ds.as_str()).copied().unwrap_or(0);
+        cells.push(serde_json::json!({
+            "dateStr": ds,
+            "dayNum": cd,
+            "inMonth": in_month,
+            "isToday": ds == today,
+            "isSelected": ds == selected_date,
+            "eventCount": ev_cnt,
+        }));
+    }
+    cells
+}
+
+pub fn format_cal_time_input(raw: &str) -> String {
+    let digits: Vec<u8> = raw
+        .trim()
+        .bytes()
+        .filter(|b| b.is_ascii_digit())
+        .collect();
+    match digits.len() {
+        0 => String::new(),
+        1 | 2 => {
+            let hh = std::str::from_utf8(&digits)
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0)
+                .min(23);
+            format!("{:02}:00", hh)
+        }
+        3 => {
+            let d0 = (digits[0] - b'0') as u32;
+            let d1 = (digits[1] - b'0') as u32;
+            let d2 = (digits[2] - b'0') as u32;
+            let mut hh = d0 * 10 + d1;
+            let mut mm = d2 * 10;
+            if hh > 23 {
+                hh = d0;
+                mm = d1 * 10 + d2;
+            }
+            format!("{:02}:{:02}", hh.min(23), mm.min(59))
+        }
+        _ => {
+            let hh = ((digits[0] - b'0') as u32 * 10 + (digits[1] - b'0') as u32).min(23);
+            let mm = ((digits[2] - b'0') as u32 * 10 + (digits[3] - b'0') as u32).min(59);
+            format!("{:02}:{:02}", hh, mm)
+        }
+    }
+}
+
+pub fn cal_events_path() -> PathBuf {
+    config_dir().join("calendar_events.json")
+}
+
+pub fn load_cal_events() -> Vec<CalendarEvent> {
+    let Ok(txt) = fs::read_to_string(cal_events_path()) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&txt).unwrap_or_default()
+}
+
+pub fn save_cal_events(events: &[CalendarEvent]) {
+    let dir = config_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(txt) = serde_json::to_string_pretty(events) {
+        let _ = fs::write(cal_events_path(), txt);
+    }
+}

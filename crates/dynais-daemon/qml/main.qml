@@ -1,4265 +1,37 @@
-#!/usr/bin/env python3
-"""
-DynaIS Dynamic Island Daemon v2.1.0 (Wayland Layer-Shell Engine)
-- Zero emojis: all system icons are crisp anti-aliased vector Canvas paths
-- All application shortcuts & active media players use genuine desktop application icons
-- iOS-style Multi-Task Split Dynamic Island: primary task in main pill, secondary task in detached circular bubble on the right; tap bubble to swap active tasks
-- 5 animated album-art background effects on media control surfaces (aurora, pulse, wave, particles, neon)
-- Configurable animation speed (anim_duration_ms), 24h/12h clock format, optional app shortcut labels
-- Customizable Power Menu actions (lock, suspend, logout, reboot, poweroff)
-- Individual show/hide toggles for CPU, RAM, and Battery in Control Center
-- Android-style long-press in-island Wi-Fi & Bluetooth menus with live scan, connect/disconnect, password entry, and Bluetooth settings (hide unnamed devices)
-- Fullscreen game auto-hide with hover-to-peek and active popup reveal
-"""
-
-import base64
-import calendar
-import ctypes
-import gc
-import glob
-import hashlib
-import json
-import os
-import re
-import shlex
-import shutil
-import signal
-import socket
-import struct
-import subprocess
-import sys
-import tempfile
-import threading
-import time
-import urllib.parse
-import urllib.request
-from datetime import datetime
-from pathlib import Path
-
-_DYNAIS_SHARE = Path.home() / ".local" / "share" / "dynais"
-if str(_DYNAIS_SHARE) not in sys.path:
-    sys.path.insert(0, str(_DYNAIS_SHARE))
-
-from dynais_core import (
-    ensure_clock_font_cached,
-    is_safe_public_http_url,
-    safe_eval_math,
-    sanitize_cache_filename,
-    sanitize_toml_str,
-)
-from dynais_i18n import get_translations
-
-os.environ.setdefault("QML_DISABLE_DISK_CACHE", "0")
-
-SESSION_TYPE = os.environ.get("XDG_SESSION_TYPE", "").lower()
-CURRENT_DESKTOP = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
-USE_LAYER_SHELL = (
-    SESSION_TYPE == "wayland"
-    and "gnome" not in CURRENT_DESKTOP
-    and os.environ.get("DYNAIS_FORCE_XDG", "0") != "1"
-)
-if USE_LAYER_SHELL:
-    os.environ.setdefault("QT_WAYLAND_SHELL_INTEGRATION", "layer-shell")
-else:
-    os.environ.pop("QT_WAYLAND_SHELL_INTEGRATION", None)
-
-from PySide6.QtCore import (
-    Property,
-    QCoreApplication,
-    QEvent,
-    QFileSystemWatcher,
-    QObject,
-    QPointF,
-    QRect,
-    Qt,
-    QTimer,
-    QUrl,
-    Signal,
-    Slot,
-)
-from PySide6.QtDBus import QDBusConnection
-from PySide6.QtGui import QColor, QGuiApplication, QIcon, QImage, QMouseEvent, QRegion
-from PySide6.QtQml import QQmlApplicationEngine
-
-__version__ = "2.1.0"
-
-CONFIG_DIR = Path.home() / ".config" / "dynais"
-CONFIG_TOML = CONFIG_DIR / "config.toml"
-SHORTCUTS_JSON = CONFIG_DIR / "shortcuts.json"
-CACHE_DIR = Path.home() / ".cache" / "dynais"
-ICON_CACHE_DIR = CACHE_DIR / "icons"
-ART_CACHE_DIR = CACHE_DIR / "art"
-RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
-SOCKET_PATH = RUNTIME_DIR / "dynais.sock"
-
-DEFAULT_CFG = {
-    "margin_top": 6,
-    "idle_mode": "pill",
-    "idle_width": 92,
-    "idle_height": 24,
-    "search_width": 260,
-    "scale_pct": 100,
-    "clock_24h": True,
-    "show_shortcut_labels": True,
-    "bt_hide_unnamed": False,
-    "power_lock": True,
-    "power_suspend": True,
-    "power_logout": False,
-    "power_reboot": True,
-    "power_poweroff": True,
-    "power_compact": False,
-    "show_osd": True,
-    "notif_click_activate": True,
-    "hide_in_fullscreen": True,
-    "show_cpu": True,
-    "show_ram": True,
-    "show_battery": True,
-    "anim_duration_ms": 220,
-    "media_effect": "prism",
-    "media_collapse_ms": 2800,
-    "slider_timeout_ms": 1400,
-    "notification_timeout_ms": 3200,
-    "hover_expand": True,
-    "media_cc_click_mode": "double",
-    "default_cc_tab": "controls",
-    "reduce_motion": False,
-    "visualizer_bars": 14,
-    "bg_color": "#0d0e13",
-    "bg_opacity": 0.95,
-    "accent_color": "#89b4fa",
-    "text_color": "#f8fafc",
-    "font_size": 11,
-    "clock_font": "original",
-    "language": "tr",
-    "github_repo": "",
-}
-
-def _detect_default_cmd(candidates: list[str], fallback: str) -> str:
-    for c in candidates:
-        bin_name = c.split()[0]
-        if shutil.which(bin_name):
-            return c
-    return fallback
-
-
-DEFAULT_SHORTCUTS = [
-    {
-        "name": "Tarayıcı",
-        "icon": "web-browser",
-        "cmd": _detect_default_cmd(
-            ["google-chrome-stable", "firefox", "brave", "chromium", "xdg-open https://google.com"],
-            "xdg-open https://google.com",
-        ),
-    },
-    {
-        "name": "Dosyalar",
-        "icon": "system-file-manager",
-        "cmd": _detect_default_cmd(
-            ["dolphin", "nautilus", "thunar", "nemo", "pcmanfm", "caja"],
-            "xdg-open .",
-        ),
-    },
-    {
-        "name": "Terminal",
-        "icon": "utilities-terminal",
-        "cmd": _detect_default_cmd(
-            ["konsole", "ptyxis", "kgx", "gnome-terminal", "xfce4-terminal", "kitty", "alacritty", "foot", "wezterm", "xterm"],
-            "xterm",
-        ),
-    },
-    {"name": "Discord", "icon": "discord", "cmd": "discord"},
-    {"name": "Steam", "icon": "steam", "cmd": "steam"},
-]
-
-CMD_ICON_FALLBACKS = {
-    "google-chrome": "google-chrome",
-    "chromium": "google-chrome",
-    "chrome": "google-chrome",
-    "firefox": "firefox",
-    "brave": "brave-browser",
-    "dolphin": "system-file-manager",
-    "konsole": "utilities-terminal",
-    "alacritty": "Alacritty",
-    "kitty": "kitty",
-    "discord": "discord",
-    "steam": "steam",
-    "code": "code",
-    "spotify": "spotify-client",
-    "vlc": "vlc",
-    "mpv": "mpv",
-    "elisa": "elisa",
-    "systemsettings": "preferences-system",
-}
-
-MAC_NAME_RE = re.compile(r"^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$")
-_ICON_URL_CACHE: dict[tuple[str, str, str], str] = {}
-_APP_ACTIONS_CACHE: dict[tuple[str, str, str], list[dict]] = {}
-_ART_COLOR_CACHE: dict[tuple[str, str], tuple[str, str]] = {}
-
-
-def is_unnamed_bt_device(name: str, mac: str) -> bool:
-    clean = name.strip()
-    if not clean or clean.lower() in ("unknown", "unnamed", "n/a"):
-        return True
-    if clean.upper() == mac.upper() or clean.upper() == mac.upper().replace(":", "-"):
-        return True
-    if MAC_NAME_RE.match(clean):
-        return True
-    return False
-
-
-def resolve_icon_to_url(icon_name: str, cmd: str = "", name: str = "") -> str:
-    """Resolves a theme icon name or file path to a cached PNG file:// URL for QML Image."""
-    cache_key = (icon_name or "", cmd or "", name or "")
-    cached = _ICON_URL_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    ICON_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-    candidates = []
-    if icon_name and all(ord(c) < 128 for c in icon_name):
-        candidates.append(icon_name)
-
-    low_all = f"{cmd} {name}".lower()
-    for key, val in CMD_ICON_FALLBACKS.items():
-        if key in low_all and val not in candidates:
-            candidates.append(val)
-
-    if cmd:
-        base = Path(cmd.split()[0]).name
-        if base not in candidates:
-            candidates.append(base)
-
-    candidates.append("application-x-executable")
-
-    resolved = ""
-    is_main_thread = threading.current_thread() is threading.main_thread()
-
-    for cand in candidates:
-        if Path(cand).is_file():
-            resolved = f"file://{cand}"
-            break
-        safe = hashlib.md5(cand.encode("utf-8")).hexdigest()[:12]
-        cand_safe = sanitize_cache_filename(cand)
-        out_path = ICON_CACHE_DIR / f"{cand_safe}_{safe}.png"
-        if out_path.exists():
-            resolved = f"file://{out_path}"
-            break
-        if is_main_thread:
-            ic = QIcon.fromTheme(cand)
-            if not ic.isNull():
-                pix = ic.pixmap(64, 64)
-                if not pix.isNull():
-                    pix.save(str(out_path), "PNG")
-                if out_path.exists():
-                    resolved = f"file://{out_path}"
-                    break
-
-    if len(_ICON_URL_CACHE) > 512:
-        _ICON_URL_CACHE.clear()
-    _ICON_URL_CACHE[cache_key] = resolved
-    return resolved
-
-
-def extract_colors_from_image(img_path_or_url: str, fallback_hex: str = "#89b4fa") -> tuple[str, str]:
-    """Extracts two vibrant dominant hex colors from a local file:// image for media background effects."""
-    cache_key = (img_path_or_url or "", fallback_hex)
-    cached = _ART_COLOR_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    try:
-        local_path = img_path_or_url
-        if local_path.startswith("file://"):
-            local_path = local_path[7:]
-        if not local_path or not Path(local_path).is_file():
-            return fallback_hex, "#cba6f7"
-
-        img = QImage(local_path)
-        if img.isNull():
-            return fallback_hex, "#cba6f7"
-
-        small = img.scaled(20, 20)
-        scored = []
-        for y in range(small.height()):
-            for x in range(small.width()):
-                c = QColor(small.pixel(x, y))
-                if c.alpha() < 128:
-                    continue
-                h, s, v, _ = c.getHsv()
-                if v < 45 or (s < 35 and v > 210):
-                    continue
-                score = (s * 1.6) + (v * 0.5)
-                scored.append((score, h, c))
-
-        if not scored:
-            return fallback_hex, "#cba6f7"
-
-        scored.sort(key=lambda item: item[0], reverse=True)
-        c1 = scored[0][2]
-        h1 = scored[0][1]
-
-        c2 = None
-        for _, h, cand in scored[1:]:
-            hue_diff = min(abs(h - h1), 360 - abs(h - h1)) if (h >= 0 and h1 >= 0) else 0
-            if hue_diff >= 35:
-                c2 = cand
-                break
-
-        if c2 is None:
-            c2 = QColor.fromHsv(
-                (max(0, h1) + 45) % 360,
-                min(255, max(160, c1.saturation())),
-                min(255, max(180, c1.value())),
-            )
-
-        res = (c1.name(), c2.name())
-        if len(_ART_COLOR_CACHE) > 128:
-            _ART_COLOR_CACHE.clear()
-        _ART_COLOR_CACHE[cache_key] = res
-        return res
-    except Exception:
-        return fallback_hex, "#cba6f7"
-
-
-def get_app_context_actions(name: str, cmd: str, icon: str) -> list[dict]:
-    """Builds right-click context menu actions for an application shortcut (e.g., Chrome New Tab / Incognito, Desktop Actions)."""
-    cache_key = (name or "", cmd or "", icon or "")
-    cached = _APP_ACTIONS_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    actions = []
-    seen_labels = set()
-
-    def add_act(label: str, exec_cmd: str):
-        lbl_clean = label.strip()
-        if not lbl_clean or not exec_cmd.strip():
-            return
-        key = lbl_clean.lower()
-        if key not in seen_labels:
-            seen_labels.add(key)
-            actions.append({"label": lbl_clean, "cmd": exec_cmd.strip()})
-
-    base_bin = Path(cmd.split()[0]).name.lower() if cmd.strip() else ""
-    low_all = f"{name} {cmd} {icon}".lower()
-
-    # 1. Browser-specific rich actions (Yeni Sekme Aç, Yeni Pencere Aç, Yeni Gizli Pencere Aç)
-    if any(b in low_all for b in ("chrome", "chromium", "brave", "vivaldi", "opera", "msedge", "thorium")):
-        exe = cmd.split()[0]
-        add_act("Yeni Sekme Aç", f"{exe} about:newtab")
-        add_act("Yeni Pencere Aç", f"{exe} --new-window")
-        add_act("Yeni Gizli Pencere Aç", f"{exe} --incognito")
-    elif any(b in low_all for b in ("firefox", "librewolf", "waterfox", "zen", "floorp")):
-        exe = cmd.split()[0]
-        add_act("Yeni Sekme Aç", f"{exe} --new-tab about:newtab")
-        add_act("Yeni Pencere Aç", f"{exe} --new-window")
-        add_act("Yeni Gizli Pencere Aç", f"{exe} --private-window")
-    elif any(b in low_all for b in ("dolphin", "nautilus", "thunar", "nemo", "pcmanfm", "caja")):
-        exe = cmd.split()[0]
-        dl_dir = Path.home() / "İndirilenler"
-        if not dl_dir.exists():
-            dl_dir = Path.home() / "Downloads"
-        add_act("Yeni Pencere Aç", f"{exe}")
-        add_act("Ev Klasörünü Aç", f"{exe} '{Path.home()}'")
-        if dl_dir.exists():
-            add_act("İndirilenleri Aç", f"{exe} '{dl_dir}'")
-    elif any(b in low_all for b in ("code", "codium", "antigravity")):
-        exe = cmd.split()[0]
-        add_act("Yeni Pencere Aç", f"{exe} --new-window")
-
-    # 2. Parse [Desktop Action ...] sections from matching .desktop file
-    dirs = [
-        Path.home() / ".local" / "share" / "applications",
-        Path("/usr/share/applications"),
-        Path("/var/lib/flatpak/exports/share/applications"),
-        Path.home() / ".local" / "share" / "flatpak" / "exports" / "share" / "applications",
-    ]
-    matched_content = None
-    for d in dirs:
-        if not d.exists():
-            continue
-        for f in d.glob("*.desktop"):
-            try:
-                stem_low = f.stem.lower()
-                if base_bin and (base_bin == stem_low or base_bin in stem_low or icon.lower() == stem_low):
-                    matched_content = f.read_text(encoding="utf-8", errors="ignore")
-                    break
-            except Exception:
-                continue
-        if matched_content:
-            break
-
-    if matched_content:
-        blocks = re.findall(r"^\[Desktop Action [^\]]+\].*?(?=^\[|\Z)", matched_content, re.M | re.S)
-        for blk in blocks:
-            n_tr = re.search(r"^Name\[tr\]=(.+)$", blk, re.M)
-            n_en = re.search(r"^Name=(.+)$", blk, re.M)
-            ex_m = re.search(r"^Exec=(.+)$", blk, re.M)
-            if (n_tr or n_en) and ex_m:
-                act_name = (n_tr.group(1) if n_tr else n_en.group(1)).strip()
-                act_cmd = re.sub(r"\s+%[fFuUdDnNickvm]", "", ex_m.group(1).strip()).strip()
-                # Normalize Turkish capitalization for common labels
-                if act_name.lower() == "yeni gizli pencere":
-                    act_name = "Yeni Gizli Pencere Aç"
-                elif act_name.lower() == "yeni pencere":
-                    act_name = "Yeni Pencere Aç"
-                add_act(act_name, act_cmd)
-
-    # 3. Always provide direct launch action if no actions or as top/fallback
-    if not actions:
-        add_act(f"{name} Aç", cmd)
-        add_act("Yeni Pencere Aç", cmd)
-
-    res = actions[:6]
-    if len(_APP_ACTIONS_CACHE) > 256:
-        _APP_ACTIONS_CACHE.clear()
-    _APP_ACTIONS_CACHE[cache_key] = res
-    return res
-
-
-def load_shortcuts() -> list[dict]:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    raw_list = None
-    if SHORTCUTS_JSON.exists():
-        try:
-            data = json.loads(SHORTCUTS_JSON.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                raw_list = data
-        except Exception:
-            pass
-
-    if not raw_list:
-        raw_list = list(DEFAULT_SHORTCUTS)
-
-    result = []
-    needs_resave = False
-    for item in raw_list:
-        if not isinstance(item, dict) or not item.get("cmd"):
-            continue
-        name = str(item.get("name", "Uygulama"))
-        icon = str(item.get("icon", ""))
-        cmd = str(item.get("cmd", ""))
-        if not icon or any(ord(c) > 127 for c in icon):
-            for k, v in CMD_ICON_FALLBACKS.items():
-                if k in f"{cmd} {name}".lower():
-                    icon = v
-                    needs_resave = True
-                    break
-            else:
-                icon = Path(cmd.split()[0]).name
-                needs_resave = True
-
-        icon_url = resolve_icon_to_url(icon, cmd, name)
-        actions = get_app_context_actions(name, cmd, icon)
-        result.append(
-            {
-                "name": name,
-                "icon": icon,
-                "iconUrl": icon_url,
-                "cmd": cmd,
-                "actions": actions,
-            }
-        )
-
-    if needs_resave or not SHORTCUTS_JSON.exists():
-        try:
-            clean_save = [{"name": r["name"], "icon": r["icon"], "cmd": r["cmd"]} for r in result]
-            SHORTCUTS_JSON.write_text(
-                json.dumps(clean_save, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
-
-    return result
-
-
-def scan_desktop_apps_for_search() -> list[dict]:
-    apps = []
-    seen = set()
-    dirs = [
-        Path.home() / ".local" / "share" / "applications",
-        Path("/usr/share/applications"),
-        Path("/var/lib/flatpak/exports/share/applications"),
-        Path.home() / ".local" / "share" / "flatpak" / "exports" / "share" / "applications",
-    ]
-    for d in dirs:
-        if not d.exists():
-            continue
-        for f in sorted(d.glob("*.desktop")):
-            try:
-                content = f.read_text(encoding="utf-8", errors="ignore")
-                if "NoDisplay=true" in content or "Hidden=true" in content:
-                    continue
-                name_m = re.search(r"^Name(?:\[tr\])?=(.+)$", content, re.M) or re.search(r"^Name=(.+)$", content, re.M)
-                exec_m = re.search(r"^Exec=(.+)$", content, re.M)
-                icon_m = re.search(r"^Icon=(.+)$", content, re.M)
-                gen_m = re.search(r"^GenericName(?:\[tr\])?=(.+)$", content, re.M) or re.search(r"^Comment(?:\[tr\])?=(.+)$", content, re.M)
-                kw_m = re.search(r"^Keywords=(.+)$", content, re.M)
-                if not name_m or not exec_m:
-                    continue
-                name = name_m.group(1).strip()
-                cmd = re.sub(r"\s+%[fFuUdDnNickvm]", "", exec_m.group(1).strip()).strip()
-                icon = icon_m.group(1).strip() if icon_m else "application-x-executable"
-                generic = gen_m.group(1).strip() if gen_m else ""
-                keywords = kw_m.group(1).strip().lower() if kw_m else ""
-                if not name or not cmd or name.lower() in seen:
-                    continue
-                seen.add(name.lower())
-                apps.append(
-                    {
-                        "id": f.stem,
-                        "name": name,
-                        "name_low": name.lower(),
-                        "generic": generic,
-                        "keywords": keywords,
-                        "icon": icon,
-                        "cmd": cmd,
-                        "cmd_low": cmd.lower(),
-                    }
-                )
-            except Exception:
-                continue
-    apps.sort(key=lambda x: x["name_low"])
-    return apps
-
-
-class _X11PointerQuerier:
-    """Fast libX11 pointer querier across all /tmp/.X11-unix/X* displays (including Gamescope nested displays)."""
-
-    def __init__(self):
-        self._x11 = None
-        try:
-            lib = ctypes.cdll.LoadLibrary("libX11.so.6")
-            lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
-            lib.XOpenDisplay.restype = ctypes.c_void_p
-            lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
-            lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-            lib.XDefaultRootWindow.restype = ctypes.c_ulong
-            lib.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            lib.XDisplayWidth.restype = ctypes.c_int
-            lib.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            lib.XDisplayHeight.restype = ctypes.c_int
-            lib.XQueryPointer.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_ulong,
-                ctypes.POINTER(ctypes.c_ulong),
-                ctypes.POINTER(ctypes.c_ulong),
-                ctypes.POINTER(ctypes.c_int),
-                ctypes.POINTER(ctypes.c_int),
-                ctypes.POINTER(ctypes.c_int),
-                ctypes.POINTER(ctypes.c_int),
-                ctypes.POINTER(ctypes.c_uint),
-            ]
-            lib.XQueryPointer.restype = ctypes.c_int
-            self._x11 = lib
-        except Exception:
-            self._x11 = None
-
-    def query_all_displays(self, min_display_num: int = 0) -> dict[str, tuple[int, int, int, int, int]]:
-        """Returns {':N': (rx, ry, width, height, btn_mask)} for active X11 / XWayland / Gamescope displays."""
-        res = {}
-        if self._x11 is None:
-            return res
-        for sock in sorted(glob.glob("/tmp/.X11-unix/X*")):
-            disp_num = sock.split("X")[-1]
-            if not disp_num.isdigit() or int(disp_num) < min_display_num:
-                continue
-            dname = f":{disp_num}"
-            d = None
-            try:
-                d = self._x11.XOpenDisplay(dname.encode())
-                if not d:
-                    continue
-                root = self._x11.XDefaultRootWindow(d)
-                w = self._x11.XDisplayWidth(d, 0)
-                h = self._x11.XDisplayHeight(d, 0)
-                r_ret, c_ret = ctypes.c_ulong(), ctypes.c_ulong()
-                rx, ry, wx, wy = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
-                mask = ctypes.c_uint()
-                ok = self._x11.XQueryPointer(
-                    d,
-                    root,
-                    ctypes.byref(r_ret),
-                    ctypes.byref(c_ret),
-                    ctypes.byref(rx),
-                    ctypes.byref(ry),
-                    ctypes.byref(wx),
-                    ctypes.byref(wy),
-                    ctypes.byref(mask),
-                )
-                if ok and w > 0 and h > 0:
-                    res[dname] = (rx.value, ry.value, w, h, mask.value)
-            except Exception:
-                pass
-            finally:
-                if d:
-                    try:
-                        self._x11.XCloseDisplay(d)
-                    except Exception:
-                        pass
-        return res
-
-
-def parse_config() -> dict:
-    cfg = dict(DEFAULT_CFG)
-    if CONFIG_TOML.exists():
-        try:
-            for line in CONFIG_TOML.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = [p.strip() for p in line.split("=", 1)]
-                v_clean = v.strip('"').strip("'")
-                if k in (
-                    "margin_top",
-                    "idle_width",
-                    "idle_height",
-                    "search_width",
-                    "scale_pct",
-                    "anim_duration_ms",
-                    "media_collapse_ms",
-                    "slider_timeout_ms",
-                    "notification_timeout_ms",
-                    "visualizer_bars",
-                    "font_size",
-                ):
-                    try:
-                        cfg[k] = int(v_clean)
-                    except ValueError:
-                        pass
-                elif k in (
-                    "hover_expand",
-                    "reduce_motion",
-                    "show_osd",
-                    "notif_click_activate",
-                    "hide_in_fullscreen",
-                    "show_cpu",
-                    "show_ram",
-                    "show_battery",
-                    "clock_24h",
-                    "show_shortcut_labels",
-                    "bt_hide_unnamed",
-                    "power_lock",
-                    "power_suspend",
-                    "power_logout",
-                    "power_reboot",
-                    "power_poweroff",
-                    "power_compact",
-                ):
-                    cfg[k] = v_clean.lower() == "true"
-                elif k in ("idle_mode", "bg_color", "accent_color", "text_color", "media_effect", "media_cc_click_mode", "default_cc_tab", "clock_font", "language", "github_repo"):
-                    cfg[k] = sanitize_toml_str(v_clean)
-                elif k == "bg_opacity":
-                    try:
-                        cfg[k] = float(v_clean)
-                    except ValueError:
-                        pass
-        except Exception:
-            pass
-    return cfg
-
-
-def write_config_key(key: str, value) -> None:
-    """Updates a single key in ~/.config/dynais/config.toml preserving existing settings."""
-    cfg = parse_config()
-    cfg[key] = value
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    lines = [
-        "# DynaIS Dynamic Island Configuration",
-        f"margin_top = {int(cfg['margin_top'])}",
-        f'idle_mode = "{sanitize_toml_str(cfg["idle_mode"], 16)}"',
-        f"idle_width = {int(cfg['idle_width'])}",
-        f"idle_height = {int(cfg['idle_height'])}",
-        f"search_width = {int(cfg.get('search_width', 260))}",
-        f"scale_pct = {int(cfg['scale_pct'])}",
-        f"clock_24h = {'true' if cfg.get('clock_24h', True) else 'false'}",
-        f"show_shortcut_labels = {'true' if cfg.get('show_shortcut_labels', True) else 'false'}",
-        f"bt_hide_unnamed = {'true' if cfg.get('bt_hide_unnamed', False) else 'false'}",
-        f"power_lock = {'true' if cfg.get('power_lock', True) else 'false'}",
-        f"power_suspend = {'true' if cfg.get('power_suspend', True) else 'false'}",
-        f"power_logout = {'true' if cfg.get('power_logout', False) else 'false'}",
-        f"power_reboot = {'true' if cfg.get('power_reboot', True) else 'false'}",
-        f"power_poweroff = {'true' if cfg.get('power_poweroff', True) else 'false'}",
-        f"power_compact = {'true' if cfg.get('power_compact', False) else 'false'}",
-        f"show_osd = {'true' if cfg['show_osd'] else 'false'}",
-        f"notif_click_activate = {'true' if cfg.get('notif_click_activate', True) else 'false'}",
-        f"hide_in_fullscreen = {'true' if cfg.get('hide_in_fullscreen', True) else 'false'}",
-        f"show_cpu = {'true' if cfg.get('show_cpu', True) else 'false'}",
-        f"show_ram = {'true' if cfg.get('show_ram', True) else 'false'}",
-        f"show_battery = {'true' if cfg.get('show_battery', True) else 'false'}",
-        f"anim_duration_ms = {int(cfg.get('anim_duration_ms', 220))}",
-        f'media_effect = "{sanitize_toml_str(cfg.get("media_effect", "prism"), 24)}"',
-        f"media_collapse_ms = {int(cfg['media_collapse_ms'])}",
-        f"slider_timeout_ms = {int(cfg['slider_timeout_ms'])}",
-        f"notification_timeout_ms = {int(cfg['notification_timeout_ms'])}",
-        f"hover_expand = {'true' if cfg['hover_expand'] else 'false'}",
-        f'media_cc_click_mode = "{sanitize_toml_str(cfg.get("media_cc_click_mode", "double"), 16)}"',
-        f'default_cc_tab = "{sanitize_toml_str(cfg.get("default_cc_tab", "controls"), 24)}"',
-        f"reduce_motion = {'true' if cfg['reduce_motion'] else 'false'}",
-        f"visualizer_bars = {int(cfg['visualizer_bars'])}",
-        f'bg_color = "{sanitize_toml_str(cfg["bg_color"], 16)}"',
-        f"bg_opacity = {float(cfg['bg_opacity']):.2f}",
-        f'accent_color = "{sanitize_toml_str(cfg["accent_color"], 16)}"',
-        f'text_color = "{sanitize_toml_str(cfg["text_color"], 16)}"',
-        f"font_size = {int(cfg['font_size'])}",
-        f'clock_font = "{sanitize_toml_str(cfg.get("clock_font", "original"), 40)}"',
-        f'language = "{sanitize_toml_str(cfg.get("language", "tr"), 12)}"',
-        f'github_repo = "{sanitize_toml_str(cfg.get("github_repo", ""), 128)}"',
-        "",
-    ]
-    CONFIG_TOML.write_text("\n".join(lines), encoding="utf-8")
-
-
-def get_wpctl_vol():
-    if shutil.which("wpctl"):
-        try:
-            out = subprocess.check_output(
-                ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            )
-            muted = "[MUTED]" in out
-            for tok in out.split():
-                if tok[0].isdigit():
-                    pct = int(round(float(tok) * 100))
-                    return min(100, max(0, pct)), muted
-        except Exception:
-            pass
-    if shutil.which("pactl"):
-        try:
-            v_out = subprocess.check_output(
-                ["pactl", "get-sink-volume", "@DEFAULT_SINK@"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            )
-            m_out = subprocess.check_output(
-                ["pactl", "get-sink-mute", "@DEFAULT_SINK@"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            )
-            m = re.search(r"(\d+)%", v_out)
-            pct = int(m.group(1)) if m else 75
-            muted = "yes" in m_out.lower()
-            return min(100, max(0, pct)), muted
-        except Exception:
-            pass
-    return 75, False
-
-
-class DynaisBridge(QObject):
-    stateChanged = Signal()
-    configChanged = Signal()
-    mediaChanged = Signal()
-    systemChanged = Signal()
-    shortcutsChanged = Signal()
-    wifiListChanged = Signal()
-    btListChanged = Signal()
-    searchChanged = Signal()
-    fsCursorChanged = Signal()
-    taskListChanged = Signal()
-    notifHistoryChanged = Signal()
-    calendarChanged = Signal()
-    ccLayoutChanged = Signal()
-    taskSwitched = Signal(int)
-
-    _ipcEvent = Signal(str, str, str)
-    _volEvent = Signal(int, bool)
-    _briEvent = Signal(int)
-    _notifEvent = Signal(int, str, str, str, str, list, str, bool)
-    _wifiScanDone = Signal(list)
-    _btScanDone = Signal(list)
-    _artFetched = Signal(str, str, str)
-    _taskListDone = Signal(list, str)
-    _clockFontDone = Signal(str, str)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._window = None
-        self._masked_rect = QRect()
-        self._cfg = parse_config()
-        self._tr = get_translations(self._cfg.get("language", "tr"))
-        self._clock_font_url = ""
-        self._clock_font_family = ""
-        self._shortcuts = []
-        self._desktop_apps = []
-        self._search_query = ""
-        self._search_results = []
-        self._cursor_peek = False
-        self._fs_cursor_x = 0.0
-        self._fs_cursor_y = 0.0
-        self._fs_cursor_visible = False
-        self._prev_x11_btn_mask = 0
-        self._x11_querier = _X11PointerQuerier()
-        self._last_x11_pos = {}
-        self._active_x11_disp = ""
-
-        self._mode = "idle" if self._cfg["idle_mode"] == "pill" else "hidden"
-        self._cc_sub_menu = ""
-        self._wifi_Networks = []
-        self._bt_devices_raw = []
-        self._wifi_scanning = False
-        self._bt_scanning = False
-        self._wifi_password_ssid = ""
-
-        # Multi-task split island state:
-        # _all_players holds list of active MPRIS player dicts
-        # _primary_task_idx selects which task is in the main pill vs secondary detached bubble
-        self._all_players = []
-        self._primary_task_kind = "clock"  # legacy flag
-        self._primary_player_idx = 0
-        self._primary_task_key = "clock"  # "clock" or MPRIS service name of the task shown in the main pill
-        self._selected_service = ""
-        self._task_queue = ["clock"]
-        self._secondary_tasks = []  # every other task, stacked one behind another next to the island
-        self._expanded_show_clock = False
-        self._expanded_back_tasks = []
-
-        self._slider_icon = "volume"
-        self._slider_pct = 75
-        self._slider_text = "75%"
-        self._notif_title = ""
-        self._notif_body = ""
-        self._notif_icon_url = ""
-        self._notif_dbus_id = 0
-        self._notif_actions = []
-        self._notif_desktop_entry = ""
-        self._notif_app_name = ""
-        self._notif_has_default = False
-        self._notif_rules = self._load_notif_rules()
-        self._notif_history = self._load_notif_history()
-        self._notif_seq = max((int(n.get("id", 0)) for n in self._notif_history), default=0)
-
-        now_dt = datetime.now()
-        self._cal_year = now_dt.year
-        self._cal_month = now_dt.month
-        self._cal_selected_date = now_dt.strftime("%Y-%m-%d")
-        self._cal_events = self._load_cal_events()
-        self._cal_seq = max((int(e.get("id", 0)) for e in self._cal_events), default=0)
-        self._cal_input_active = False
-        self._cc_edit_active = False
-        self._cc_edit_snapshot = None
-        self._cc_layout = self._load_cc_layout()
-
-        self._has_media = False
-        self._is_playing = False
-        self._track_title = ""
-        self._track_artist = ""
-        self._track_art = ""
-        self._raw_art_url = ""
-        self._player_icon_url = ""
-        self._secondary_icon_url = ""
-        self._secondary_is_clock = False
-        self._cover_color1 = self._cfg["accent_color"]
-        self._cover_color2 = "#cba6f7"
-        self._active_service = ""
-        self._track_pos_sec = 0
-        self._track_len_sec = 0
-        self._track_id = ""
-        self._ignoring_pos_poll = False
-
-        vol, muted = get_wpctl_vol()
-        self._vol_pct = vol
-        self._vol_muted = muted
-        self._bri_pct = 75
-        self._bri_max = 10000
-        self._wifi_on = True
-        self._bt_on = True
-        self._dark_theme = True
-        self._hotspot_on = False
-        self._nightlight_on = False
-        self._airplane_on = False
-        self._dnd_on = False
-        self._dnd_cookie = 0
-        self._bat_pct = 100
-        self._bat_charging = False
-        self._cpu_pct = 0
-        self._ram_pct = 0
-        self._prev_cpu = (0, 0)
-        self._task_list = []
-        self._task_sort = "cpu"
-        self._tm_active = False
-        self._tm_busy = False
-        self._tm_prev_proc = {}
-        self._tm_prev_sock = {}
-        self._tm_pid_meta = {}
-        self._tm_prev_sys = 0
-        self._tm_prev_time = 0.0
-        self._tm_prev_net = None
-        self._net_total_text = "0 KB/s"
-        self._ignoring_vol_watch = False
-        self._ignoring_bri_watch = False
-        self._fullscreen_active = False
-        self._kwin_cursor_active = False
-        self._session_bus = None
-        self._poll_tick = 0
-
-        self._collapse_timer = QTimer(self)
-        self._collapse_timer.setSingleShot(True)
-        self._collapse_timer.timeout.connect(self._on_collapse_timeout)
-
-        self._cc_leave_timer = QTimer(self)
-        self._cc_leave_timer.setSingleShot(True)
-        self._cc_leave_timer.timeout.connect(self._on_cc_leave_timeout)
-
-        self._mpris_timer = QTimer(self)
-        self._mpris_timer.setInterval(1000)
-        self._mpris_timer.timeout.connect(self._poll_periodic)
-        self._mpris_timer.start()
-
-        self._fs_cursor_timer = QTimer(self)
-        self._fs_cursor_timer.setInterval(85)
-        self._fs_cursor_timer.timeout.connect(self._poll_fs_cursor)
-
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        self._watcher = QFileSystemWatcher(self)
-        self._watcher.addPath(str(CONFIG_DIR))
-        if CONFIG_TOML.exists():
-            self._watcher.addPath(str(CONFIG_TOML))
-        if SHORTCUTS_JSON.exists():
-            self._watcher.addPath(str(SHORTCUTS_JSON))
-        self._reload_debounce = QTimer(self)
-        self._reload_debounce.setSingleShot(True)
-        self._reload_debounce.setInterval(120)
-        self._reload_debounce.timeout.connect(self._reload_config)
-        self._watcher.fileChanged.connect(lambda _: self._reload_debounce.start())
-        self._watcher.directoryChanged.connect(lambda _: self._reload_debounce.start())
-
-        self._ipcEvent.connect(self._handle_ipc_event)
-        self._volEvent.connect(self._handle_vol_event)
-        self._briEvent.connect(self._handle_bri_event)
-        self._notifEvent.connect(self._handle_notif_event)
-        self._wifiScanDone.connect(self._on_wifi_scan_done)
-        self._btScanDone.connect(self._on_bt_scan_done)
-        self._artFetched.connect(self._on_art_fetched)
-        self._taskListDone.connect(self._on_task_list_done)
-        self._clockFontDone.connect(self._on_clock_font_done)
-
-        QTimer.singleShot(100, self._init_shortcuts_and_controls)
-
-    def _refresh_clock_font_async(self):
-        fid = str(self._cfg.get("clock_font", "original")).strip()
-        if not fid or fid == "original":
-            if self._clock_font_url or self._clock_font_family:
-                self._clock_font_url = ""
-                self._clock_font_family = ""
-                self.configChanged.emit()
-            return
-        url_fast, fam_fast = ensure_clock_font_cached(fid, download_if_missing=False)
-        if url_fast:
-            if (url_fast, fam_fast) != (self._clock_font_url, self._clock_font_family):
-                self._clock_font_url = url_fast
-                self._clock_font_family = fam_fast
-                self.configChanged.emit()
-            return
-
-        def worker():
-            u, f = ensure_clock_font_cached(fid, download_if_missing=True)
-            self._clockFontDone.emit(u, f)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_clock_font_done(self, url: str, family: str):
-        self._clock_font_url = url
-        self._clock_font_family = family
-        self.configChanged.emit()
-
-    def _init_shortcuts_and_controls(self):
-        self._refresh_clock_font_async()
-        self._shortcuts = load_shortcuts()
-        self._desktop_apps = scan_desktop_apps_for_search()
-        for k, v in CMD_ICON_FALLBACKS.items():
-            resolve_icon_to_url(v, k, k)
-        if SHORTCUTS_JSON.exists() and str(SHORTCUTS_JSON) not in self._watcher.files():
-            self._watcher.addPath(str(SHORTCUTS_JSON))
-        self.shortcutsChanged.emit()
-        self._refresh_system_controls()
-        gc.collect()
-
-    def attach_window(self, window):
-        self._window = window
-
-    @Slot(int, int, int, int)
-    def setInputRegion(self, x: int, y: int, w: int, h: int):
-        if self._window is None:
-            return
-        rect = QRect(int(x), int(y), max(1, int(w)), max(1, int(h)))
-        if rect == self._masked_rect:
-            return
-        self._masked_rect = rect
-        self._window.setMask(QRegion(rect, QRegion.Rectangle))
-
-    @Slot(bool)
-    def setFullscreen(self, is_fs: bool):
-        if self._fullscreen_active != is_fs:
-            self._fullscreen_active = is_fs
-            if is_fs:
-                if self._mode == "control_center":
-                    self.closeControlCenter()
-                self._last_x11_pos.clear()
-                self._active_x11_disp = ""
-                self._prev_x11_btn_mask = 0
-                self._fs_cursor_timer.setInterval(75)
-                self._fs_cursor_timer.start()
-            else:
-                self._fs_cursor_timer.stop()
-                self._cursor_peek = False
-                self._fs_cursor_visible = False
-                self.fsCursorChanged.emit()
-            self.stateChanged.emit()
-
-    @Slot(bool)
-    def setCursorPeek(self, peek: bool):
-        if self._cursor_peek != peek:
-            self._cursor_peek = peek
-            if not peek:
-                self._fs_cursor_visible = False
-                self.fsCursorChanged.emit()
-            self.stateChanged.emit()
-            if self._fullscreen_active:
-                self.setHovered(peek)
-
-    def _synthesize_mouse_events(self, local_x: float, local_y: float, btn_mask: int):
-        if self._window is None:
-            return
-        try:
-            pos = QPointF(local_x, local_y)
-            btns = Qt.NoButton
-            if btn_mask & (1 << 8):
-                btns |= Qt.LeftButton
-            if btn_mask & (1 << 9):
-                btns |= Qt.MiddleButton
-            if btn_mask & (1 << 10):
-                btns |= Qt.RightButton
-
-            move_ev = QMouseEvent(
-                QEvent.MouseMove,
-                pos,
-                pos,
-                Qt.NoButton,
-                btns,
-                Qt.NoModifier,
-            )
-            QCoreApplication.postEvent(self._window, move_ev)
-
-            # Check button press / release transitions
-            for mask_bit, qt_btn in ((1 << 8, Qt.LeftButton), (1 << 9, Qt.MiddleButton), (1 << 10, Qt.RightButton)):
-                was_down = bool(self._prev_x11_btn_mask & mask_bit)
-                is_down = bool(btn_mask & mask_bit)
-                if is_down and not was_down:
-                    press_ev = QMouseEvent(
-                        QEvent.MouseButtonPress,
-                        pos,
-                        pos,
-                        qt_btn,
-                        btns,
-                        Qt.NoModifier,
-                    )
-                    QCoreApplication.postEvent(self._window, press_ev)
-                elif not is_down and was_down:
-                    rel_ev = QMouseEvent(
-                        QEvent.MouseButtonRelease,
-                        pos,
-                        pos,
-                        qt_btn,
-                        btns,
-                        Qt.NoModifier,
-                    )
-                    QCoreApplication.postEvent(self._window, rel_ev)
-
-            self._prev_x11_btn_mask = btn_mask
-        except Exception:
-            pass
-
-    def _poll_fs_cursor(self):
-        """Polls X11 / XWayland / Gamescope nested display pointers while fullscreen is active."""
-        if not self._fullscreen_active:
-            return
-        # When KWin cursorPosChanged is active, KWin handles native desktop cursor event-driven;
-        # we only need to poll nested Gamescope X11 displays (:2 and above).
-        min_disp = 2 if self._kwin_cursor_active else 0
-        disps = self._x11_querier.query_all_displays(min_display_num=min_disp)
-        if not disps:
-            if self._fs_cursor_timer.interval() != 180:
-                self._fs_cursor_timer.setInterval(180)
-            return
-
-        # Identify which X11/Gamescope display pointer actually moved
-        for dname, (rx, ry, w, h, _mask) in disps.items():
-            prev = self._last_x11_pos.get(dname)
-            if prev is not None and (rx, ry) != prev:
-                self._active_x11_disp = dname
-            self._last_x11_pos[dname] = (rx, ry)
-
-        # Evaluate top-center Dynamic Island region on the active moving display (or highest numbered Gamescope display)
-        target_disps = []
-        if self._active_x11_disp and self._active_x11_disp in disps:
-            target_disps.append(self._active_x11_disp)
-        else:
-            target_disps.extend(sorted(disps.keys(), reverse=True))
-
-        hit_found = False
-        active_tuple = None
-        for dname in target_disps[:1]:
-            rx, ry, w, h, mask = disps[dname]
-            cx = w / 2.0
-            if self._mode == "control_center":
-                hit_w = max(230.0, w * 0.22)
-                hit_h = max(360.0, h * 0.38)
-            elif self._cursor_peek:
-                hit_w = max(195.0, w * 0.14)
-                hit_h = max(100.0, h * 0.09)
-            else:
-                hit_w = max(135.0, w * 0.09)
-                hit_h = max(44.0, h * 0.038)
-            if 0 <= ry <= hit_h and abs(rx - cx) <= hit_w:
-                hit_found = True
-                active_tuple = (dname, rx, ry, w, h, mask)
-                break
-
-        if hit_found and active_tuple is not None:
-            if self._fs_cursor_timer.interval() != 16:
-                self._fs_cursor_timer.setInterval(16)
-            _dname, rx, ry, w, h, mask = active_tuple
-            sw, sh = 1920.0, 1080.0
-            root_w = 680.0
-            if self._window is not None:
-                root_w = float(self._window.width() or 680.0)
-                scr = self._window.screen()
-                if scr is not None:
-                    g = scr.geometry()
-                    if g.width() > 0 and g.height() > 0:
-                        sw, sh = float(g.width()), float(g.height())
-            local_x = (rx / float(w)) * sw - (sw - root_w) / 2.0
-            local_y = (ry / float(h)) * sh
-            self._fs_cursor_x = local_x
-            self._fs_cursor_y = local_y
-            self._fs_cursor_visible = True
-            self.fsCursorChanged.emit()
-            self._synthesize_mouse_events(local_x, local_y, mask)
-        else:
-            if self._fs_cursor_timer.interval() != 75:
-                self._fs_cursor_timer.setInterval(75)
-            if self._fs_cursor_visible:
-                self._fs_cursor_visible = False
-                self.fsCursorChanged.emit()
-            self._prev_x11_btn_mask = 0
-
-        if hit_found != self._cursor_peek:
-            self.setCursorPeek(hit_found)
-
-    # --- In-Island & Control Center Type-to-Search Methods ---
-    @Slot(str)
-    def setSearchQuery(self, q: str):
-        if self._search_query == q:
-            return
-        self._search_query = q
-        q_clean = q.strip()
-        q_low = q_clean.lower()
-
-        if not q_clean:
-            self._search_results = []
-            self.searchChanged.emit()
-            self.stateChanged.emit()
-            return
-
-        results = []
-
-        # 1. Safe AST Math Calculator Evaluation (Zero eval(), DoS-bounded)
-        val = safe_eval_math(q_clean)
-        if val is not None:
-            val_str = str(round(val, 6)).rstrip("0").rstrip(".") if isinstance(val, float) else str(val)
-            results.append(
-                {
-                    "name": f"= {val_str}",
-                    "sub": self._tr.get("calc_sub", "Hesaplama Sonucu • Kopyalamak için tıkla"),
-                    "iconUrl": "",
-                    "sysIcon": "search",
-                    "cmd": f"__copy__:{val_str}",
-                }
-            )
-
-        # 2. Installed Desktop Applications Matching
-        if not self._desktop_apps:
-            self._desktop_apps = scan_desktop_apps_for_search()
-
-        scored = []
-        for app in self._desktop_apps:
-            n_low = app["name_low"]
-            score = 0
-            if n_low == q_low:
-                score = 120
-            elif n_low.startswith(q_low):
-                score = 100
-            elif f" {q_low}" in n_low:
-                score = 85
-            elif q_low in n_low:
-                score = 70
-            elif q_low in app["cmd_low"]:
-                score = 55
-            elif q_low in app["keywords"] or q_low in app["generic"].lower():
-                score = 40
-            if score > 0:
-                scored.append((score, app))
-
-        scored.sort(key=lambda item: (-item[0], item[1]["name_low"]))
-        for _, app in scored[:5]:
-            if len(results) >= 5:
-                break
-            icon_url = resolve_icon_to_url(app["icon"], app["cmd"], app["name"])
-            actions = get_app_context_actions(app["name"], app["cmd"], app["icon"])
-            results.append(
-                {
-                    "name": app["name"],
-                    "sub": app["generic"] if app["generic"] else app["cmd"],
-                    "iconUrl": icon_url,
-                    "sysIcon": "search",
-                    "cmd": app["cmd"],
-                    "actions": actions,
-                }
-            )
-
-        # 3. Direct Command or Web Search Fallback
-        if len(results) < 5:
-            first_tok = q_clean.split()[0]
-            if shutil.which(first_tok):
-                results.append(
-                    {
-                        "name": f"{self._tr.get('run_cmd', 'Komut Çalıştır')}: {q_clean}",
-                        "sub": self._tr.get("run_cmd_sub", "Terminal / Sistem Komutu"),
-                        "iconUrl": resolve_icon_to_url("utilities-terminal", first_tok, "Terminal"),
-                        "sysIcon": "search",
-                        "cmd": q_clean,
-                    }
-                )
-            else:
-                url = f"https://www.google.com/search?q={urllib.parse.quote(q_clean)}"
-                results.append(
-                    {
-                        "name": f"{self._tr.get('web_search', 'Webde Ara')}: {q_clean}",
-                        "sub": self._tr.get("web_search_sub", "Varsayılan Tarayıcıda Aç"),
-                        "iconUrl": resolve_icon_to_url("web-browser", "xdg-open", "Browser"),
-                        "sysIcon": "search",
-                        "cmd": f"__url__:{url}",
-                    }
-                )
-
-        self._search_results = results[:5]
-        self.searchChanged.emit()
-        self.stateChanged.emit()
-
-    @Slot()
-    def clearSearch(self):
-        if self._search_query or self._search_results:
-            self._search_query = ""
-            self._search_results = []
-            self.searchChanged.emit()
-            self.stateChanged.emit()
-
-    @Slot(str)
-    def executeSearchResult(self, cmd: str):
-        self.clearSearch()
-        if not cmd:
-            return
-        if cmd.startswith("__copy__:"):
-            txt = cmd.split(":", 1)[1]
-            try:
-                cb = QGuiApplication.clipboard()
-                if cb:
-                    cb.setText(txt)
-            except Exception:
-                pass
-            return
-        if cmd.startswith("__url__:"):
-            url = cmd[len("__url__:"):]
-            if url.startswith(("https://", "http://")):
-                self._spawn_isolated_argv(["xdg-open", url])
-                self.closeControlCenter()
-            return
-        self.launchShortcut(cmd)
-
-    def _reload_config(self):
-        if CONFIG_TOML.exists() and str(CONFIG_TOML) not in self._watcher.files():
-            self._watcher.addPath(str(CONFIG_TOML))
-        if SHORTCUTS_JSON.exists() and str(SHORTCUTS_JSON) not in self._watcher.files():
-            self._watcher.addPath(str(SHORTCUTS_JSON))
-        self._cfg = parse_config()
-        self._tr = get_translations(self._cfg.get("language", "tr"))
-        self._refresh_clock_font_async()
-        self._shortcuts = load_shortcuts()
-        if self._mode in ("idle", "hidden"):
-            self._mode = self._resting_mode()
-            self.stateChanged.emit()
-        self.configChanged.emit()
-        self.shortcutsChanged.emit()
-        self.systemChanged.emit()
-        self.btListChanged.emit()
-
-    def _resting_mode(self) -> str:
-        if self._has_media:
-            return "media_compact"
-        return "idle" if self._cfg["idle_mode"] == "pill" else "hidden"
-
-    def _on_cc_leave_timeout(self):
-        if self._wifi_password_ssid or self._search_query or self._cal_input_active or self._cc_edit_active:
-            return
-        self._on_collapse_timeout()
-
-    def _on_collapse_timeout(self):
-        self._cc_sub_menu = ""
-        self._wifi_password_ssid = ""
-        if self._cc_edit_snapshot is not None or self._cc_edit_active:
-            self.cancelCcEdit()
-        self._expanded_show_clock = False
-        if self._search_query or self._search_results:
-            self._search_query = ""
-            self._search_results = []
-            self.searchChanged.emit()
-        prev_mode = self._mode
-        target = self._resting_mode()
-        if self._mode != target:
-            self._mode = target
-            if prev_mode in ("notification", "media_expanded"):
-                self._update_secondary_bubble_info()
-                self.mediaChanged.emit()
-            self.stateChanged.emit()
-
-    # --- Apple Dynamic Island Multi-Task Queue & Stacked Bubbles ---
-    @Slot()
-    def swapActiveTask(self):
-        """Promotes the front queued secondary task to the main pill."""
-        if self._secondary_tasks:
-            self.selectTask(self._secondary_tasks[0]["key"])
-
-    @Slot(int)
-    def cycleTask(self, delta: int):
-        """Rotates through active tasks in _task_queue using the mouse wheel."""
-        if not self._has_media:
-            return
-        self._update_secondary_bubble_info()
-        if len(self._task_queue) <= 1:
-            return
-
-        if self._mode == "media_expanded":
-            cur_front = "clock" if self._expanded_show_clock else (self._selected_service or self._active_service or self._primary_task_key)
-            q = [k for k in self._task_queue if k != cur_front]
-            q.insert(0, cur_front)
-        else:
-            q = list(self._task_queue)
-
-        if len(q) <= 1:
-            return
-
-        if delta < 0:
-            q = q[1:] + [q[0]]
-        else:
-            q = [q[-1]] + q[:-1]
-
-        nxt = q[0]
-        self._task_queue = q
-        self._primary_task_key = nxt
-
-        if nxt == "clock":
-            self._expanded_show_clock = (self._mode == "media_expanded")
-        else:
-            self._expanded_show_clock = False
-            self._selected_service = nxt
-            for i, p in enumerate(self._all_players):
-                if p["service"] == nxt:
-                    self._primary_player_idx = i
-                    break
-            self._apply_selected_player()
-
-        if self._mode == "notification":
-            self._collapse_timer.stop()
-            self._mode = "media_compact"
-        elif self._mode == "media_expanded" and self._collapse_timer.isActive():
-            self._collapse_timer.start(self._cfg["media_collapse_ms"])
-
-        self._update_secondary_bubble_info()
-        self.mediaChanged.emit()
-        self.stateChanged.emit()
-        self.taskSwitched.emit(1 if delta < 0 else -1)
-
-    @Slot(str)
-    def selectTask(self, key: str):
-        """Rotates the task queue so `key` becomes primary in the main pill and the previous primary goes to the back."""
-        if not self._has_media:
-            return
-        valid_services = {p["service"] for p in self._all_players}
-        if key != "clock" and key not in valid_services:
-            return
-
-        old_primary = "clock" if (self._mode == "media_expanded" and self._expanded_show_clock) else self._primary_task_key
-        if key == old_primary:
-            return
-        if key in self._task_queue:
-            self._task_queue.remove(key)
-        self._task_queue.insert(0, key)
-        if old_primary and old_primary != key:
-            if old_primary in self._task_queue:
-                self._task_queue.remove(old_primary)
-            self._task_queue.append(old_primary)
-
-        if key == "clock":
-            self._primary_task_key = "clock"
-            self._expanded_show_clock = (self._mode == "media_expanded")
-        else:
-            self._expanded_show_clock = False
-            self._primary_task_key = key
-            self._selected_service = key
-            for i, p in enumerate(self._all_players):
-                if p["service"] == key:
-                    self._primary_player_idx = i
-            self._apply_selected_player()
-
-        if self._mode == "notification":
-            self._collapse_timer.stop()
-            self._mode = "media_compact"
-        self._update_secondary_bubble_info()
-        self.mediaChanged.emit()
-        self.stateChanged.emit()
-        self.taskSwitched.emit(1)
-
-    def _update_secondary_bubble_info(self):
-        if not self._has_media:
-            self._task_queue = ["clock"]
-            self._secondary_tasks = []
-            self._expanded_back_tasks = []
-            self._secondary_icon_url = ""
-            self._secondary_is_clock = False
-            return
-
-        by_srv = {p["service"]: p for p in self._all_players}
-        valid_keys = ["clock"] + [p["service"] for p in self._all_players]
-
-        # Keep existing queue order for active tasks, append newly appeared tasks at the end
-        cleaned_q = [k for k in self._task_queue if k in valid_keys]
-        for vk in valid_keys:
-            if vk not in cleaned_q:
-                cleaned_q.append(vk)
-
-        if self._primary_task_key not in valid_keys:
-            self._primary_task_key = cleaned_q[0] if cleaned_q else "clock"
-
-        if self._primary_task_key in cleaned_q:
-            cleaned_q.remove(self._primary_task_key)
-        cleaned_q.insert(0, self._primary_task_key)
-        self._task_queue = cleaned_q
-
-        clock_label = self._tr.get("tab_short_cal", "Saat")
-        if str(self._cfg.get("language", "tr")).lower() == "tr":
-            clock_label = "Saat"
-        else:
-            clock_label = "Clock"
-
-        def _task_item(k: str) -> dict | None:
-            if k == "clock":
-                return {"key": "clock", "iconUrl": "", "isClock": True, "label": clock_label}
-            if k in by_srv:
-                p = by_srv[k]
-                return {"key": k, "iconUrl": p["icon_url"], "isClock": False, "label": p.get("title", "Medya")}
-            return None
-
-        # 1. Compact / Notification mode secondary stack (right side bubbles)
-        visible_keys = cleaned_q if self._mode == "notification" else cleaned_q[1:]
-        tasks = [it for k in visible_keys if (it := _task_item(k)) is not None]
-        self._secondary_tasks = tasks
-        self._secondary_icon_url = tasks[0]["iconUrl"] if tasks else ""
-        self._secondary_is_clock = bool(tasks and tasks[0]["isClock"])
-
-        # 2. Expanded / Hovered Dynamic Island back-stack (stacked directly behind the Dynamic Island!)
-        front_exp_key = "clock" if self._expanded_show_clock else (self._selected_service or self._active_service or cleaned_q[0])
-        exp_keys = [k for k in cleaned_q if k != front_exp_key]
-        self._expanded_back_tasks = [it for k in exp_keys if (it := _task_item(k)) is not None]
-
-    def _build_today_date_str(self) -> str:
-        now_dt = datetime.now()
-        names = self._cal_month_names()
-        m_name = names[max(0, min(11, now_dt.month - 1))]
-        lang = str(self._cfg.get("language", "tr")).lower()
-        if lang == "tr":
-            wdays = ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"]
-            return f"{now_dt.day} {m_name} {wdays[now_dt.weekday()]}"
-        wdays_en = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-        return f"{wdays_en[now_dt.weekday()]}, {m_name} {now_dt.day}"
-
-    @Slot(bool)
-    def setHovered(self, hovered: bool):
-        if self._mode == "control_center":
-            if hovered:
-                self._cc_leave_timer.stop()
-            else:
-                if not self._wifi_password_ssid:
-                    self._cc_leave_timer.start(1100)
-            return
-
-        if not self._cfg.get("hover_expand", True):
-            return
-        if hovered:
-            if self._has_media and self._mode in ("media_compact", "media_expanded"):
-                self._collapse_timer.stop()
-                if self._mode != "media_expanded":
-                    self._expanded_show_clock = False
-                    self._mode = "media_expanded"
-                    self._update_secondary_bubble_info()
-                    self.mediaChanged.emit()
-                self.stateChanged.emit()
-        else:
-            if self._mode == "media_expanded":
-                self._collapse_timer.start(350)
-            elif self._mode in ("slider", "notification") and not self._collapse_timer.isActive():
-                self._collapse_timer.start(500)
-
-    @Slot()
-    def openMediaExpanded(self):
-        if self._has_media:
-            self._collapse_timer.stop()
-            self._mode = "media_expanded"
-            self.stateChanged.emit()
-
-    @Slot()
-    def onPillClicked(self):
-        self._collapse_timer.stop()
-        self._cc_leave_timer.stop()
-        if self._mode == "control_center":
-            self._on_collapse_timeout()
-        else:
-            self._cc_sub_menu = ""
-            self._wifi_password_ssid = ""
-            self._refresh_system_controls()
-            self._mode = "control_center"
-            self.stateChanged.emit()
-
-    @Slot()
-    def closeControlCenter(self):
-        self._cc_leave_timer.stop()
-        self._on_collapse_timeout()
-
-    @Slot()
-    def dismissNotification(self):
-        self._collapse_timer.stop()
-        if self._mode == "notification":
-            self._on_collapse_timeout()
-
-    def _notif_rules_path(self) -> Path:
-        return Path.home() / ".config" / "dynais" / "notif_rules.json"
-
-    def _load_notif_rules(self) -> dict[str, dict]:
-        try:
-            p = self._notif_rules_path()
-            if p.exists():
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
-        return {}
-
-    def _save_notif_rules(self):
-        try:
-            p = self._notif_rules_path()
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(self._notif_rules, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-
-    def _notif_app_key(self, desktop_entry: str, app_name: str, title: str = "") -> str:
-        raw = (desktop_entry or app_name or title or "").strip().lower()
-        if raw.endswith(".desktop"):
-            raw = raw[:-8]
-        return raw
-
-    def _get_app_notif_rule(self, desktop_entry: str, app_name: str, title: str = "") -> str:
-        for cand in (desktop_entry, app_name, title):
-            k = self._notif_app_key(cand, "")
-            if k and k in self._notif_rules:
-                return str(self._notif_rules[k].get("mode", "normal"))
-        return "normal"
-
-    def _build_muted_notif_apps(self) -> list:
-        res = []
-        for k, info in self._notif_rules.items():
-            if not isinstance(info, dict):
-                continue
-            mode = str(info.get("mode", "normal"))
-            if mode in ("silent", "blocked"):
-                res.append({
-                    "key": k,
-                    "name": str(info.get("name", k) or k),
-                    "iconUrl": str(info.get("iconUrl", "")),
-                    "mode": mode,
-                })
-        res.sort(key=lambda x: x["name"].lower())
-        return res
-
-    @Slot(str, str, str, str)
-    def setAppNotifRule(self, app_key: str, app_label: str, icon_url: str, mode: str):
-        k = self._notif_app_key(app_key, app_label)
-        if not k:
-            return
-        if mode in ("normal", "", "unmute"):
-            self._notif_rules.pop(k, None)
-        elif mode in ("silent", "blocked"):
-            self._notif_rules[k] = {
-                "name": (app_label or k).strip(),
-                "iconUrl": icon_url or "",
-                "mode": mode,
-            }
-            if mode == "blocked":
-                # Also remove existing history entries from this blocked app
-                self._notif_history = [
-                    n for n in self._notif_history
-                    if self._notif_app_key(n.get("desktopEntry", ""), n.get("appName", ""), n.get("title", "")) != k
-                ]
-                self._save_notif_history()
-        self._save_notif_rules()
-        self.notifHistoryChanged.emit()
-
-    def _notif_history_path(self) -> Path:
-        return Path.home() / ".config" / "dynais" / "notifications.json"
-
-    def _load_notif_history(self) -> list:
-        try:
-            p = self._notif_history_path()
-            if p.exists():
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(data, list):
-                    return data[:30]
-        except Exception:
-            pass
-        return []
-
-    def _save_notif_history(self):
-        try:
-            p = self._notif_history_path()
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(self._notif_history[:30], ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-
-    def _record_notification(
-        self,
-        title: str,
-        body: str,
-        icon_url: str,
-        dbus_id: int = 0,
-        actions: list | None = None,
-        desktop_entry: str = "",
-        app_name: str = "",
-        has_default: bool = False,
-    ):
-        self._notif_seq += 1
-        app_key = self._notif_app_key(desktop_entry, app_name, title)
-        self._notif_history.insert(0, {
-            "id": self._notif_seq,
-            "dbusId": int(dbus_id),
-            "title": title,
-            "body": body,
-            "iconUrl": icon_url,
-            "time": datetime.now().strftime("%H:%M"),
-            "actions": list(actions or []),
-            "desktopEntry": desktop_entry,
-            "appName": app_name or title,
-            "appKey": app_key,
-            "hasDefault": bool(has_default),
-        })
-        if len(self._notif_history) > 30:
-            self._notif_history = self._notif_history[:30]
-        self._save_notif_history()
-        self.notifHistoryChanged.emit()
-
-    def _focus_or_launch_app(self, desktop_entry: str, app_name: str):
-        if not self._desktop_apps:
-            self._desktop_apps = scan_desktop_apps_for_search()
-        de_low = (desktop_entry or "").strip().lower()
-        if de_low.endswith(".desktop"):
-            de_low = de_low[:-8]
-        an_low = (app_name or "").strip().lower()
-        target_cmd = ""
-        for app in self._desktop_apps:
-            aid = str(app.get("id", "")).lower()
-            if aid.endswith(".desktop"):
-                aid = aid[:-8]
-            aname = str(app.get("name", "")).lower()
-            acmd = str(app.get("cmd_low", ""))
-            acmd_bin = Path(acmd.split()[0]).name if acmd else ""
-            if (de_low and (aid == de_low or de_low in aid or acmd_bin == de_low or de_low in acmd_bin)) or (
-                an_low and (aname == an_low or aid == an_low or an_low in aname or acmd_bin == an_low)
-            ):
-                target_cmd = str(app.get("cmd", ""))
-                break
-
-        # Also attempt KWin / wmctrl / kdotool window activation for running windows
-        win_hint = de_low or an_low
-        if win_hint:
-            try:
-                if shutil.which("kdotool"):
-                    subprocess.Popen(
-                        ["sh", "-c", f'wid=$(kdotool search --name "{win_hint}" | head -n 1); [ -n "$wid" ] && kdotool windowactivate "$wid"'],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                elif shutil.which("wmctrl"):
-                    subprocess.Popen(["wmctrl", "-x", "-a", win_hint], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception:
-                pass
-
-        if target_cmd:
-            self.launchShortcut(target_cmd)
-        elif de_low and shutil.which(de_low):
-            self.launchShortcut(de_low)
-        elif an_low and shutil.which(an_low):
-            self.launchShortcut(an_low)
-
-    def _invoke_or_focus_app(
-        self,
-        dbus_id: int,
-        action_key: str,
-        desktop_entry: str,
-        app_name: str,
-        has_default: bool,
-        fallback_launch: bool,
-    ):
-        if dbus_id > 0 and (action_key != "default" or has_default):
-            try:
-                import dbus
-
-                bus = getattr(self, "_suppress_bus", None) or dbus.SessionBus()
-                nm = dbus.Interface(
-                    bus.get_object("org.freedesktop.Notifications", "/org/freedesktop/Notifications"),
-                    "org.kde.NotificationManager",
-                )
-                nm.InvokeAction(dbus.UInt32(dbus_id), str(action_key))
-            except Exception:
-                pass
-
-        if fallback_launch:
-            self._focus_or_launch_app(desktop_entry, app_name)
-
-    @Slot(str)
-    def invokeCurrentNotificationAction(self, action_key: str):
-        self._invoke_or_focus_app(
-            self._notif_dbus_id,
-            action_key,
-            self._notif_desktop_entry,
-            self._notif_app_name or self._notif_title,
-            self._notif_has_default,
-            True,
-        )
-        self.dismissNotification()
-
-    @Slot()
-    def activateCurrentNotification(self):
-        if not self._cfg.get("notif_click_activate", True):
-            self.onPillClicked()
-            return
-        self._invoke_or_focus_app(
-            self._notif_dbus_id,
-            "default",
-            self._notif_desktop_entry,
-            self._notif_app_name or self._notif_title,
-            self._notif_has_default,
-            True,
-        )
-        self.dismissNotification()
-
-    @Slot(int, str)
-    def invokeHistoryNotificationAction(self, hist_id: int, action_key: str):
-        for n in self._notif_history:
-            if n.get("id") == hist_id:
-                self._invoke_or_focus_app(
-                    int(n.get("dbusId", 0)),
-                    action_key,
-                    str(n.get("desktopEntry", "")),
-                    str(n.get("appName", "") or n.get("title", "")),
-                    bool(n.get("hasDefault", False)),
-                    True,
-                )
-                self.closeControlCenter()
-                break
-
-    @Slot(int)
-    def activateHistoryNotification(self, hist_id: int):
-        if not self._cfg.get("notif_click_activate", True):
-            return
-        for n in self._notif_history:
-            if n.get("id") == hist_id:
-                self._invoke_or_focus_app(
-                    int(n.get("dbusId", 0)),
-                    "default",
-                    str(n.get("desktopEntry", "")),
-                    str(n.get("appName", "") or n.get("title", "")),
-                    bool(n.get("hasDefault", False)),
-                    True,
-                )
-                self.closeControlCenter()
-                break
-
-    @Slot(int)
-    def removeNotification(self, notif_id: int):
-        self._notif_history = [n for n in self._notif_history if n.get("id") != notif_id]
-        self._save_notif_history()
-        self.notifHistoryChanged.emit()
-
-    @Slot()
-    def clearNotifications(self):
-        self._notif_history = []
-        self._save_notif_history()
-        self.notifHistoryChanged.emit()
-
-    # --- In-Island Calendar & Planner Methods ---
-    def _cal_events_path(self) -> Path:
-        return Path.home() / ".config" / "dynais" / "calendar_events.json"
-
-    def _load_cal_events(self) -> list:
-        try:
-            p = self._cal_events_path()
-            if p.exists():
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(data, list):
-                    return data
-        except Exception:
-            pass
-        return []
-
-    def _save_cal_events(self):
-        try:
-            p = self._cal_events_path()
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(self._cal_events, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-
-    def _cal_month_names(self) -> list[str]:
-        lang = str(self._cfg.get("language", "tr")).lower()
-        if lang == "tr":
-            return ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"]
-        return ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
-
-    def _cal_weekday_headers(self) -> list[str]:
-        lang = str(self._cfg.get("language", "tr")).lower()
-        if lang == "tr":
-            return ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"]
-        return ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-
-    def _build_cal_month_title(self) -> str:
-        names = self._cal_month_names()
-        m_name = names[max(0, min(11, self._cal_month - 1))]
-        return f"{m_name} {self._cal_year}"
-
-    def _build_cal_selected_date_text(self) -> str:
-        try:
-            y, m, d = [int(x) for x in self._cal_selected_date.split("-")]
-            names = self._cal_month_names()
-            return f"{d} {names[max(0, min(11, m - 1))]} {y}"
-        except Exception:
-            return self._cal_selected_date
-
-    def _build_cal_days(self) -> list:
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        counts: dict[str, int] = {}
-        for ev in self._cal_events:
-            ds = str(ev.get("date", ""))
-            counts[ds] = counts.get(ds, 0) + 1
-        cal = calendar.Calendar(firstweekday=0)
-        dates = list(cal.itermonthdates(self._cal_year, self._cal_month))
-        while len(dates) < 42:
-            last_d = dates[-1]
-            dates.append(datetime.fromordinal(last_d.toordinal() + 1).date())
-        dates = dates[:42]
-        cells = []
-        for d in dates:
-            ds = d.strftime("%Y-%m-%d")
-            cells.append({
-                "dateStr": ds,
-                "dayNum": d.day,
-                "inMonth": d.month == self._cal_month,
-                "isToday": ds == today_str,
-                "isSelected": ds == self._cal_selected_date,
-                "eventCount": counts.get(ds, 0),
-            })
-        return cells
-
-    def _build_cal_selected_events(self) -> list:
-        items = [dict(e) for e in self._cal_events if e.get("date") == self._cal_selected_date]
-        items.sort(key=lambda x: (str(x.get("time", "") or "99:99"), int(x.get("id", 0))))
-        return items
-
-    @Slot(int)
-    def calChangeMonth(self, delta: int):
-        if delta == 0:
-            now_dt = datetime.now()
-            self._cal_year = now_dt.year
-            self._cal_month = now_dt.month
-            self._cal_selected_date = now_dt.strftime("%Y-%m-%d")
-        else:
-            m = self._cal_month + delta
-            y = self._cal_year
-            while m < 1:
-                m += 12
-                y -= 1
-            while m > 12:
-                m -= 12
-                y += 1
-            self._cal_year = y
-            self._cal_month = m
-        self.calendarChanged.emit()
-
-    @Slot(str)
-    def calSelectDate(self, date_str: str):
-        if not date_str:
-            return
-        self._cal_selected_date = date_str
-        try:
-            y, m, _ = [int(x) for x in date_str.split("-")]
-            self._cal_year = y
-            self._cal_month = m
-        except Exception:
-            pass
-        self.calendarChanged.emit()
-
-    @Slot(str, str)
-    def calAddEvent(self, time_str: str, title: str):
-        clean_title = (title or "").strip()
-        if not clean_title:
-            return
-        raw_t = (time_str or "").strip()
-        clean_time = ""
-        if raw_t:
-            digits = re.sub(r"\D", "", raw_t)
-            if len(digits) == 4:
-                hh, mm = int(digits[:2]), int(digits[2:4])
-                hh = min(23, max(0, hh))
-                mm = min(59, max(0, mm))
-                clean_time = f"{hh:02d}:{mm:02d}"
-            elif len(digits) == 3:
-                hh, mm = int(digits[:2]), int(digits[2:3]) * 10
-                if hh > 23:
-                    hh, mm = int(digits[:1]), int(digits[1:3])
-                hh = min(23, max(0, hh))
-                mm = min(59, max(0, mm))
-                clean_time = f"{hh:02d}:{mm:02d}"
-            elif len(digits) in (1, 2):
-                hh = min(23, max(0, int(digits)))
-                clean_time = f"{hh:02d}:00"
-        self._cal_seq += 1
-        self._cal_events.append({
-            "id": self._cal_seq,
-            "date": self._cal_selected_date,
-            "time": clean_time,
-            "title": clean_title,
-            "done": False,
-        })
-        self._save_cal_events()
-        self.calendarChanged.emit()
-
-    @Slot(int)
-    def calToggleEventDone(self, event_id: int):
-        for ev in self._cal_events:
-            if ev.get("id") == event_id:
-                ev["done"] = not bool(ev.get("done", False))
-                break
-        self._save_cal_events()
-        self.calendarChanged.emit()
-
-    @Slot(int)
-    def calRemoveEvent(self, event_id: int):
-        self._cal_events = [e for e in self._cal_events if e.get("id") != event_id]
-        self._save_cal_events()
-        self.calendarChanged.emit()
-
-    @Slot(bool)
-    def setCalInputActive(self, active: bool):
-        self._cal_input_active = bool(active)
-
-    # --- Android-Style Control Center Layout Customization Methods ---
-    def _cc_layout_path(self) -> Path:
-        return CONFIG_DIR / "cc_layout.json"
-
-    def _default_cc_layout(self) -> dict:
-        return {
-            "tab_order": ["calendar", "tasks", "controls", "apps", "notifications"],
-            "controls_tiles": ["wifi", "bluetooth", "mute", "theme"],
-            "apps_tiles": ["hotspot", "nightlight", "airplane", "dnd"],
-            "controls_tile_style": "normal",
-            "apps_tile_style": "normal",
-            "controls_sections": ["tiles", "volume", "brightness", "media"],
-            "controls_hidden": [],
-            "apps_sections": ["tiles", "shortcuts"],
-            "apps_hidden": [],
-            "shortcut_size": "normal",
-        }
-
-    def _load_cc_layout(self) -> dict:
-        base = self._default_cc_layout()
-        all_tabs = ["calendar", "tasks", "controls", "apps", "notifications"]
-        all_tiles = ["wifi", "bluetooth", "mute", "theme", "hotspot", "nightlight", "airplane", "dnd"]
-        ctrl_secs = ["tiles", "volume", "brightness", "media"]
-        apps_secs = ["tiles", "shortcuts"]
-        try:
-            p = self._cc_layout_path()
-            if p.exists():
-                raw = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    t_ord = [t for t in raw.get("tab_order", []) if t in all_tabs]
-                    for t in all_tabs:
-                        if t not in t_ord:
-                            t_ord.append(t)
-                    base["tab_order"] = t_ord
-
-                    c_tiles = []
-                    for t in raw.get("controls_tiles", base["controls_tiles"]):
-                        if t in all_tiles and t not in c_tiles:
-                            c_tiles.append(t)
-                    a_tiles = []
-                    for t in raw.get("apps_tiles", base["apps_tiles"]):
-                        if t in all_tiles and t not in c_tiles and t not in a_tiles:
-                            a_tiles.append(t)
-                    for t in all_tiles:
-                        if t not in c_tiles and t not in a_tiles:
-                            a_tiles.append(t)
-                    base["controls_tiles"] = c_tiles
-                    base["apps_tiles"] = a_tiles
-
-                    if raw.get("controls_tile_style") in ("compact", "normal", "large"):
-                        base["controls_tile_style"] = raw["controls_tile_style"]
-                    if raw.get("apps_tile_style") in ("compact", "normal", "large"):
-                        base["apps_tile_style"] = raw["apps_tile_style"]
-                    if raw.get("shortcut_size") in ("compact", "normal", "large"):
-                        base["shortcut_size"] = raw["shortcut_size"]
-
-                    cs = [s for s in raw.get("controls_sections", []) if s in ctrl_secs]
-                    for s in ctrl_secs:
-                        if s not in cs:
-                            cs.append(s)
-                    base["controls_sections"] = cs
-                    base["controls_hidden"] = [s for s in raw.get("controls_hidden", []) if s in ctrl_secs]
-
-                    aps = [s for s in raw.get("apps_sections", []) if s in apps_secs]
-                    for s in apps_secs:
-                        if s not in aps:
-                            aps.append(s)
-                    base["apps_sections"] = aps
-                    base["apps_hidden"] = [s for s in raw.get("apps_hidden", []) if s in apps_secs]
-        except Exception:
-            pass
-        return base
-
-    def _save_cc_layout(self):
-        try:
-            p = self._cc_layout_path()
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(self._cc_layout, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        except Exception:
-            pass
-
-    def _build_cc_controls_sections(self) -> list:
-        hidden = set(self._cc_layout.get("controls_hidden", []))
-        labels = {
-            "tiles": self._tr.get("sec_tiles", "Hızlı Butonlar"),
-            "volume": self._tr.get("sec_volume", "Ses Çubuğu"),
-            "brightness": self._tr.get("sec_brightness", "Parlaklık Çubuğu"),
-            "media": self._tr.get("sec_media", "Medya Oynatıcı"),
-        }
-        return [
-            {"id": s, "visible": s not in hidden, "label": labels.get(s, s)}
-            for s in self._cc_layout.get("controls_sections", ["tiles", "volume", "brightness", "media"])
-        ]
-
-    def _build_cc_apps_sections(self) -> list:
-        hidden = set(self._cc_layout.get("apps_hidden", []))
-        labels = {
-            "tiles": self._tr.get("sec_extra_tiles", "Ek Kontroller"),
-            "shortcuts": self._tr.get("sec_shortcuts", "Uygulama Kısayolları"),
-        }
-        return [
-            {"id": s, "visible": s not in hidden, "label": labels.get(s, s)}
-            for s in self._cc_layout.get("apps_sections", ["tiles", "shortcuts"])
-        ]
-
-    @Slot(bool)
-    def setCcEditActive(self, active: bool):
-        self._cc_edit_active = bool(active)
-        if self._cc_edit_active:
-            self._cc_leave_timer.stop()
-
-    @Slot()
-    def beginCcEdit(self):
-        if self._cc_edit_snapshot is None:
-            self._cc_edit_snapshot = {
-                "layout": json.loads(json.dumps(self._cc_layout)),
-                "shortcuts": [dict(x) for x in self._shortcuts],
-                "show_labels": bool(self._cfg.get("show_shortcut_labels", True)),
-            }
-        self._cc_edit_active = True
-        self._cc_leave_timer.stop()
-
-    @Slot()
-    def saveCcEdit(self):
-        self._save_cc_layout()
-        try:
-            clean_save = [{"name": r["name"], "icon": r["icon"], "cmd": r["cmd"]} for r in self._shortcuts]
-            SHORTCUTS_JSON.write_text(json.dumps(clean_save, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        except Exception:
-            pass
-        write_config_key("show_shortcut_labels", bool(self._cfg.get("show_shortcut_labels", True)))
-        self._cc_edit_snapshot = None
-        self._cc_edit_active = False
-        self.ccLayoutChanged.emit()
-        self.shortcutsChanged.emit()
-        self.configChanged.emit()
-        self.stateChanged.emit()
-
-    @Slot()
-    def cancelCcEdit(self):
-        snap = self._cc_edit_snapshot
-        self._cc_edit_snapshot = None
-        self._cc_edit_active = False
-        if snap is not None:
-            self._cc_layout = snap["layout"]
-            self._shortcuts = snap["shortcuts"]
-            self._cfg["show_shortcut_labels"] = snap["show_labels"]
-            self.ccLayoutChanged.emit()
-            self.shortcutsChanged.emit()
-            self.configChanged.emit()
-            self.stateChanged.emit()
-
-    @Slot(int, int)
-    def moveCcTab(self, idx: int, delta: int):
-        tabs = list(self._cc_layout.get("tab_order", ["calendar", "tasks", "controls", "apps", "notifications"]))
-        new_idx = idx + delta
-        if 0 <= idx < len(tabs) and 0 <= new_idx < len(tabs):
-            tabs[idx], tabs[new_idx] = tabs[new_idx], tabs[idx]
-            self._cc_layout["tab_order"] = tabs
-            self.ccLayoutChanged.emit()
-            self.stateChanged.emit()
-
-    @Slot(str, str)
-    def setCcTileStyle(self, page: str, style: str):
-        if style not in ("compact", "normal", "large"):
-            return
-        key = "controls_tile_style" if page == "controls" else "apps_tile_style"
-        self._cc_layout[key] = style
-        self.ccLayoutChanged.emit()
-        self.stateChanged.emit()
-
-    @Slot(str)
-    def setCcShortcutSize(self, size: str):
-        if size not in ("compact", "normal", "large"):
-            return
-        self._cc_layout["shortcut_size"] = size
-        self.ccLayoutChanged.emit()
-        self.stateChanged.emit()
-
-    @Slot()
-    def toggleShortcutLabels(self):
-        new_val = not bool(self._cfg.get("show_shortcut_labels", True))
-        self._cfg["show_shortcut_labels"] = new_val
-        self.configChanged.emit()
-        self.stateChanged.emit()
-
-    @Slot(str, int, int)
-    def moveCcTile(self, page: str, idx: int, delta: int):
-        key = "controls_tiles" if page == "controls" else "apps_tiles"
-        arr = list(self._cc_layout.get(key, []))
-        new_idx = idx + delta
-        if 0 <= idx < len(arr) and 0 <= new_idx < len(arr):
-            arr[idx], arr[new_idx] = arr[new_idx], arr[idx]
-            self._cc_layout[key] = arr
-            self.ccLayoutChanged.emit()
-
-    @Slot(str, int, int)
-    def moveCcSection(self, page: str, idx: int, delta: int):
-        key = "controls_sections" if page == "controls" else "apps_sections"
-        arr = list(self._cc_layout.get(key, []))
-        new_idx = idx + delta
-        if 0 <= idx < len(arr) and 0 <= new_idx < len(arr):
-            arr[idx], arr[new_idx] = arr[new_idx], arr[idx]
-            self._cc_layout[key] = arr
-            self.ccLayoutChanged.emit()
-
-    @Slot(str, str)
-    def toggleCcSection(self, page: str, sec_id: str):
-        key = "controls_hidden" if page == "controls" else "apps_hidden"
-        arr = list(self._cc_layout.get(key, []))
-        if sec_id in arr:
-            arr.remove(sec_id)
-        else:
-            arr.append(sec_id)
-        self._cc_layout[key] = arr
-        self.ccLayoutChanged.emit()
-        self.stateChanged.emit()
-
-    @Slot(int, int)
-    def moveAppShortcut(self, idx: int, delta: int):
-        new_idx = idx + delta
-        if 0 <= idx < len(self._shortcuts) and 0 <= new_idx < len(self._shortcuts):
-            self._shortcuts[idx], self._shortcuts[new_idx] = self._shortcuts[new_idx], self._shortcuts[idx]
-            self.shortcutsChanged.emit()
-
-    @Slot()
-    def resetCcLayout(self):
-        self._cc_layout = self._default_cc_layout()
-        self.ccLayoutChanged.emit()
-        self.stateChanged.emit()
-
-    # --- In-Island Wi-Fi & Bluetooth Sub-Menu Methods ---
-    @Slot(str)
-    def openSubMenu(self, menu_name: str):
-        self._cc_leave_timer.stop()
-        self._cc_sub_menu = menu_name
-        self._wifi_password_ssid = ""
-        self.stateChanged.emit()
-        if menu_name == "wifi":
-            self.scanWifi(False)
-        elif menu_name == "bluetooth":
-            self.scanBluetooth(False)
-
-    @Slot()
-    def closeSubMenu(self):
-        self._cc_sub_menu = ""
-        self._wifi_password_ssid = ""
-        self.stateChanged.emit()
-
-    @Slot()
-    def toggleBtHideUnnamed(self):
-        new_val = not bool(self._cfg.get("bt_hide_unnamed", False))
-        self._cfg["bt_hide_unnamed"] = new_val
-        write_config_key("bt_hide_unnamed", new_val)
-        self.configChanged.emit()
-        self.btListChanged.emit()
-        self.stateChanged.emit()
-
-    @Slot(str)
-    def setWifiPasswordSsid(self, ssid: str):
-        self._wifi_password_ssid = ssid
-        self.wifiListChanged.emit()
-        self.stateChanged.emit()
-
-    @Slot(bool)
-    def scanWifi(self, force_rescan: bool = False):
-        if self._wifi_scanning:
-            return
-        self._wifi_scanning = True
-        self.wifiListChanged.emit()
-
-        def worker():
-            nets = []
-            try:
-                saved_out = subprocess.check_output(
-                    ["nmcli", "-t", "-f", "NAME", "connection", "show"],
-                    text=True,
-                    stderr=subprocess.DEVNULL,
-                )
-                saved_names = {line.strip() for line in saved_out.splitlines() if line.strip()}
-            except Exception:
-                saved_names = set()
-
-            try:
-                rescan_arg = "yes" if force_rescan else "no"
-                out = subprocess.check_output(
-                    ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", rescan_arg],
-                    text=True,
-                    stderr=subprocess.DEVNULL,
-                )
-                by_ssid = {}
-                for line in out.splitlines():
-                    if not line.strip():
-                        continue
-                    parts = line.split(":")
-                    if len(parts) < 4:
-                        continue
-                    in_use = parts[0].strip() == "*"
-                    ssid = parts[1].strip()
-                    if not ssid:
-                        continue
-                    try:
-                        sig = int(parts[2].strip())
-                    except ValueError:
-                        sig = 50
-                    sec = ":".join(parts[3:]).strip()
-                    secured = bool(sec and sec != "--")
-                    is_saved = ssid in saved_names
-                    prev = by_ssid.get(ssid)
-                    if prev is None or in_use or sig > prev["signal"]:
-                        by_ssid[ssid] = {
-                            "ssid": ssid,
-                            "signal": sig,
-                            "connected": in_use,
-                            "secured": secured,
-                            "saved": is_saved,
-                            "security": sec if secured else "Açık",
-                        }
-                nets = list(by_ssid.values())
-                nets.sort(key=lambda x: (not x["connected"], -x["signal"]))
-            except Exception:
-                pass
-            self._wifiScanDone.emit(nets[:12])
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_wifi_scan_done(self, nets: list):
-        self._wifi_scanning = False
-        self._wifi_Networks = nets
-        self.wifiListChanged.emit()
-        self.stateChanged.emit()
-
-    @Slot(str, bool, bool)
-    def clickWifiNetwork(self, ssid: str, connected: bool, needs_password: bool):
-        if connected:
-            def disc():
-                subprocess.run(["nmcli", "connection", "down", ssid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                self.scanWifi(False)
-
-            threading.Thread(target=disc, daemon=True).start()
-        elif needs_password:
-            if self._wifi_password_ssid == ssid:
-                self._wifi_password_ssid = ""
-            else:
-                self._wifi_password_ssid = ssid
-            self.wifiListChanged.emit()
-            self.stateChanged.emit()
-        else:
-            self.connectWifiWithPassword(ssid, "")
-
-    @Slot(str, str)
-    def connectWifiWithPassword(self, ssid: str, password: str):
-        self._wifi_password_ssid = ""
-        self._wifi_scanning = True
-        self.wifiListChanged.emit()
-        self.stateChanged.emit()
-
-        def conn():
-            pw_file = None
-            try:
-                if password:
-                    # Pass secret via a 0o600 RAM-backed passwd-file so it never leaks in /proc/<pid>/cmdline
-                    fd, pw_file = tempfile.mkstemp(prefix=".dynais_wp_", dir=str(RUNTIME_DIR))
-                    os.chmod(pw_file, 0o600)
-                    with os.fdopen(fd, "w", encoding="utf-8") as f:
-                        f.write(f"802-11-wireless-security.psk:{password}\n")
-                    cmd = ["nmcli", "device", "wifi", "connect", ssid, "passwd-file", pw_file]
-                else:
-                    cmd = ["nmcli", "device", "wifi", "connect", ssid]
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            finally:
-                if pw_file and os.path.exists(pw_file):
-                    try:
-                        os.unlink(pw_file)
-                    except OSError:
-                        pass
-            self.scanWifi(False)
-
-        threading.Thread(target=conn, daemon=True).start()
-
-    def _collect_bluez_devices(self) -> list[dict]:
-        by_mac: dict[str, dict] = {}
-        # 1. Primary source: BlueZ System D-Bus ObjectManager (same backend KDE Bluedevil uses)
-        try:
-            import dbus
-
-            bus = dbus.SystemBus()
-            om = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
-            objs = om.GetManagedObjects()
-            for _path, ifaces in objs.items():
-                if "org.bluez.Device1" not in ifaces:
-                    continue
-                props = ifaces["org.bluez.Device1"]
-                mac = str(props.get("Address", "")).strip()
-                if not mac:
-                    continue
-                alias = str(props.get("Alias", "")).strip()
-                raw_name = str(props.get("Name", "")).strip()
-                if raw_name and not is_unnamed_bt_device(raw_name, mac):
-                    name = raw_name
-                elif alias and not is_unnamed_bt_device(alias, mac):
-                    name = alias
-                else:
-                    name = raw_name or alias or mac
-                connected = bool(props.get("Connected", False))
-                paired = bool(props.get("Paired", False))
-                rssi = int(props.get("RSSI", -100)) if "RSSI" in props else -100
-                by_mac[mac] = {
-                    "mac": mac,
-                    "name": name,
-                    "connected": connected,
-                    "paired": paired,
-                    "rssi": rssi,
-                    "unnamed": is_unnamed_bt_device(name, mac),
-                }
-        except Exception:
-            pass
-
-        # 2. Fallback / supplement via bluetoothctl devices
-        if not by_mac:
-            try:
-                connected_macs = set()
-                try:
-                    c_out = subprocess.check_output(
-                        ["bluetoothctl", "devices", "Connected"],
-                        text=True,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    for cline in c_out.splitlines():
-                        cline = cline.strip()
-                        if cline.startswith("Device "):
-                            cparts = cline.split(" ", 2)
-                            if len(cparts) >= 2:
-                                connected_macs.add(cparts[1].strip())
-                except Exception:
-                    pass
-
-                out = subprocess.check_output(
-                    ["bluetoothctl", "devices"],
-                    text=True,
-                    stderr=subprocess.DEVNULL,
-                )
-                for line in out.splitlines():
-                    line = line.strip()
-                    if not line.startswith("Device "):
-                        continue
-                    parts = line.split(" ", 2)
-                    if len(parts) < 3:
-                        continue
-                    mac, name = parts[1].strip(), parts[2].strip()
-                    by_mac[mac] = {
-                        "mac": mac,
-                        "name": name,
-                        "connected": mac in connected_macs,
-                        "paired": False,
-                        "rssi": -100,
-                        "unnamed": is_unnamed_bt_device(name, mac),
-                    }
-            except Exception:
-                pass
-
-        devs = list(by_mac.values())
-        devs.sort(
-            key=lambda d: (
-                not d.get("connected", False),
-                d.get("unnamed", False),
-                not d.get("paired", False),
-                -int(d.get("rssi", -100)),
-                d.get("name", "").lower(),
-            )
-        )
-        return devs[:30]
-
-    @Slot(bool)
-    def scanBluetooth(self, force_rescan: bool = False):
-        if self._bt_scanning:
-            return
-        self._bt_scanning = True
-        self.btListChanged.emit()
-
-        def worker():
-            try:
-                # Immediately emit already known devices so the list populates right away
-                initial = self._collect_bluez_devices()
-                if initial:
-                    self._bt_devices_raw = initial
-                    self.btListChanged.emit()
-
-                need_discovery = force_rescan or len(initial) <= 1
-                if need_discovery and self._bt_on:
-                    started_dbus_disc = False
-                    adapter_ifaces = []
-                    try:
-                        import dbus
-
-                        bus = dbus.SystemBus()
-                        om = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
-                        objs = om.GetManagedObjects()
-                        for path, ifaces in objs.items():
-                            if "org.bluez.Adapter1" in ifaces:
-                                ad_obj = bus.get_object("org.bluez", path)
-                                prop_iface = dbus.Interface(ad_obj, "org.freedesktop.DBus.Properties")
-                                ad_iface = dbus.Interface(ad_obj, "org.bluez.Adapter1")
-                                try:
-                                    if not bool(ifaces["org.bluez.Adapter1"].get("Powered", True)):
-                                        prop_iface.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True))
-                                except Exception:
-                                    pass
-                                try:
-                                    ad_iface.SetDiscoveryFilter(dbus.Dictionary({"Transport": dbus.String("auto")}, signature="sv"))
-                                except Exception:
-                                    pass
-                                try:
-                                    if not bool(ifaces["org.bluez.Adapter1"].get("Discovering", False)):
-                                        ad_iface.StartDiscovery()
-                                        adapter_ifaces.append(ad_iface)
-                                    started_dbus_disc = True
-                                except Exception:
-                                    pass
-                    except Exception:
-                        pass
-
-                    if started_dbus_disc:
-                        for _ in range(4):
-                            time.sleep(1.0)
-                            mid = self._collect_bluez_devices()
-                            if mid:
-                                self._bt_devices_raw = mid
-                                self.btListChanged.emit()
-                        for ad_iface in adapter_ifaces:
-                            try:
-                                ad_iface.StopDiscovery()
-                            except Exception:
-                                pass
-                    else:
-                        subprocess.run(
-                            ["bluetoothctl", "--timeout", "4", "scan", "on"],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                        )
-            except Exception:
-                pass
-            devs = self._collect_bluez_devices()
-            self._btScanDone.emit(devs)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_bt_scan_done(self, devs: list):
-        self._bt_scanning = False
-        self._bt_devices_raw = devs
-        self.btListChanged.emit()
-        self.stateChanged.emit()
-
-    def _filtered_bt_devices(self) -> list:
-        hide_unnamed = bool(self._cfg.get("bt_hide_unnamed", False))
-        if not hide_unnamed:
-            return list(self._bt_devices_raw)
-        return [d for d in self._bt_devices_raw if not d.get("unnamed", False) or d.get("connected", False)]
-
-    @Slot(str, bool)
-    def toggleBtDevice(self, mac: str, connected: bool):
-        self._bt_scanning = True
-        self.btListChanged.emit()
-
-        def worker():
-            action = "disconnect" if connected else "connect"
-            subprocess.run(["bluetoothctl", action, mac], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.scanBluetooth(False)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _spawn_isolated_argv(self, argv: list[str]):
-        """Spawns a user app in its own systemd scope so its CPU/RAM is not charged to dynais.service and restarts don't kill it."""
-        if not argv:
-            return
-        try:
-            env = os.environ.copy()
-            env.pop("QT_WAYLAND_SHELL_INTEGRATION", None)
-            full_argv = (["systemd-run", "--user", "--scope", "--collect", "--"] + argv) if shutil.which("systemd-run") else argv
-            subprocess.Popen(
-                full_argv,
-                shell=False,
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except Exception:
-            pass
-
-    @Slot()
-    def openGuiSettings(self):
-        self._spawn_isolated_argv([str(Path.home() / ".local" / "bin" / "dynais-settings")])
-        self.closeControlCenter()
-
-    @Slot(str)
-    def launchShortcut(self, cmd: str):
-        if not cmd:
-            return
-        try:
-            has_shell_meta = any(tok in cmd for tok in ("|", "&&", "||", ";", ">", "<", "$", "`"))
-            if not has_shell_meta:
-                argv = shlex.split(cmd)
-                if argv:
-                    self._spawn_isolated_argv(argv)
-            else:
-                self._spawn_isolated_argv(["sh", "-c", cmd])
-            self.closeControlCenter()
-        except Exception:
-            pass
-
-    @Slot(str)
-    def powerAction(self, action: str):
-        self.closeControlCenter()
-        try:
-            if action == "lock":
-                subprocess.Popen(["loginctl", "lock-session"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            elif action == "suspend":
-                subprocess.Popen(["systemctl", "suspend"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            elif action == "logout":
-                de = CURRENT_DESKTOP
-                if "kde" in de or "plasma" in de:
-                    subprocess.Popen(
-                        ["gdbus", "call", "--session", "--dest", "org.kde.Shutdown", "--object-path", "/Shutdown", "--method", "org.kde.Shutdown.logout"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                elif "gnome" in de:
-                    subprocess.Popen(["gnome-session-quit", "--logout", "--no-prompt"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                elif "hyprland" in de or shutil.which("hyprctl"):
-                    subprocess.Popen(["hyprctl", "dispatch", "exit"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                elif "sway" in de or shutil.which("swaymsg"):
-                    subprocess.Popen(["swaymsg", "exit"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                elif "niri" in de or shutil.which("niri"):
-                    subprocess.Popen(["niri", "msg", "action", "quit", "--skip-confirmation"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                elif "xfce" in de:
-                    subprocess.Popen(["xfce4-session-logout", "--logout"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                else:
-                    subprocess.Popen(["loginctl", "terminate-user", os.environ.get("USER", "")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            elif action == "reboot":
-                subprocess.Popen(["systemctl", "reboot"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            elif action == "poweroff":
-                subprocess.Popen(["systemctl", "poweroff"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
-
-    def _enabled_power_buttons(self) -> list:
-        btns = []
-        if self._cfg.get("power_lock", True):
-            btns.append({"action": "lock", "label": self._tr.get("lock", "Kilitle"), "icon": "lock", "tone": "neutral"})
-        if self._cfg.get("power_suspend", True):
-            btns.append({"action": "suspend", "label": self._tr.get("suspend", "Uyku"), "icon": "moon", "tone": "neutral"})
-        if self._cfg.get("power_logout", False):
-            btns.append({"action": "logout", "label": self._tr.get("logout", "Çıkış"), "icon": "back", "tone": "neutral"})
-        if self._cfg.get("power_reboot", True):
-            btns.append({"action": "reboot", "label": self._tr.get("reboot", "Yeniden"), "icon": "reboot", "tone": "warn"})
-        if self._cfg.get("power_poweroff", True):
-            btns.append({"action": "poweroff", "label": self._tr.get("poweroff", "Kapat"), "icon": "power", "tone": "danger"})
-        return btns
-
-    @Slot(int)
-    def scrollVolume(self, delta: int):
-        step = 5 if delta > 0 else -5
-        new_vol = min(100, max(0, self._vol_pct + step))
-        self.setSystemVolume(new_vol)
-        if self._mode != "control_center":
-            self._handle_vol_event(new_vol, self._vol_muted)
-
-    @Slot(int)
-    def setSystemVolume(self, pct: int):
-        pct = min(100, max(0, int(pct)))
-        self._vol_pct = pct
-        self._ignoring_vol_watch = True
-        self.systemChanged.emit()
-        try:
-            if shutil.which("wpctl"):
-                subprocess.Popen(
-                    ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct}%"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            elif shutil.which("pactl"):
-                subprocess.Popen(
-                    ["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{pct}%"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-        except Exception:
-            pass
-        QTimer.singleShot(400, lambda: setattr(self, "_ignoring_vol_watch", False))
-
-    @Slot()
-    def toggleMute(self):
-        self._ignoring_vol_watch = True
-        self._vol_muted = not self._vol_muted
-        self.systemChanged.emit()
-        try:
-            if shutil.which("wpctl"):
-                subprocess.Popen(
-                    ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            elif shutil.which("pactl"):
-                subprocess.Popen(
-                    ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-        except Exception:
-            pass
-        QTimer.singleShot(400, lambda: setattr(self, "_ignoring_vol_watch", False))
-
-    @Slot(int)
-    def setSystemBrightness(self, pct: int):
-        pct = min(100, max(5, int(pct)))
-        self._bri_pct = pct
-        self._ignoring_bri_watch = True
-        self.systemChanged.emit()
-        val = int(round((pct / 100.0) * self._bri_max))
-        try:
-            if "kde" in CURRENT_DESKTOP or "plasma" in CURRENT_DESKTOP:
-                subprocess.Popen(
-                    [
-                        "gdbus",
-                        "call",
-                        "--session",
-                        "--dest",
-                        "org.kde.Solid.PowerManagement",
-                        "--object-path",
-                        "/org/kde/Solid/PowerManagement/Actions/BrightnessControl",
-                        "--method",
-                        "org.kde.Solid.PowerManagement.Actions.BrightnessControl.setBrightnessSilent",
-                        str(val),
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            elif shutil.which("brightnessctl"):
-                subprocess.Popen(
-                    ["brightnessctl", "set", f"{pct}%"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            elif shutil.which("light"):
-                subprocess.Popen(
-                    ["light", "-S", str(pct)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-        except Exception:
-            pass
-        QTimer.singleShot(400, lambda: setattr(self, "_ignoring_bri_watch", False))
-
-    @Slot()
-    def toggleWifi(self):
-        self._wifi_on = not self._wifi_on
-        self.systemChanged.emit()
-        cmd = "on" if self._wifi_on else "off"
-        try:
-            subprocess.Popen(["nmcli", "radio", "wifi", cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
-        if self._cc_sub_menu == "wifi" and self._wifi_on:
-            QTimer.singleShot(1200, lambda: self.scanWifi(False))
-
-    @Slot()
-    def toggleBluetooth(self):
-        self._bt_on = not self._bt_on
-        self.systemChanged.emit()
-        cmd = "unblock" if self._bt_on else "block"
-        try:
-            subprocess.Popen(["rfkill", cmd, "bluetooth"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
-        if self._cc_sub_menu == "bluetooth" and self._bt_on:
-            QTimer.singleShot(1000, lambda: self.scanBluetooth(False))
-
-    @Slot()
-    def toggleDarkTheme(self):
-        self._dark_theme = not self._dark_theme
-        self.systemChanged.emit()
-        try:
-            if shutil.which("plasma-apply-colorscheme"):
-                scheme = "BreezeDark" if self._dark_theme else "BreezeLight"
-                subprocess.Popen(
-                    ["plasma-apply-colorscheme", scheme],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            elif shutil.which("gsettings"):
-                g_scheme = "prefer-dark" if self._dark_theme else "default"
-                subprocess.Popen(
-                    ["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", g_scheme],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-        except Exception:
-            pass
-
-    @Slot()
-    def toggleHotspot(self):
-        self._hotspot_on = not self._hotspot_on
-        self.systemChanged.emit()
-
-        def worker():
-            try:
-                if self._hotspot_on:
-                    subprocess.run(
-                        ["nmcli", "device", "wifi", "hotspot"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                else:
-                    subprocess.run(
-                        ["nmcli", "connection", "down", "Hotspot"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-            except Exception:
-                pass
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    @Slot()
-    def toggleNightLight(self):
-        self._nightlight_on = not self._nightlight_on
-        self.systemChanged.emit()
-        on = self._nightlight_on
-
-        def run(cmd):
-            try:
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
-            except Exception:
-                pass
-
-        def worker():
-            de = CURRENT_DESKTOP
-            if "kde" in de or "plasma" in de:
-                try:
-                    import dbus
-
-                    nl = dbus.Interface(
-                        dbus.SessionBus().get_object("org.kde.KWin.NightLight", "/org/kde/KWin/NightLight"),
-                        "org.kde.KWin.NightLight",
-                    )
-                    if on:
-                        nl.preview(dbus.UInt32(4000))
-                    else:
-                        nl.stopPreview()
-                    return
-                except Exception:
-                    pass
-            if "gnome" in de or "cosmic" in de or "budgie" in de or "unity" in de:
-                run(["gsettings", "set", "org.gnome.settings-daemon.plugins.color", "night-light-enabled", "true" if on else "false"])
-                return
-            if "cinnamon" in de:
-                run(["gsettings", "set", "org.cinnamon.settings-daemon.plugins.color", "night-light-enabled", "true" if on else "false"])
-                return
-            # Generic compositors / X11 desktops
-            if shutil.which("wlsunset"):
-                if on:
-                    try:
-                        subprocess.Popen(["wlsunset", "-t", "4000", "-T", "4001"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                    except Exception:
-                        pass
-                else:
-                    run(["pkill", "-x", "wlsunset"])
-            elif shutil.which("gammastep"):
-                run(["gammastep", "-O", "4000"] if on else ["gammastep", "-x"])
-            elif shutil.which("redshift"):
-                run(["redshift", "-O", "4000"] if on else ["redshift", "-x"])
-            elif shutil.which("hyprsunset"):
-                if on:
-                    try:
-                        subprocess.Popen(["hyprsunset", "-t", "4000"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                    except Exception:
-                        pass
-                else:
-                    run(["pkill", "-x", "hyprsunset"])
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    @Slot()
-    def toggleAirplaneMode(self):
-        self._airplane_on = not self._airplane_on
-        if self._airplane_on:
-            self._wifi_on = False
-            self._bt_on = False
-        else:
-            self._wifi_on = True
-            self._bt_on = True
-        self.systemChanged.emit()
-
-        def worker():
-            try:
-                if self._airplane_on:
-                    subprocess.run(["nmcli", "radio", "all", "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    subprocess.run(["rfkill", "block", "all"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                else:
-                    subprocess.run(["rfkill", "unblock", "all"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    subprocess.run(["nmcli", "radio", "all", "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception:
-                pass
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    @Slot()
-    def toggleDnd(self):
-        self._dnd_on = not self._dnd_on
-        self.systemChanged.emit()
-        on = self._dnd_on
-
-        def run(cmd):
-            try:
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
-            except Exception:
-                pass
-
-        def worker():
-            de = CURRENT_DESKTOP
-            if "gnome" in de or "unity" in de or "budgie" in de or "cosmic" in de:
-                run(["gsettings", "set", "org.gnome.desktop.notifications", "show-banners", "false" if on else "true"])
-                return
-            if "cinnamon" in de:
-                run(["gsettings", "set", "org.cinnamon.desktop.notifications", "display-notifications", "false" if on else "true"])
-                return
-            if shutil.which("dunstctl") and not ("kde" in de or "plasma" in de):
-                run(["dunstctl", "set-paused", "true" if on else "false"])
-                return
-            if shutil.which("makoctl") and not ("kde" in de or "plasma" in de):
-                run(["makoctl", "mode", "-a" if on else "-r", "do-not-disturb"])
-                return
-            # freedesktop notification servers that implement Inhibit (KDE Plasma, SwayNC-like, etc.)
-            try:
-                import dbus
-
-                notif = dbus.Interface(
-                    dbus.SessionBus().get_object("org.freedesktop.Notifications", "/org/freedesktop/Notifications"),
-                    "org.freedesktop.Notifications",
-                )
-                if on:
-                    self._dnd_cookie = int(notif.Inhibit("dynais", "Rahatsız Etme Modu", dbus.Dictionary({}, signature="sv")))
-                elif self._dnd_cookie:
-                    notif.UnInhibit(dbus.UInt32(self._dnd_cookie))
-                    self._dnd_cookie = 0
-            except Exception:
-                if shutil.which("swaync-client"):
-                    run(["swaync-client", "-d" if on else "-df"])
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _refresh_system_controls(self):
-        if getattr(self, "_sys_refresh_busy", False):
-            return
-        self._sys_refresh_busy = True
-
-        def worker():
-            try:
-                vol, muted = get_wpctl_vol()
-                self._vol_pct = vol
-                self._vol_muted = muted
-
-                bri_loaded = False
-                try:
-                    import dbus
-
-                    bus = dbus.SessionBus()
-                    obj = bus.get_object(
-                        "org.kde.Solid.PowerManagement",
-                        "/org/kde/Solid/PowerManagement/Actions/BrightnessControl",
-                    )
-                    iface = dbus.Interface(obj, "org.kde.Solid.PowerManagement.Actions.BrightnessControl")
-                    cur_b = int(iface.brightness())
-                    max_b = int(iface.brightnessMax())
-                    if max_b > 0:
-                        self._bri_max = max_b
-                        self._bri_pct = int(round((cur_b / max_b) * 100))
-                        bri_loaded = True
-                except Exception:
-                    pass
-
-                if not bri_loaded and shutil.which("brightnessctl"):
-                    try:
-                        cur_b = int(subprocess.check_output(["brightnessctl", "g"], text=True, stderr=subprocess.DEVNULL).strip())
-                        max_b = int(subprocess.check_output(["brightnessctl", "m"], text=True, stderr=subprocess.DEVNULL).strip())
-                        if max_b > 0:
-                            self._bri_max = max_b
-                            self._bri_pct = int(round((cur_b / max_b) * 100))
-                    except Exception:
-                        pass
-
-                try:
-                    out = subprocess.check_output(["nmcli", "radio", "wifi"], text=True, stderr=subprocess.DEVNULL).strip()
-                    self._wifi_on = out == "enabled"
-                except Exception:
-                    pass
-
-                try:
-                    out = subprocess.check_output(["rfkill", "list", "bluetooth"], text=True, stderr=subprocess.DEVNULL)
-                    self._bt_on = "Soft blocked: no" in out
-                except Exception:
-                    pass
-
-                self._airplane_on = not self._wifi_on and not self._bt_on
-
-                try:
-                    active_conns = subprocess.check_output(
-                        ["nmcli", "-t", "-f", "NAME", "connection", "show", "--active"],
-                        text=True,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    self._hotspot_on = any(line.strip().lower() == "hotspot" for line in active_conns.splitlines())
-                except Exception:
-                    pass
-
-                self._update_sys_metrics()
-                self.systemChanged.emit()
-            finally:
-                self._sys_refresh_busy = False
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _update_sys_metrics(self):
-        try:
-            for bat in Path("/sys/class/power_supply").glob("BAT*"):
-                cap = (bat / "capacity").read_text().strip()
-                st = (bat / "status").read_text().strip()
-                self._bat_pct = int(cap)
-                self._bat_charging = st.lower() == "charging"
-                break
-        except Exception:
-            pass
-
-        try:
-            mem = Path("/proc/meminfo").read_text()
-            total = int(re.search(r"MemTotal:\s+(\d+)", mem).group(1))
-            avail = int(re.search(r"MemAvailable:\s+(\d+)", mem).group(1))
-            if total > 0:
-                self._ram_pct = int(round(((total - avail) / total) * 100))
-        except Exception:
-            pass
-
-        try:
-            stat_line = Path("/proc/stat").read_text().splitlines()[0].split()[1:]
-            vals = [int(x) for x in stat_line]
-            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
-            total = sum(vals)
-            prev_total, prev_idle = self._prev_cpu
-            if prev_total > 0 and total > prev_total:
-                diff_total = total - prev_total
-                diff_idle = idle - prev_idle
-                self._cpu_pct = int(round(((diff_total - diff_idle) / diff_total) * 100))
-            self._prev_cpu = (total, idle)
-        except Exception:
-            pass
-
-    @Slot(bool)
-    def setTaskManagerActive(self, active: bool):
-        active = bool(active)
-        if self._tm_active == active:
-            if active and hasattr(self, "_tm_live_timer") and not self._tm_live_timer.isActive():
-                self._tm_live_timer.start()
-            return
-        self._tm_active = active
-        if active:
-            if not hasattr(self, "_tm_debounce_timer"):
-                self._tm_debounce_timer = QTimer(self)
-                self._tm_debounce_timer.setSingleShot(True)
-                self._tm_debounce_timer.setInterval(40)
-                self._tm_debounce_timer.timeout.connect(self._poll_task_manager_if_active)
-            if not hasattr(self, "_tm_warmup_timer"):
-                self._tm_warmup_timer = QTimer(self)
-                self._tm_warmup_timer.setSingleShot(True)
-                self._tm_warmup_timer.setInterval(480)
-                self._tm_warmup_timer.timeout.connect(self._poll_task_manager_if_active)
-            if not hasattr(self, "_tm_live_timer"):
-                self._tm_live_timer = QTimer(self)
-                self._tm_live_timer.setSingleShot(False)
-                self._tm_live_timer.setInterval(1200)
-                self._tm_live_timer.timeout.connect(self._poll_task_manager_if_active)
-            self._tm_debounce_timer.start()
-            self._tm_warmup_timer.start()
-            self._tm_live_timer.start()
-        else:
-            for t_attr in ("_tm_debounce_timer", "_tm_warmup_timer", "_tm_live_timer"):
-                if hasattr(self, t_attr):
-                    getattr(self, t_attr).stop()
-            if self._task_list:
-                self._task_list = []
-                self.taskListChanged.emit()
-
-    def _poll_task_manager_if_active(self):
-        if self._tm_active and self._mode == "control_center":
-            self._poll_task_manager_async()
-
-    @Slot(str)
-    def setTaskSort(self, sort_key: str):
-        if sort_key in ("cpu", "mem", "disk", "net") and self._task_sort != sort_key:
-            self._task_sort = sort_key
-            self.taskListChanged.emit()
-            self._poll_task_manager_async()
-
-    @Slot()
-    def refreshTaskManager(self):
-        self._poll_task_manager_async()
-
-    @Slot(str, str)
-    def taskAction(self, pids_csv: str, action: str):
-        pids = [int(p) for p in pids_csv.split(",") if p.strip().isdigit()]
-        if not pids:
-            return
-        sig_map = {
-            "term": signal.SIGTERM,
-            "kill": signal.SIGKILL,
-            "pause": signal.SIGSTOP,
-            "resume": signal.SIGCONT,
-        }
-        sig = sig_map.get(action)
-        if sig is not None:
-            for pid in pids:
-                try:
-                    os.kill(pid, sig)
-                except Exception:
-                    pass
-            QTimer.singleShot(250, self._poll_task_manager_async)
-
-    @Slot(str)
-    def copyText(self, txt: str):
-        try:
-            cb = QGuiApplication.clipboard()
-            if cb and txt:
-                cb.setText(txt)
-        except Exception:
-            pass
-
-    def _poll_task_manager_async(self):
-        if self._tm_busy:
-            return
-        self._tm_busy = True
-        sort_key = self._task_sort
-
-        def fmt_mem(kb: int) -> str:
-            if kb >= 1024 * 1024:
-                return f"{kb / (1024 * 1024):.1f} GB"
-            return f"{max(1, round(kb / 1024))} MB"
-
-        def fmt_rate(bps: float) -> str:
-            if bps >= 1024 * 1024:
-                return f"{bps / (1024 * 1024):.1f} MB/s"
-            if bps >= 1024:
-                return f"{bps / 1024:.0f} KB/s"
-            if bps >= 10:
-                return f"{int(bps)} B/s"
-            return "0 B/s"
-
-        def worker():
-            rows = []
-            net_total_str = self._net_total_text
-            try:
-                now = time.monotonic()
-                dt = max(0.25, now - self._tm_prev_time) if self._tm_prev_time > 0 else 1.0
-
-                # 1. Total system CPU ticks
-                stat_vals = [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:]]
-                sys_ticks = sum(stat_vals)
-                dsys = max(1, sys_ticks - self._tm_prev_sys) if self._tm_prev_sys > 0 else 1
-                ncpu = os.cpu_count() or 1
-
-                # 2. System network throughput from /proc/net/dev
-                net_bytes = 0
-                try:
-                    for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
-                        if ":" not in line:
-                            continue
-                        iface, rest = line.split(":", 1)
-                        if iface.strip() == "lo":
-                            continue
-                        cols = rest.split()
-                        if len(cols) >= 9:
-                            net_bytes += int(cols[0]) + int(cols[8])
-                    if self._tm_prev_net is not None and net_bytes >= self._tm_prev_net:
-                        net_total_str = fmt_rate((net_bytes - self._tm_prev_net) / dt)
-                    self._tm_prev_net = net_bytes
-                except Exception:
-                    pass
-
-                # 3. Per-PID live network throughput (bytes/s) via `ss -tinpH` (no root required)
-                net_bps_by_pid = {}
-                new_sock = {}
-                if shutil.which("ss"):
-                    try:
-                        ss_out = subprocess.check_output(
-                            ["ss", "-tinpH"],
-                            text=True,
-                            stderr=subprocess.DEVNULL,
-                            timeout=0.6,
-                        )
-                        cur_pids_fds = []
-                        for sline in ss_out.splitlines():
-                            if not sline.startswith((" ", "\t")):
-                                cur_pids_fds = [(int(m.group(1)), m.group(2)) for m in re.finditer(r"pid=(\d+),fd=(\d+)", sline)]
-                            elif cur_pids_fds:
-                                bs_m = re.search(r"bytes_sent:(\d+)", sline)
-                                ba_m = re.search(r"bytes_acked:(\d+)", sline)
-                                br_m = re.search(r"bytes_received:(\d+)", sline)
-                                sent = int(bs_m.group(1)) if bs_m else (int(ba_m.group(1)) if ba_m else 0)
-                                recv = int(br_m.group(1)) if br_m else 0
-                                tot = sent + recv
-                                if tot > 0:
-                                    for pid_i, fd_s in cur_pids_fds:
-                                        key = (pid_i, fd_s)
-                                        new_sock[key] = tot
-                                        prev_tot = self._tm_prev_sock.get(key)
-                                        if prev_tot is not None and tot >= prev_tot:
-                                            net_bps_by_pid[pid_i] = net_bps_by_pid.get(pid_i, 0.0) + (tot - prev_tot) / dt
-                                cur_pids_fds = []
-                    except Exception:
-                        pass
-                self._tm_prev_sock = new_sock
-
-                my_uid = os.getuid()
-                page_kb = os.sysconf("SC_PAGESIZE") // 1024
-                new_proc = {}
-                grouped = {}
-
-                for entry in os.scandir("/proc"):
-                    if not entry.name.isdigit():
-                        continue
-                    pid = int(entry.name)
-                    try:
-                        st = entry.stat()
-                        if st.st_uid != my_uid:
-                            continue
-                        with open(f"/proc/{pid}/stat", "r") as sf:
-                            stat_txt = sf.read()
-                        rparen = stat_txt.rfind(")")
-                        if rparen < 0:
-                            continue
-                        comm = stat_txt[stat_txt.find("(") + 1:rparen]
-                        fields = stat_txt[rparen + 2:].split()
-                        if len(fields) < 22:
-                            continue
-                        utime = int(fields[11])
-                        stime = int(fields[12])
-                        rss_pages = int(fields[21])
-                        mem_kb = rss_pages * page_kb
-                        cpu_ticks = utime + stime
-
-                        io_bytes = 0
-                        try:
-                            with open(f"/proc/{pid}/io", "r") as iof:
-                                io_txt = iof.read()
-                            rb = re.search(r"read_bytes:\s+(\d+)", io_txt)
-                            wb = re.search(r"write_bytes:\s+(\d+)", io_txt)
-                            if rb:
-                                io_bytes += int(rb.group(1))
-                            if wb:
-                                io_bytes += int(wb.group(1))
-                        except Exception:
-                            pass
-
-                        new_proc[pid] = (cpu_ticks, io_bytes)
-                        prev = self._tm_prev_proc.get(pid)
-                        cpu_pct = 0.0
-                        disk_bps = 0.0
-                        if prev is not None:
-                            if self._tm_prev_sys > 0 and cpu_ticks >= prev[0]:
-                                # Windows Task Manager style: percentage of total system CPU (0% - 100%)
-                                cpu_pct = ((cpu_ticks - prev[0]) / dsys) * 100.0
-                            if io_bytes >= prev[1]:
-                                disk_bps = (io_bytes - prev[1]) / dt
-
-                        # Normalize app name for grouping multi-process apps (Chrome, Code, Discord, etc.)
-                        cached_meta = self._tm_pid_meta.get(pid)
-                        if cached_meta is not None and cached_meta[0] == comm:
-                            _, app_key, display_name, cmd_full = cached_meta
-                        else:
-                            app_key = comm.lower()
-                            display_name = comm
-                            cmd_full = comm
-                            try:
-                                raw_cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
-                                if raw_cmd:
-                                    cmd_full = raw_cmd
-                                    exe_name = Path(raw_cmd.split()[0]).name
-                                    if exe_name.lower() in ("python", "python3", "python3.14", "node", "electron", "java") and len(raw_cmd.split()) > 1:
-                                        arg_base = Path(raw_cmd.split()[1]).name
-                                        if arg_base and not arg_base.startswith("-"):
-                                            display_name = arg_base
-                                            app_key = arg_base.lower()
-                                    elif exe_name:
-                                        display_name = exe_name
-                                        app_key = exe_name.lower()
-                            except Exception:
-                                pass
-
-                            # Collapse common helper processes into parent app group
-                            for grp_key, grp_label in (
-                                ("chrome", "Google Chrome"),
-                                ("chromium", "Chromium"),
-                                ("firefox", "Firefox"),
-                                ("code", "VS Code"),
-                                ("discord", "Discord"),
-                                ("steam", "Steam"),
-                                ("spotify", "Spotify"),
-                                ("antigravity", "Antigravity"),
-                            ):
-                                if grp_key in app_key:
-                                    app_key = grp_key
-                                    display_name = grp_label
-                                    break
-                            self._tm_pid_meta[pid] = (comm, app_key, display_name, cmd_full)
-
-                        net_bps = net_bps_by_pid.get(pid, 0.0)
-                        g = grouped.get(app_key)
-                        if g is None:
-                            grouped[app_key] = {
-                                "name": display_name,
-                                "app_key": app_key,
-                                "cmd": cmd_full,
-                                "pids": [pid],
-                                "cpu": cpu_pct,
-                                "mem_kb": mem_kb,
-                                "disk_bps": disk_bps,
-                                "net_bps": net_bps,
-                            }
-                        else:
-                            g["pids"].append(pid)
-                            g["cpu"] += cpu_pct
-                            g["mem_kb"] += mem_kb
-                            g["disk_bps"] += disk_bps
-                            g["net_bps"] += net_bps
-                    except Exception:
-                        continue
-
-                self._tm_prev_proc = new_proc
-                if len(self._tm_pid_meta) > len(new_proc) + 64:
-                    self._tm_pid_meta = {k: v for k, v in self._tm_pid_meta.items() if k in new_proc}
-                self._tm_prev_sys = sys_ticks
-                self._tm_prev_time = now
-
-                items = list(grouped.values())
-                if sort_key == "mem":
-                    items.sort(key=lambda x: (-x["mem_kb"], -x["cpu"]))
-                elif sort_key == "disk":
-                    items.sort(key=lambda x: (-x["disk_bps"], -x["cpu"], -x["mem_kb"]))
-                elif sort_key == "net":
-                    items.sort(key=lambda x: (-x["net_bps"], -x["cpu"], -x["mem_kb"]))
-                else:
-                    items.sort(key=lambda x: (-x["cpu"], -x["mem_kb"]))
-
-                for it in items[:15]:
-                    rows.append(
-                        {
-                            "name": it["name"],
-                            "app_key": it["app_key"],
-                            "cmd": it["cmd"],
-                            "pidsCsv": ",".join(str(p) for p in it["pids"]),
-                            "procCount": len(it["pids"]),
-                            "iconUrl": "",
-                            "cpuText": f"{min(999.9, it['cpu']):.1f}%",
-                            "memText": fmt_mem(it["mem_kb"]),
-                            "diskText": fmt_rate(it["disk_bps"]),
-                            "netText": fmt_rate(it["net_bps"]),
-                        }
-                    )
-            except Exception:
-                pass
-            self._taskListDone.emit(rows, net_total_str)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_task_list_done(self, rows: list, net_total_str: str):
-        for r in rows:
-            r["iconUrl"] = resolve_icon_to_url(r.get("app_key", ""), r.get("cmd", ""), r.get("name", ""))
-        self._tm_busy = False
-        self._task_list = rows
-        self._net_total_text = net_total_str
-        self.taskListChanged.emit()
-
-    def _poll_periodic(self):
-        self._poll_tick = (self._poll_tick + 1) % 3600
-        if self._mode in ("media_expanded", "control_center"):
-            self._poll_mpris(fetch_pos=True)
-        else:
-            # In idle or compact mode, poll MPRIS every 2 seconds without extra Position DBus round-trip
-            if self._poll_tick % 2 == 0:
-                self._poll_mpris(fetch_pos=False)
-        if self._mode == "control_center":
-            prev_sys = (self._bat_pct, self._bat_charging, self._cpu_pct, self._ram_pct)
-            self._update_sys_metrics()
-            if (self._bat_pct, self._bat_charging, self._cpu_pct, self._ram_pct) != prev_sys:
-                self.systemChanged.emit()
-            if self._tm_active and not (hasattr(self, "_tm_live_timer") and self._tm_live_timer.isActive()):
-                self._poll_task_manager_async()
-
-    @Slot()
-    def mediaPlayPause(self):
-        self._send_mpris_method("PlayPause")
-
-    @Slot()
-    def mediaNext(self):
-        self._send_mpris_method("Next")
-
-    @Slot()
-    def mediaPrev(self):
-        self._send_mpris_method("Previous")
-
-    @Slot(float)
-    def seekMediaRatio(self, ratio: float):
-        if self._mode == "media_expanded" and self._collapse_timer.isActive():
-            self._collapse_timer.start(self._cfg["media_collapse_ms"])
-        if not self._active_service or self._track_len_sec <= 0:
-            return
-        ratio = max(0.0, min(1.0, float(ratio)))
-        target_sec = int(round(ratio * self._track_len_sec))
-        delta_sec = target_sec - self._track_pos_sec
-        self._track_pos_sec = target_sec
-        self._ignoring_pos_poll = True
-        self.mediaChanged.emit()
-
-        srv = self._active_service
-        tid = self._track_id
-        target_us = target_sec * 1_000_000
-        delta_us = delta_sec * 1_000_000
-
-        def worker():
-            try:
-                import dbus
-
-                bus = dbus.SessionBus()
-                obj = bus.get_object(srv, "/org/mpris/MediaPlayer2")
-                player = dbus.Interface(obj, "org.mpris.MediaPlayer2.Player")
-                if tid and tid.startswith("/"):
-                    try:
-                        player.SetPosition(dbus.ObjectPath(tid), dbus.Int64(target_us))
-                        return
-                    except Exception:
-                        pass
-                player.Seek(dbus.Int64(delta_us))
-            except Exception:
-                pass
-
-        threading.Thread(target=worker, daemon=True).start()
-        QTimer.singleShot(700, lambda: setattr(self, "_ignoring_pos_poll", False))
-
-    def _send_mpris_method(self, method: str):
-        if self._mode == "media_expanded" and self._collapse_timer.isActive():
-            self._collapse_timer.start(self._cfg["media_collapse_ms"])
-        if not self._active_service:
-            return
-        try:
-            subprocess.Popen(
-                [
-                    "gdbus",
-                    "call",
-                    "--session",
-                    "--dest",
-                    self._active_service,
-                    "--object-path",
-                    "/org/mpris/MediaPlayer2",
-                    "--method",
-                    f"org.mpris.MediaPlayer2.Player.{method}",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            QTimer.singleShot(250, self._poll_mpris)
-        except Exception:
-            pass
-
-    def _resolve_art_and_colors_async(self, art_url: str, fallback_icon_url: str):
-        def worker():
-            ART_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            local_url = ""
-            try:
-                if art_url.startswith("file://"):
-                    p = art_url[7:]
-                    if Path(p).is_file():
-                        local_url = art_url
-                elif art_url.startswith(("http://", "https://")):
-                    h = hashlib.md5(art_url.encode("utf-8")).hexdigest()[:16]
-                    dest = ART_CACHE_DIR / f"cover_{h}.jpg"
-                    if not dest.exists() and is_safe_public_http_url(art_url):
-                        req = urllib.request.Request(art_url, headers={"User-Agent": "DynaIS/1.0"})
-                        with urllib.request.urlopen(req, timeout=2.5) as resp:
-                            data = resp.read(4 * 1024 * 1024)
-                        if data:
-                            dest.write_bytes(data)
-                    if dest.exists():
-                        local_url = f"file://{dest}"
-                elif art_url.startswith("data:image/"):
-                    h = hashlib.md5(art_url[:256].encode("utf-8")).hexdigest()[:16]
-                    dest = ART_CACHE_DIR / f"cover_{h}.png"
-                    if not dest.exists() and "," in art_url:
-                        b64 = art_url.split(",", 1)[1]
-                        dest.write_bytes(base64.b64decode(b64))
-                    if dest.exists():
-                        local_url = f"file://{dest}"
-            except Exception:
-                pass
-
-            color_source = local_url if local_url else fallback_icon_url
-            c1, c2 = extract_colors_from_image(color_source, self._cfg["accent_color"])
-            self._artFetched.emit(local_url, c1, c2)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_art_fetched(self, local_url: str, c1: str, c2: str):
-        self._track_art = local_url
-        self._cover_color1 = c1
-        self._cover_color2 = c2
-        self.mediaChanged.emit()
-
-    def _apply_selected_player(self):
-        if not self._all_players:
-            return
-        self._primary_player_idx = self._primary_player_idx % len(self._all_players)
-        sel = self._all_players[self._primary_player_idx]
-        art_url = sel["art_url"]
-        art_changed = (art_url != self._raw_art_url) or (sel["title"] != self._track_title)
-
-        prev_media_state = (
-            self._active_service,
-            self._has_media,
-            self._is_playing,
-            self._track_title,
-            self._track_artist,
-            self._player_icon_url,
-            self._track_id,
-            self._track_len_sec,
-            self._track_pos_sec,
-            self._primary_task_key,
-        )
-        prev_sec_tasks = list(self._secondary_tasks)
-
-        self._active_service = sel["service"]
-        self._selected_service = sel["service"]
-        self._has_media = True
-        self._is_playing = sel["playing"]
-        self._track_title = sel["title"]
-        self._track_artist = sel["artist"]
-        self._player_icon_url = sel["icon_url"]
-        self._track_id = sel.get("track_id", "")
-        if not self._ignoring_pos_poll and sel.get("pos_fetched", True):
-            self._track_len_sec = sel.get("len_sec", 0)
-            self._track_pos_sec = sel.get("pos_sec", 0)
-        elif not self._ignoring_pos_poll:
-            self._track_len_sec = sel.get("len_sec", 0)
-
-        if art_changed:
-            self._raw_art_url = art_url
-            self._resolve_art_and_colors_async(art_url, self._player_icon_url)
-
-        self._update_secondary_bubble_info()
-        new_media_state = (
-            self._active_service,
-            self._has_media,
-            self._is_playing,
-            self._track_title,
-            self._track_artist,
-            self._player_icon_url,
-            self._track_id,
-            self._track_len_sec,
-            self._track_pos_sec,
-            self._primary_task_key,
-        )
-        if new_media_state != prev_media_state or self._secondary_tasks != prev_sec_tasks:
-            self.mediaChanged.emit()
-        if self._secondary_tasks != prev_sec_tasks:
-            self.stateChanged.emit()
-
-    def _poll_mpris(self, fetch_pos: bool = True):
-        try:
-            import dbus
-
-            if self._session_bus is None:
-                self._session_bus = dbus.SessionBus()
-            bus = self._session_bus
-            players = [
-                str(name)
-                for name in bus.list_names()
-                if str(name).startswith("org.mpris.MediaPlayer2.")
-            ]
-            active_list = []
-
-            for p in players:
-                try:
-                    obj = bus.get_object(p, "/org/mpris/MediaPlayer2")
-                    props = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
-                    status = str(props.Get("org.mpris.MediaPlayer2.Player", "PlaybackStatus"))
-                    if status not in ("Playing", "Paused"):
-                        continue
-                    meta = props.Get("org.mpris.MediaPlayer2.Player", "Metadata")
-                    de = ""
-                    ident = ""
-                    try:
-                        de = str(props.Get("org.mpris.MediaPlayer2", "DesktopEntry"))
-                    except Exception:
-                        pass
-                    try:
-                        ident = str(props.Get("org.mpris.MediaPlayer2", "Identity"))
-                    except Exception:
-                        pass
-
-                    title = str(meta.get("xesam:title", "Medya"))
-                    artists = meta.get("xesam:artist", [])
-                    artist = str(artists[0]) if artists else ""
-                    art_url = str(meta.get("mpris:artUrl", ""))
-                    track_id = str(meta.get("mpris:trackid", ""))
-                    len_us = 0
-                    try:
-                        len_us = int(meta.get("mpris:length", 0) or 0)
-                    except Exception:
-                        len_us = 0
-                    pos_us = 0
-                    if fetch_pos:
-                        try:
-                            pos_us = int(props.Get("org.mpris.MediaPlayer2.Player", "Position") or 0)
-                        except Exception:
-                            pos_us = 0
-
-                    len_sec = max(0, int(round(len_us / 1_000_000)))
-                    pos_sec = max(0, int(round(pos_us / 1_000_000)))
-                    if len_sec > 0 and pos_sec > len_sec:
-                        pos_sec = len_sec
-
-                    icon_url = resolve_icon_to_url(de, p, ident)
-
-                    # Deduplicate: browsers often expose the same video through several MPRIS players
-                    # (native chromium instance + plasma-browser-integration), with slightly different titles.
-                    def _norm(t):
-                        t = re.sub(r"\s*[-|–]\s*(YouTube|Spotify|Twitch|Netflix).*$", "", t.strip(), flags=re.I)
-                        return t.strip().lower()
-
-                    dup_idx = -1
-                    for ei, existing in enumerate(active_list):
-                        nt, ne = _norm(title), _norm(existing["title"])
-                        same_len = len_sec > 0 and existing.get("len_sec", 0) == len_sec
-                        similar = bool(nt) and bool(ne) and (nt == ne or nt.startswith(ne) or ne.startswith(nt))
-                        if similar or (same_len and (nt[:12] == ne[:12])):
-                            dup_idx = ei
-                            break
-                    if dup_idx >= 0:
-                        # Keep the entry that knows its desktop entry (better app icon)
-                        if de and not active_list[dup_idx].get("has_de"):
-                            active_list[dup_idx].update(
-                                {
-                                    "service": p,
-                                    "playing": status == "Playing" or active_list[dup_idx]["playing"],
-                                    "icon_url": icon_url,
-                                    "has_de": True,
-                                }
-                            )
-                        elif status == "Playing":
-                            active_list[dup_idx]["playing"] = True
-                        continue
-
-                    active_list.append(
-                        {
-                            "service": p,
-                            "playing": status == "Playing",
-                            "title": title,
-                            "artist": artist,
-                            "art_url": art_url,
-                            "icon_url": icon_url,
-                            "track_id": track_id,
-                            "len_sec": len_sec,
-                            "pos_sec": pos_sec,
-                            "pos_fetched": fetch_pos,
-                            "has_de": bool(de),
-                        }
-                    )
-                except Exception:
-                    continue
-
-            active_list.sort(key=lambda x: (not x["playing"], x["service"]))
-
-            if active_list:
-                prev_title = self._track_title
-                was_media = self._has_media
-                self._all_players = active_list
-                self._primary_player_idx = 0
-                for i, p in enumerate(active_list):
-                    if p["service"] == self._selected_service:
-                        self._primary_player_idx = i
-                        break
-                self._apply_selected_player()
-
-                track_changed = (self._track_title != prev_title) or (not was_media)
-                if track_changed and self._is_playing and self._mode not in ("slider", "notification", "control_center"):
-                    self._mode = "media_expanded"
-                    self._collapse_timer.start(self._cfg["media_collapse_ms"])
-                    self.stateChanged.emit()
-                elif self._mode == "idle":
-                    self._mode = "media_compact"
-                    self.stateChanged.emit()
-            else:
-                if self._has_media:
-                    self._all_players = []
-                    self._has_media = False
-                    self._is_playing = False
-                    self._active_service = ""
-                    self._raw_art_url = ""
-                    self._update_secondary_bubble_info()
-                    self.mediaChanged.emit()
-                    if self._mode in ("media_compact", "media_expanded"):
-                        self._mode = self._resting_mode()
-                        self.stateChanged.emit()
-        except Exception:
-            pass
-
-    def _handle_vol_event(self, pct: int, muted: bool):
-        self._vol_pct = pct
-        self._vol_muted = muted
-        self.systemChanged.emit()
-        if self._ignoring_vol_watch or self._mode == "control_center":
-            return
-        if not self._cfg.get("show_osd", True):
-            return
-        self._slider_icon = "mute" if (muted or pct == 0) else ("volume-low" if pct < 50 else "volume")
-        self._slider_pct = 0 if muted else min(100, max(0, pct))
-        self._slider_text = self._tr.get("silent", "Sessiz") if muted else f"{pct}%"
-        self._mode = "slider"
-        self.stateChanged.emit()
-        self._collapse_timer.start(max(600, int(self._cfg["slider_timeout_ms"])))
-
-    def _handle_bri_event(self, pct: int):
-        self._bri_pct = pct
-        self.systemChanged.emit()
-        if self._ignoring_bri_watch or self._mode == "control_center":
-            return
-        if not self._cfg.get("show_osd", True):
-            return
-        self._slider_icon = "brightness"
-        self._slider_pct = min(100, max(0, pct))
-        self._slider_text = f"{pct}%"
-        self._mode = "slider"
-        self.stateChanged.emit()
-        self._collapse_timer.start(max(600, int(self._cfg["slider_timeout_ms"])))
-
-    def _handle_notif_event(
-        self,
-        dbus_id: int,
-        app_name: str,
-        app_icon: str,
-        title: str,
-        body: str,
-        actions: list,
-        desktop_entry: str,
-        has_default: bool,
-    ):
-        if self._dnd_on:
-            return
-        clean_title = title.strip() or app_name.strip() or self._tr.get("notif_default", "Bildirim")
-        rule = self._get_app_notif_rule(desktop_entry, app_name, clean_title)
-        if rule == "blocked":
-            return
-        clean_body = re.sub(r"<[^>]+>", "", body).strip()
-        if not clean_body and app_name.strip() and app_name.strip().lower() != clean_title.lower():
-            clean_body = app_name.strip()
-        icon_hint = app_icon or desktop_entry or app_name
-        icon_url = resolve_icon_to_url(icon_hint, desktop_entry or app_name, app_name)
-        clean_icon = icon_url if icon_url and "application-x-executable" not in icon_url else ""
-        clean_actions = list(actions or [])[:3]
-        self._record_notification(
-            clean_title,
-            clean_body,
-            clean_icon,
-            dbus_id=dbus_id,
-            actions=clean_actions,
-            desktop_entry=desktop_entry,
-            app_name=app_name,
-            has_default=has_default,
-        )
-        if self._mode == "control_center" or rule == "silent":
-            return
-        self._notif_title = clean_title
-        self._notif_body = clean_body
-        self._notif_icon_url = clean_icon
-        self._notif_dbus_id = int(dbus_id)
-        self._notif_actions = clean_actions
-        self._notif_desktop_entry = desktop_entry
-        self._notif_app_name = app_name
-        self._notif_has_default = bool(has_default)
-        self._mode = "notification"
-        self._update_secondary_bubble_info()
-        self.mediaChanged.emit()
-        self.stateChanged.emit()
-        self._collapse_timer.start(max(1000, int(self._cfg["notification_timeout_ms"])))
-
-    def _handle_ipc_event(self, kind: str, arg1: str, arg2: str):
-        if kind == "toggle":
-            self._collapse_timer.stop()
-            if self._mode == "hidden":
-                self._mode = "idle"
-            else:
-                self._mode = "hidden"
-            self.stateChanged.emit()
-        elif kind == "volume":
-            pct = int(arg1) if arg1.isdigit() else 75
-            self._slider_icon = "mute" if pct == 0 else ("volume-low" if pct < 50 else "volume")
-            self._slider_pct = min(100, max(0, pct))
-            self._slider_text = f"{pct}%"
-            self._mode = "slider"
-            self.stateChanged.emit()
-            self._collapse_timer.start(max(600, int(self._cfg["slider_timeout_ms"])))
-        elif kind == "brightness":
-            pct = int(arg1) if arg1.isdigit() else 80
-            self._slider_icon = "brightness"
-            self._slider_pct = min(100, max(0, pct))
-            self._slider_text = f"{pct}%"
-            self._mode = "slider"
-            self.stateChanged.emit()
-            self._collapse_timer.start(max(600, int(self._cfg["slider_timeout_ms"])))
-        elif kind == "battery":
-            pct = int(arg1) if arg1.isdigit() else 90
-            charging = arg2.lower() == "charging"
-            self._slider_icon = "charging" if charging else "battery"
-            self._slider_pct = min(100, max(0, pct))
-            self._slider_text = f"{pct}%"
-            self._mode = "slider"
-            self.stateChanged.emit()
-            self._collapse_timer.start(max(600, int(self._cfg["slider_timeout_ms"])))
-        elif kind == "notify":
-            self._record_notification(arg1, arg2, "")
-            self._notif_title = arg1
-            self._notif_body = arg2
-            self._notif_icon_url = ""
-            self._notif_dbus_id = 0
-            self._notif_actions = []
-            self._notif_desktop_entry = ""
-            self._notif_app_name = arg1
-            self._notif_has_default = False
-            self._mode = "notification"
-            self.stateChanged.emit()
-            self._collapse_timer.start(max(1000, int(self._cfg["notification_timeout_ms"])))
-
-    def _build_header_status_text(self) -> str:
-        parts = []
-        if self._cfg.get("show_battery", True):
-            parts.append(f"{self._bat_pct}%")
-        if self._cfg.get("show_cpu", True):
-            parts.append(f"CPU {self._cpu_pct}%")
-        if self._cfg.get("show_ram", True):
-            parts.append(f"RAM {self._ram_pct}%")
-        return "   •   ".join(parts) if parts else "DynaIS"
-
-    mode = Property(str, lambda self: self._mode, notify=stateChanged)
-    ccSubMenu = Property(str, lambda self: self._cc_sub_menu, notify=stateChanged)
-    wifiPasswordSsid = Property(str, lambda self: self._wifi_password_ssid, notify=wifiListChanged)
-    wifiNetworks = Property("QVariantList", lambda self: list(self._wifi_Networks), notify=wifiListChanged)
-    btDevices = Property("QVariantList", _filtered_bt_devices, notify=btListChanged)
-    btHideUnnamed = Property(bool, lambda self: bool(self._cfg.get("bt_hide_unnamed", False)), notify=configChanged)
-    wifiScanning = Property(bool, lambda self: self._wifi_scanning, notify=wifiListChanged)
-    btScanning = Property(bool, lambda self: self._bt_scanning, notify=btListChanged)
-
-    fullscreenHidden = Property(
-        bool,
-        lambda self: bool(self._fullscreen_active and self._cfg.get("hide_in_fullscreen", True)),
-        notify=stateChanged,
-    )
-    cursorPeek = Property(bool, lambda self: bool(self._cursor_peek), notify=stateChanged)
-    fsCursorX = Property(float, lambda self: float(self._fs_cursor_x), notify=fsCursorChanged)
-    fsCursorY = Property(float, lambda self: float(self._fs_cursor_y), notify=fsCursorChanged)
-    fsCursorVisible = Property(bool, lambda self: bool(self._fs_cursor_visible), notify=fsCursorChanged)
-    searchQuery = Property(str, lambda self: self._search_query, notify=searchChanged)
-    searchResults = Property("QVariantList", lambda self: list(self._search_results), notify=searchChanged)
-    searchWidth = Property(int, lambda self: max(140, int(self._cfg.get("search_width", 260))), notify=configChanged)
-    sliderIcon = Property(str, lambda self: self._slider_icon, notify=stateChanged)
-    sliderPct = Property(int, lambda self: self._slider_pct, notify=stateChanged)
-    sliderText = Property(str, lambda self: self._slider_text, notify=stateChanged)
-    notifTitle = Property(str, lambda self: self._notif_title, notify=stateChanged)
-    notifBody = Property(str, lambda self: self._notif_body, notify=stateChanged)
-    notifIconUrl = Property(str, lambda self: self._notif_icon_url, notify=stateChanged)
-    notifDbusId = Property(int, lambda self: int(self._notif_dbus_id), notify=stateChanged)
-    notifActions = Property("QVariantList", lambda self: list(self._notif_actions), notify=stateChanged)
-    notifClickActivate = Property(bool, lambda self: bool(self._cfg.get("notif_click_activate", True)), notify=configChanged)
-
-    hasMedia = Property(bool, lambda self: self._has_media, notify=mediaChanged)
-    isPlaying = Property(bool, lambda self: self._is_playing, notify=mediaChanged)
-    trackTitle = Property(str, lambda self: self._track_title, notify=mediaChanged)
-    trackArtist = Property(str, lambda self: self._track_artist, notify=mediaChanged)
-    trackArt = Property(str, lambda self: self._track_art, notify=mediaChanged)
-    playerIconUrl = Property(str, lambda self: self._player_icon_url, notify=mediaChanged)
-    coverColor1 = Property(str, lambda self: self._cover_color1, notify=mediaChanged)
-    coverColor2 = Property(str, lambda self: self._cover_color2, notify=mediaChanged)
-    trackPosSec = Property(int, lambda self: int(self._track_pos_sec), notify=mediaChanged)
-    trackLenSec = Property(int, lambda self: int(self._track_len_sec), notify=mediaChanged)
-    trackPosText = Property(str, lambda self: f"{int(self._track_pos_sec) // 60:02d}:{int(self._track_pos_sec) % 60:02d}", notify=mediaChanged)
-    trackLenText = Property(str, lambda self: f"{int(self._track_len_sec) // 60:02d}:{int(self._track_len_sec) % 60:02d}", notify=mediaChanged)
-    trackProgressRatio = Property(
-        float,
-        lambda self: (float(self._track_pos_sec) / float(self._track_len_sec)) if self._track_len_sec > 0 else 0.0,
-        notify=mediaChanged,
-    )
-
-    # Multi-Task Split Island Properties
-    primaryTaskKind = Property(
-        str,
-        lambda self: "clock" if self._primary_task_key == "clock" else "media",
-        notify=mediaChanged,
-    )
-    secondaryTasks = Property("QVariantList", lambda self: list(self._secondary_tasks), notify=mediaChanged)
-    expandedShowClock = Property(bool, lambda self: bool(self._expanded_show_clock), notify=mediaChanged)
-    expandedBackTasks = Property("QVariantList", lambda self: list(self._expanded_back_tasks), notify=mediaChanged)
-    todayDateStr = Property(str, _build_today_date_str, notify=systemChanged)
-    secondaryIconUrl = Property(str, lambda self: self._secondary_icon_url, notify=mediaChanged)
-    secondaryIsClock = Property(bool, lambda self: self._secondary_is_clock, notify=mediaChanged)
-
-    volPct = Property(int, lambda self: self._vol_pct, notify=systemChanged)
-    volMuted = Property(bool, lambda self: self._vol_muted, notify=systemChanged)
-    briPct = Property(int, lambda self: self._bri_pct, notify=systemChanged)
-    wifiOn = Property(bool, lambda self: self._wifi_on, notify=systemChanged)
-    btOn = Property(bool, lambda self: self._bt_on, notify=systemChanged)
-    darkTheme = Property(bool, lambda self: self._dark_theme, notify=systemChanged)
-    hotspotOn = Property(bool, lambda self: self._hotspot_on, notify=systemChanged)
-    nightLightOn = Property(bool, lambda self: self._nightlight_on, notify=systemChanged)
-    airplaneOn = Property(bool, lambda self: self._airplane_on, notify=systemChanged)
-    dndOn = Property(bool, lambda self: self._dnd_on, notify=systemChanged)
-    batPct = Property(int, lambda self: self._bat_pct, notify=systemChanged)
-    batCharging = Property(bool, lambda self: self._bat_charging, notify=systemChanged)
-    cpuPct = Property(int, lambda self: self._cpu_pct, notify=systemChanged)
-    ramPct = Property(int, lambda self: self._ram_pct, notify=systemChanged)
-    showBattery = Property(bool, lambda self: bool(self._cfg.get("show_battery", True)), notify=configChanged)
-    hasSystemStats = Property(
-        bool,
-        lambda self: bool(self._cfg.get("show_battery", True) or self._cfg.get("show_cpu", True) or self._cfg.get("show_ram", True)),
-        notify=configChanged,
-    )
-    headerStatusText = Property(str, _build_header_status_text, notify=systemChanged)
-    compactStatusText = Property(str, lambda self: self._build_header_status_text().replace("   •   ", "  ·  "), notify=systemChanged)
-
-    shortcuts = Property("QVariantList", lambda self: list(self._shortcuts), notify=shortcutsChanged)
-    taskList = Property("QVariantList", lambda self: list(self._task_list), notify=taskListChanged)
-    taskSort = Property(str, lambda self: self._task_sort, notify=taskListChanged)
-    netTotalText = Property(str, lambda self: self._net_total_text, notify=taskListChanged)
-    powerButtons = Property("QVariantList", _enabled_power_buttons, notify=configChanged)
-    powerCompact = Property(bool, lambda self: bool(self._cfg.get("power_compact", False)), notify=configChanged)
-    notifHistory = Property("QVariantList", lambda self: list(self._notif_history), notify=notifHistoryChanged)
-    mutedNotifApps = Property("QVariantList", _build_muted_notif_apps, notify=notifHistoryChanged)
-    calMonthTitle = Property(str, _build_cal_month_title, notify=calendarChanged)
-    calWeekdayHeaders = Property("QVariantList", _cal_weekday_headers, notify=configChanged)
-    calDays = Property("QVariantList", _build_cal_days, notify=calendarChanged)
-    calSelectedDateText = Property(str, _build_cal_selected_date_text, notify=calendarChanged)
-    calSelectedEvents = Property("QVariantList", _build_cal_selected_events, notify=calendarChanged)
-    ccTabOrder = Property("QVariantList", lambda self: list(self._cc_layout.get("tab_order", ["calendar", "tasks", "controls", "apps", "notifications"])), notify=ccLayoutChanged)
-    ccControlsTiles = Property("QVariantList", lambda self: list(self._cc_layout.get("controls_tiles", ["wifi", "bluetooth", "mute", "theme"])), notify=ccLayoutChanged)
-    ccAppsTiles = Property("QVariantList", lambda self: list(self._cc_layout.get("apps_tiles", ["hotspot", "nightlight", "airplane", "dnd"])), notify=ccLayoutChanged)
-    ccControlsTileStyle = Property(str, lambda self: str(self._cc_layout.get("controls_tile_style", "normal")), notify=ccLayoutChanged)
-    ccAppsTileStyle = Property(str, lambda self: str(self._cc_layout.get("apps_tile_style", "normal")), notify=ccLayoutChanged)
-    ccControlsSections = Property("QVariantList", _build_cc_controls_sections, notify=ccLayoutChanged)
-    ccAppsSections = Property("QVariantList", _build_cc_apps_sections, notify=ccLayoutChanged)
-    ccShortcutSize = Property(str, lambda self: str(self._cc_layout.get("shortcut_size", "normal")), notify=ccLayoutChanged)
-    defaultCcTab = Property(str, lambda self: str(self._cfg.get("default_cc_tab", "controls")), notify=configChanged)
-    showShortcutLabels = Property(bool, lambda self: bool(self._cfg.get("show_shortcut_labels", True)), notify=configChanged)
-    clock24h = Property(bool, lambda self: bool(self._cfg.get("clock_24h", True)), notify=configChanged)
-    clockFontUrl = Property(str, lambda self: self._clock_font_url, notify=configChanged)
-    clockFontFamily = Property(str, lambda self: self._clock_font_family, notify=configChanged)
-    tr = Property("QVariantMap", lambda self: self._tr, notify=configChanged)
-
-    marginTop = Property(int, lambda self: int(self._cfg["margin_top"]), notify=configChanged)
-    idleWidth = Property(int, lambda self: int(self._cfg["idle_width"]), notify=configChanged)
-    idleHeight = Property(int, lambda self: int(self._cfg["idle_height"]), notify=configChanged)
-    scaleFactor = Property(float, lambda self: float(self._cfg["scale_pct"]) / 100.0, notify=configChanged)
-    animDuration = Property(int, lambda self: max(60, int(self._cfg.get("anim_duration_ms", 220))), notify=configChanged)
-    mediaEffect = Property(str, lambda self: str(self._cfg.get("media_effect", "prism")), notify=configChanged)
-    hoverExpand = Property(bool, lambda self: bool(self._cfg.get("hover_expand", True)), notify=configChanged)
-    mediaCcClickMode = Property(str, lambda self: str(self._cfg.get("media_cc_click_mode", "double")), notify=configChanged)
-    bgColor = Property(str, lambda self: str(self._cfg["bg_color"]), notify=configChanged)
-    bgOpacity = Property(float, lambda self: float(self._cfg["bg_opacity"]), notify=configChanged)
-    accentColor = Property(str, lambda self: str(self._cfg["accent_color"]), notify=configChanged)
-    textColor = Property(str, lambda self: str(self._cfg["text_color"]), notify=configChanged)
-    fontSize = Property(int, lambda self: int(self._cfg["font_size"]), notify=configChanged)
-    reduceMotion = Property(bool, lambda self: bool(self._cfg["reduce_motion"]), notify=configChanged)
-
-
-def start_ipc_server(bridge: DynaisBridge):
-    def run():
-        if SOCKET_PATH.exists():
-            try:
-                SOCKET_PATH.unlink()
-            except OSError:
-                pass
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            old_umask = os.umask(0o077)
-            try:
-                srv.bind(str(SOCKET_PATH))
-            finally:
-                os.umask(old_umask)
-            os.chmod(SOCKET_PATH, 0o600)
-            srv.listen(5)
-        except Exception:
-            return
-        my_uid = os.getuid()
-        while True:
-            try:
-                conn, _ = srv.accept()
-                with conn:
-                    conn.settimeout(1.5)
-                    try:
-                        creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-                        _, peer_uid, _ = struct.unpack("3i", creds)
-                        if peer_uid != my_uid:
-                            continue
-                    except Exception:
-                        pass
-                    data = conn.recv(2048).decode("utf-8", errors="replace").strip()
-                    for line in data.splitlines():
-                        parts = line.strip().split("\t")
-                        cmd = parts[0].upper() if parts else ""
-                        if cmd == "PING":
-                            conn.sendall(b"PONG\n")
-                        elif cmd == "TOGGLE":
-                            bridge._ipcEvent.emit("toggle", "", "")
-                            conn.sendall(b"OK\n")
-                        elif cmd == "VOLUME" and len(parts) >= 2:
-                            bridge._ipcEvent.emit("volume", parts[1], "")
-                            conn.sendall(b"OK\n")
-                        elif cmd == "BRIGHTNESS" and len(parts) >= 2:
-                            bridge._ipcEvent.emit("brightness", parts[1], "")
-                            conn.sendall(b"OK\n")
-                        elif cmd == "BATTERY" and len(parts) >= 3:
-                            bridge._ipcEvent.emit("battery", parts[1], parts[2])
-                            conn.sendall(b"OK\n")
-                        elif cmd == "NOTIFY" and len(parts) >= 3:
-                            bridge._ipcEvent.emit("notify", parts[1], parts[2])
-                            conn.sendall(b"OK\n")
-                        else:
-                            sp = line.strip().split(" ", 2)
-                            scmd = sp[0].upper() if sp else ""
-                            if scmd == "VOLUME" and len(sp) >= 2:
-                                bridge._ipcEvent.emit("volume", sp[1], "")
-                                conn.sendall(b"OK\n")
-                            elif scmd == "BRIGHTNESS" and len(sp) >= 2:
-                                bridge._ipcEvent.emit("brightness", sp[1], "")
-                                conn.sendall(b"OK\n")
-                            elif scmd == "BATTERY" and len(sp) >= 3:
-                                bridge._ipcEvent.emit("battery", sp[1], sp[2])
-                                conn.sendall(b"OK\n")
-                            elif scmd == "NOTIFY" and len(sp) >= 3:
-                                bridge._ipcEvent.emit("notify", sp[1], sp[2])
-                                conn.sendall(b"OK\n")
-                            else:
-                                conn.sendall(b"OK\n")
-            except Exception:
-                continue
-
-    t = threading.Thread(target=run, daemon=True)
-    t.start()
-
-
-def start_volume_watcher(bridge: DynaisBridge):
-    def run():
-        last_val = get_wpctl_vol()
-        try:
-            proc = subprocess.Popen(
-                ["pactl", "subscribe"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            for line in proc.stdout:
-                if "'change'" in line and ("sink" in line or "server" in line):
-                    cur = get_wpctl_vol()
-                    if cur is not None and cur != last_val:
-                        last_val = cur
-                        bridge._volEvent.emit(cur[0], cur[1])
-        except Exception:
-            pass
-
-    t = threading.Thread(target=run, daemon=True)
-    t.start()
-
-
-def start_brightness_watcher(bridge: DynaisBridge):
-    def run():
-        try:
-            proc = subprocess.Popen(
-                [
-                    "gdbus",
-                    "monitor",
-                    "--session",
-                    "--dest",
-                    "org.kde.Solid.PowerManagement",
-                    "--object-path",
-                    "/org/kde/Solid/PowerManagement/Actions/BrightnessControl",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            for line in proc.stdout:
-                if "brightnessChanged" in line:
-                    m = re.search(r"\((\d+),?\)", line)
-                    if m:
-                        raw_val = int(m.group(1))
-                        max_b = max(1, bridge._bri_max)
-                        pct = int(round((raw_val / max_b) * 100))
-                        bridge._briEvent.emit(min(100, max(0, pct)))
-        except Exception:
-            pass
-
-    t = threading.Thread(target=run, daemon=True)
-    t.start()
-
-
-def start_notification_watcher(bridge: DynaisBridge):
-    """Intercepts notifications with full actions, desktop-entry hints, and KDE NotificationWatcher IDs."""
-
-    def suppress_native_popups() -> bool:
-        has_kde_watcher = False
-        try:
-            import dbus
-
-            bus = dbus.SessionBus()
-            obj = bus.get_object("org.freedesktop.Notifications", "/org/freedesktop/Notifications")
-            notif = dbus.Interface(obj, "org.freedesktop.Notifications")
-            bridge._suppress_bus = bus
-            bridge._suppress_cookie = int(
-                notif.Inhibit("dynais", "DynaIS bildirimleri gosteriyor", dbus.Dictionary({}, signature="sv"))
-            )
-            try:
-                nm = dbus.Interface(obj, "org.kde.NotificationManager")
-                nm.RegisterWatcher()
-                has_kde_watcher = True
-            except Exception:
-                pass
-        except Exception:
-            pass
-        return has_kde_watcher
-
-    def run():
-        has_kde_watcher = suppress_native_popups()
-        match_expr = (
-            "type='method_call',interface='org.kde.NotificationWatcher',member='Notify'"
-            if has_kde_watcher
-            else "type='method_call',interface='org.freedesktop.Notifications',member='Notify'"
-        )
-        try:
-            proc = subprocess.Popen(
-                ["dbus-monitor", "--session", match_expr],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            in_notify = False
-            top_uints = []
-            str_args = []
-            collecting_str = False
-            cur_str = []
-            array_idx = 0
-            raw_actions = []
-            desktop_entry = ""
-            awaiting_de_val = False
-
-            def flush_notify():
-                if len(str_args) >= 4:
-                    app_name, app_icon, summary, body = str_args[0], str_args[1], str_args[2], str_args[3]
-                    if app_name.lower() != "dynais":
-                        dbus_id = int(top_uints[0]) if (has_kde_watcher and top_uints) else 0
-                        actions_list = []
-                        has_default = False
-                        for i in range(0, len(raw_actions) - 1, 2):
-                            k = raw_actions[i]
-                            lbl = raw_actions[i + 1].strip()
-                            if k == "default":
-                                has_default = True
-                            elif k and lbl:
-                                actions_list.append({"key": k, "label": lbl})
-                        bridge._notifEvent.emit(
-                            dbus_id,
-                            app_name,
-                            app_icon,
-                            summary,
-                            body,
-                            actions_list,
-                            desktop_entry,
-                            has_default,
-                        )
-
-            for raw_line in proc.stdout:
-                line = raw_line.rstrip("\n")
-                if line.startswith("method call ") and "member=Notify" in line:
-                    if in_notify:
-                        flush_notify()
-                    in_notify = True
-                    top_uints = []
-                    str_args = []
-                    collecting_str = False
-                    cur_str = []
-                    array_idx = 0
-                    raw_actions = []
-                    desktop_entry = ""
-                    awaiting_de_val = False
-                    continue
-
-                if not in_notify:
-                    continue
-
-                if line and not line.startswith(" "):
-                    flush_notify()
-                    in_notify = False
-                    collecting_str = False
-                    continue
-
-                if collecting_str:
-                    if line.endswith('"') and not line.endswith('\\"'):
-                        cur_str.append(line[:-1])
-                        str_args.append("\n".join(cur_str))
-                        collecting_str = False
-                        cur_str = []
-                    else:
-                        cur_str.append(line)
-                    continue
-
-                if array_idx == 0:
-                    if line.startswith("   uint32 "):
-                        try:
-                            top_uints.append(int(line.split()[1]))
-                        except Exception:
-                            pass
-                    elif line.startswith('   string "'):
-                        rest = line[len('   string "'):]
-                        if rest.endswith('"') and not rest.endswith('\\"'):
-                            str_args.append(rest[:-1].replace('\\"', '"'))
-                        else:
-                            collecting_str = True
-                            cur_str = [rest]
-                    elif line.startswith("   array ["):
-                        array_idx = 1
-                elif array_idx == 1:
-                    if line.startswith('      string "') and line.endswith('"'):
-                        val = line[len('      string "'):-1].replace('\\"', '"')
-                        raw_actions.append(val)
-                    elif line.startswith("   array ["):
-                        array_idx = 2
-                    elif line.startswith("   int32 "):
-                        flush_notify()
-                        in_notify = False
-                elif array_idx == 2:
-                    if line.strip() == 'string "desktop-entry"':
-                        awaiting_de_val = True
-                    elif awaiting_de_val and 'string "' in line:
-                        m = re.search(r'string "(.*)"', line)
-                        if m:
-                            desktop_entry = m.group(1)
-                        awaiting_de_val = False
-                    elif line.startswith("   int32 "):
-                        flush_notify()
-                        in_notify = False
-        except Exception:
-            pass
-
-    t = threading.Thread(target=run, daemon=True)
-    t.start()
-
-
-QML_SOURCE = """
 import QtQuick
 import QtQuick.Window
-import QtQuick.Effects
 import org.kde.layershell 1.0 as LayerShell
 
 Window {
     id: root
-    width: 680
-    height: 640
+    width: Math.max(520, Math.ceil(420 * root.s))
+    height: Math.max(540, Math.ceil(480 * root.s))
     visible: true
     color: "transparent"
-    flags: Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
+    flags: Qt.FramelessWindowHint
 
     LayerShell.Window.anchors: LayerShell.Window.AnchorTop
     LayerShell.Window.layer: LayerShell.Window.LayerOverlay
     LayerShell.Window.exclusionZone: -1
     LayerShell.Window.keyboardInteractivity: root.fsHidden
-        ? ((Bridge.wifiPasswordSsid !== "" || root.mode === "control_center") ? LayerShell.Window.KeyboardInteractivityOnDemand : LayerShell.Window.KeyboardInteractivityNone)
-        : ((root.isHovered || root.isSearching || Bridge.wifiPasswordSsid !== "" || root.mode === "control_center") ? LayerShell.Window.KeyboardInteractivityExclusive : LayerShell.Window.KeyboardInteractivityNone)
+        ? ((Bridge.wifiPasswordSsid !== "" || root.mode === "control_center" || Bridge.searchForced) ? LayerShell.Window.KeyboardInteractivityOnDemand : LayerShell.Window.KeyboardInteractivityNone)
+        : ((root.isSearching || (root.isHovered && root.mode !== "control_center"))
+            ? LayerShell.Window.KeyboardInteractivityExclusive
+            : (root.mode === "control_center" ? LayerShell.Window.KeyboardInteractivityOnDemand : LayerShell.Window.KeyboardInteractivityNone))
     LayerShell.Window.scope: "dock"
 
     property real s: Bridge.scaleFactor
     property string mode: Bridge.mode
     property string subMenu: Bridge.ccSubMenu
     property bool fsHidden: Bridge.fullscreenHidden
+    property bool cursorPeek: Bridge.cursorPeek
     property bool fsPeek: false
+    onCursorPeekChanged: {
+        if (!cursorPeek && fsHidden && mode !== "control_center") {
+            fsPeek = false;
+        }
+        updateMask();
+    }
     property bool powerMenuOpen: false
     property bool btSettingsOpen: false
     property bool ccEditMode: false
@@ -4281,6 +53,7 @@ Window {
     property string ctxNotifAppName: ""
     property string ctxNotifIconUrl: ""
     property bool notifMutedOpen: false
+    property int selectedDisplayIdx: 0
     property real wheelAccum: 0
     property real ccWheelAccum: 0
     property double lastTaskWheelMs: 0
@@ -4291,20 +64,34 @@ Window {
     property real backStackCascade: 0.0
     property real pillSwitchBounce: 1.0
     property bool isHovered: hoverHandler.hovered || secHoverHandler.hovered || backStackHoverHandler.hovered
-    property bool isSearching: Bridge.searchQuery !== ""
+    property bool isSearching: Bridge.searchQuery !== "" || Bridge.searchForced
     property int searchSelIdx: 0
     property bool isActivePopup: mode === "slider" || mode === "notification" || mode === "media_expanded" || mode === "control_center" || isSearching
-    property bool hasSecondTask: (root.mode === "media_compact" && !hoverHandler.hovered || root.mode === "notification") && Bridge.hasMedia && !root.isSearching
-    property bool showBehindStack: (root.mode === "media_expanded" || (root.mode === "media_compact" && hoverHandler.hovered)) && Bridge.hasMedia && !root.isSearching
+    readonly property bool fsMasked: root.fsHidden && !root.fsPeek && !Bridge.cursorPeek && !root.isActivePopup
+    onFsMaskedChanged: updateMask()
+    readonly property real compactBubbleSz: Math.max(26, Bridge.idleHeight + 2) * root.s
+    property bool hasSecondTask: (root.mode === "media_compact" || root.mode === "notification")
+        && !hoverHandler.hovered
+        && Bridge.hasMedia
+        && Bridge.secondaryTasks.length > 0
+        && !root.isSearching
+        && !root.ccEditMode
+    property bool showBehindStack: (root.mode === "media_expanded" || (root.mode === "media_compact" && hoverHandler.hovered))
+        && Bridge.hasMedia
+        && Bridge.expandedBackTasks.length > 0
+        && !root.isSearching
     readonly property string defaultFontFamily: Qt.application.font.family
 
-    FontLoader {
-        id: customClockFont
-        source: Bridge.clockFontUrl
+    Loader {
+        id: customClockFontLoader
+        active: Bridge.clockFontUrl !== ""
+        sourceComponent: FontLoader {
+            source: Bridge.clockFontUrl
+        }
     }
 
-    property string activeClockFont: (Bridge.clockFontUrl !== "" && customClockFont.status === FontLoader.Ready)
-        ? customClockFont.name
+    property string activeClockFont: (Bridge.clockFontUrl !== "" && customClockFontLoader.item && customClockFontLoader.item.status === FontLoader.Ready)
+        ? customClockFontLoader.item.name
         : Bridge.clockFontFamily
 
     function tabIndexOf(tabId) {
@@ -4419,12 +206,67 @@ Window {
         easing.overshoot: 0.8
     }
 
+    property real dndGlowAlpha: 0.0
+    property real dndGlowProg: 0.0
+    property int dndGlowTotalMs: Math.max(500, Math.min(6000, Bridge.dndGlowSpeedMs || 2100))
+    readonly property string effectiveGlowFx: {
+        var fx = Bridge.dndGlowEffect;
+        if (root.mode === "control_center") {
+            if (fx === "breathe_inner") return "breathe_edge";
+            if (fx === "shimmer_inner") return "shimmer_edge";
+        }
+        return fx;
+    }
+
+    ParallelAnimation {
+        id: dndGlowAnim
+        NumberAnimation {
+            target: root
+            property: "dndGlowProg"
+            from: 0.0
+            to: 1.0
+            duration: root.dndGlowTotalMs
+            easing.type: Easing.InOutSine
+        }
+        SequentialAnimation {
+            NumberAnimation { target: root; property: "dndGlowAlpha"; from: 0.0; to: 1.0; duration: Math.round(root.dndGlowTotalMs * 0.16); easing.type: Easing.OutCubic }
+            NumberAnimation { target: root; property: "dndGlowAlpha"; to: 0.88; duration: Math.round(root.dndGlowTotalMs * 0.56); easing.type: Easing.InOutSine }
+            NumberAnimation { target: root; property: "dndGlowAlpha"; to: 0.0; duration: Math.round(root.dndGlowTotalMs * 0.28); easing.type: Easing.InCubic }
+        }
+    }
+
     Connections {
         target: Bridge
         function onTaskSwitched(dir) {
             if (Bridge.reduceMotion) return;
             root.taskSwitchDir = dir >= 0 ? 1 : -1;
             taskSwitchAnim.restart();
+        }
+        function onDndGlowTriggered() {
+            if (Bridge.dndGlowEffect === "none") return;
+            dndGlowAnim.restart();
+        }
+        function onOpenTabRequested(tabId) {
+            if (tabId && tabId !== "") {
+                root.ccPage = root.tabIndexOf(tabId);
+            }
+        }
+        function onStateChanged() {
+            if (root.mode !== "control_center" && Bridge.searchForced) {
+                Bridge.requestWindowActivate();
+                islandSearchInput.forceActiveFocus();
+                islandSearchInput.cursorPosition = islandSearchInput.text.length;
+            }
+        }
+        function onSearchChanged() {
+            if (islandSearchInput.text !== Bridge.searchQuery) {
+                islandSearchInput.text = Bridge.searchQuery;
+                islandSearchInput.cursorPosition = islandSearchInput.text.length;
+            }
+            if (root.mode !== "control_center" && Bridge.searchForced) {
+                Bridge.requestWindowActivate();
+                islandSearchInput.forceActiveFocus();
+            }
         }
     }
 
@@ -4504,9 +346,7 @@ Window {
         }
         var horiz = Math.abs(dx) > Math.abs(dy) || Boolean(event.modifiers & Qt.ShiftModifier);
         var maxScroll = Math.max(0, listView.contentHeight - listView.height);
-        var canUp = maxScroll > 1 && listView.contentY > 0.5;
-        var canDown = maxScroll > 1 && listView.contentY < (maxScroll - 0.5);
-        if (root.wheelPagingActive || horiz || (dy > 0 && !canUp) || (dy < 0 && !canDown)) {
+        if (horiz) {
             if (ph !== 4) {
                 root.switchPageByWheel(event);
             }
@@ -4525,6 +365,14 @@ Window {
             event.accepted = false;
             return;
         }
+        if (root.mode === "control_center" && (root.activeTabId === "tasks" || root.activeTabId === "notifications")) {
+            var adx = Math.abs(event.angleDelta ? event.angleDelta.x : 0);
+            var ady = Math.abs(event.angleDelta ? event.angleDelta.y : 0);
+            if (ady >= adx) {
+                event.accepted = false;
+                return;
+            }
+        }
         var d = root.extractWheelDelta(event);
         if (d === 0) {
             event.accepted = true;
@@ -4535,7 +383,7 @@ Window {
             event.accepted = true;
             return;
         }
-        if (Bridge.hasMedia) {
+        if (Bridge.secondaryTasks.length > 0 || Bridge.expandedBackTasks.length > 0) {
             var now = Date.now();
             if ((d > 0 && root.wheelAccum < 0) || (d < 0 && root.wheelAccum > 0)) {
                 root.wheelAccum = 0;
@@ -4568,7 +416,7 @@ Window {
         }
     }
 
-    // Animated Album-Art Background Effect Component (Pure GPU QtQuick items — zero Canvas/CPU overhead!)
+    // Animated Album-Art Background Effect Component (Studio-grade GPU & Canvas visuals synchronized to monitor refresh rate)
     component MediaBgEffect: Item {
         id: mfx
         property string effectKind: Bridge.mediaEffect
@@ -4576,63 +424,111 @@ Window {
         property color col2: Bridge.coverColor2
         property real cornerRadius: height * 0.5
         property bool activeAnim: Bridge.isPlaying && visible && effectKind !== "none" && !Bridge.reduceMotion
-        property real beatPhase: 0.0
 
         anchors.fill: parent
         opacity: Bridge.isPlaying && effectKind !== "none" ? 1.0 : 0.0
         Behavior on opacity { NumberAnimation { duration: 250 } }
 
-        SequentialAnimation on beatPhase {
-            running: mfx.activeAnim && mfx.effectKind === "pulse"
-            loops: Animation.Infinite
-            NumberAnimation { to: 1.0; duration: 260; easing.type: Easing.OutCubic }
-            NumberAnimation { to: 0.0; duration: 640; easing.type: Easing.InOutQuad }
+        function repaintActive() {
+            if (prismCanvas.visible) prismCanvas.requestPaint();
+            if (rippleCanvas.visible) rippleCanvas.requestPaint();
+            if (starCanvas.visible) starCanvas.requestPaint();
+            if (pulseCanvas.visible) pulseCanvas.requestPaint();
+            if (waveCanvas.visible) waveCanvas.requestPaint();
+            if (bokehCanvas.visible) bokehCanvas.requestPaint();
+            if (neonCanvas.visible) neonCanvas.requestPaint();
         }
+        onCol1Changed: repaintActive()
+        onCol2Changed: repaintActive()
 
-        // 1A. PRISM: Sweeping glass-refraction light sheen across album & accent colors
-        Rectangle {
-            anchors.fill: parent
-            radius: mfx.cornerRadius
-            visible: mfx.effectKind === "prism"
-            gradient: Gradient {
-                orientation: Gradient.Horizontal
-                GradientStop { position: 0.0; color: Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.10) }
-                GradientStop {
-                    position: 0.22
-                    color: Qt.rgba(mfx.col2.r, mfx.col2.g, mfx.col2.b, 0.34)
-                    SequentialAnimation on position {
-                        running: mfx.activeAnim && mfx.effectKind === "prism"
-                        loops: Animation.Infinite
-                        NumberAnimation { from: 0.12; to: 0.82; duration: 2400; easing.type: Easing.InOutSine }
-                        NumberAnimation { from: 0.82; to: 0.12; duration: 2400; easing.type: Easing.InOutSine }
-                    }
+        // 1A. PRISM: Multi-layer Liquid Glass Mesh + Sweeping Anamorphic Refraction Beam
+        Canvas {
+            id: prismCanvas
+            width: visible ? parent.width : 0
+            height: visible ? parent.height : 0
+            visible: mfx.visible && mfx.effectKind === "prism"
+            property real phase: 0.0
+            FrameAnimation {
+                running: mfx.activeAnim && mfx.effectKind === "prism"
+                onTriggered: {
+                    prismCanvas.phase = (prismCanvas.phase + 0.333 * Math.min(0.05, Math.max(0.002, frameTime))) % (Math.PI * 200);
+                    prismCanvas.requestPaint();
                 }
-                GradientStop {
-                    position: 0.50
-                    color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.28)
-                    SequentialAnimation on position {
-                        running: mfx.activeAnim && mfx.effectKind === "prism"
-                        loops: Animation.Infinite
-                        NumberAnimation { from: 0.28; to: 0.92; duration: 2400; easing.type: Easing.InOutSine }
-                        NumberAnimation { from: 0.92; to: 0.28; duration: 2400; easing.type: Easing.InOutSine }
-                    }
+            }
+            onWidthChanged: if (visible) requestPaint()
+            onHeightChanged: if (visible) requestPaint()
+            onPaint: {
+                var ctx = getContext("2d");
+                ctx.clearRect(0, 0, width, height);
+                if (width <= 2 || height <= 2) return;
+                var r = Math.min(mfx.cornerRadius, height * 0.5);
+                ctx.save();
+                ctx.beginPath();
+                ctx.roundedRect(0, 0, width, height, r, r);
+                ctx.clip();
+
+                var c1 = mfx.col1;
+                var c2 = mfx.col2;
+                var ac = Bridge.accentColor;
+
+                // Deep base frosted glass tint
+                var bg = ctx.createLinearGradient(0, 0, width, height);
+                bg.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.22));
+                bg.addColorStop(0.5, Qt.rgba(ac.r, ac.g, ac.b, 0.14));
+                bg.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.22));
+                ctx.fillStyle = bg;
+                ctx.fillRect(0, 0, width, height);
+
+                // Orbiting volumetric mesh blobs (3 overlapping soft radial lights)
+                var blobs = [
+                    { cx: width * (0.28 + 0.22 * Math.sin(phase * 0.7)), cy: height * (0.42 + 0.28 * Math.cos(phase * 0.9)), rad: width * 0.42, col: c1, a: 0.42 },
+                    { cx: width * (0.72 + 0.20 * Math.cos(phase * 0.6)), cy: height * (0.58 + 0.26 * Math.sin(phase * 0.8)), rad: width * 0.40, col: c2, a: 0.40 },
+                    { cx: width * (0.50 + 0.30 * Math.sin(phase * 0.45 + 1.5)), cy: height * (0.35 + 0.30 * Math.sin(phase * 1.1)), rad: width * 0.34, col: ac, a: 0.30 }
+                ];
+                for (var i = 0; i < blobs.length; i++) {
+                    var b = blobs[i];
+                    var rg = ctx.createRadialGradient(b.cx, b.cy, 0, b.cx, b.cy, b.rad);
+                    rg.addColorStop(0.0, Qt.rgba(b.col.r, b.col.g, b.col.b, b.a));
+                    rg.addColorStop(0.55, Qt.rgba(b.col.r, b.col.g, b.col.b, b.a * 0.32));
+                    rg.addColorStop(1.0, Qt.rgba(b.col.r, b.col.g, b.col.b, 0.0));
+                    ctx.fillStyle = rg;
+                    ctx.fillRect(0, 0, width, height);
                 }
-                GradientStop { position: 1.0; color: Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.10) }
+
+                // Sweeping diagonal optical prism dispersion sheen
+                var sweep = ((phase * 0.18) % 1.8) - 0.4;
+                var bx0 = width * sweep - height * 0.7;
+                var bx1 = bx0 + width * 0.55;
+                var sheen = ctx.createLinearGradient(bx0, 0, bx1, height);
+                sheen.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.0));
+                sheen.addColorStop(0.32, Qt.rgba(c1.r, c1.g, c1.b, 0.14));
+                sheen.addColorStop(0.48, Qt.rgba(1.0, 1.0, 1.0, 0.24));
+                sheen.addColorStop(0.62, Qt.rgba(c2.r, c2.g, c2.b, 0.18));
+                sheen.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.0));
+                ctx.fillStyle = sheen;
+                ctx.fillRect(0, 0, width, height);
+
+                // Top liquid-glass specular rim highlight
+                var rim = ctx.createLinearGradient(0, 0, 0, height * 0.22);
+                rim.addColorStop(0.0, Qt.rgba(1, 1, 1, 0.16));
+                rim.addColorStop(1.0, Qt.rgba(1, 1, 1, 0.0));
+                ctx.fillStyle = rim;
+                ctx.fillRect(0, 0, width, height * 0.22);
+                ctx.restore();
             }
         }
 
-        // 1B. RIPPLE: Expanding water ripples clipped cleanly to rounded corners
+        // 1B. RIPPLE: Dimensional Sonar Rings with Outer Caustic Halo & Center Impact Bloom
         Canvas {
             id: rippleCanvas
-            anchors.fill: parent
-            visible: mfx.effectKind === "ripple"
+            width: visible ? parent.width : 0
+            height: visible ? parent.height : 0
+            visible: mfx.visible && mfx.effectKind === "ripple"
             property real ripPhase: 0.0
-            Timer {
-                interval: 33
+            FrameAnimation {
                 running: mfx.activeAnim && mfx.effectKind === "ripple"
-                repeat: true
                 onTriggered: {
-                    rippleCanvas.ripPhase = (rippleCanvas.ripPhase + 0.018) % 1.0;
+                    rippleCanvas.ripPhase = (rippleCanvas.ripPhase + 0.455 * Math.min(0.05, Math.max(0.002, frameTime))) % 1.0;
                     rippleCanvas.requestPaint();
                 }
             }
@@ -4641,117 +537,248 @@ Window {
             onPaint: {
                 var ctx = getContext("2d");
                 ctx.clearRect(0, 0, width, height);
-                if (width <= 0 || height <= 0) return;
+                if (width <= 2 || height <= 2) return;
+                var r = Math.min(mfx.cornerRadius, height * 0.5);
                 ctx.save();
                 ctx.beginPath();
-                ctx.roundedRect(0, 0, width, height, mfx.cornerRadius, mfx.cornerRadius);
+                ctx.roundedRect(0, 0, width, height, r, r);
                 ctx.clip();
-
-                ctx.fillStyle = Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.12);
-                ctx.fillRect(0, 0, width, height);
 
                 var cx = width * 0.5;
                 var cy = height * 0.5;
-                for (var i = 0; i < 3; i++) {
-                    var p = (ripPhase + i / 3.0) % 1.0;
-                    var rx = width * (0.12 + 0.48 * p);
-                    var ry = height * (0.15 + 0.55 * p);
-                    var col = i % 2 === 0 ? mfx.col1 : mfx.col2;
+                var c1 = mfx.col1;
+                var c2 = mfx.col2;
+
+                var pond = ctx.createRadialGradient(cx, cy, 0, cx, cy, width * 0.6);
+                pond.addColorStop(0.0, Qt.rgba(c2.r, c2.g, c2.b, 0.24));
+                pond.addColorStop(0.65, Qt.rgba(c1.r, c1.g, c1.b, 0.14));
+                pond.addColorStop(1.0, Qt.rgba(c1.r, c1.g, c1.b, 0.06));
+                ctx.fillStyle = pond;
+                ctx.fillRect(0, 0, width, height);
+
+                for (var i = 0; i < 4; i++) {
+                    var p = (ripPhase + i / 4.0) % 1.0;
+                    var ep = 1.0 - Math.pow(1.0 - p, 2);
+                    var rx = width * (0.08 + 0.52 * ep);
+                    var ry = height * (0.10 + 0.58 * ep);
+                    var col = i % 2 === 0 ? c1 : c2;
+                    var fade = Math.pow(1.0 - p, 1.35);
+
+                    // Soft wide water-glow trail
                     ctx.beginPath();
                     ctx.ellipse(cx - rx, cy - ry, rx * 2, ry * 2);
-                    ctx.strokeStyle = Qt.rgba(col.r, col.g, col.b, (1.0 - p) * 0.58);
-                    ctx.lineWidth = 2.0 * root.s;
+                    ctx.strokeStyle = Qt.rgba(col.r, col.g, col.b, fade * 0.24);
+                    ctx.lineWidth = (6.0 - 2.5 * p) * root.s;
+                    ctx.stroke();
+
+                    // Crisp specular water crest
+                    ctx.beginPath();
+                    ctx.ellipse(cx - rx, cy - ry, rx * 2, ry * 2);
+                    ctx.strokeStyle = Qt.rgba(col.r, col.g, col.b, fade * 0.72);
+                    ctx.lineWidth = 1.5 * root.s;
                     ctx.stroke();
                 }
                 ctx.restore();
             }
         }
 
-        // 1C. STARFIELD: Twinkling cosmic stars in album & starlight colors
-        Rectangle {
-            anchors.fill: parent
-            radius: mfx.cornerRadius
-            visible: mfx.effectKind === "starfield"
-            color: Qt.rgba(mfx.col2.r, mfx.col2.g, mfx.col2.b, 0.12)
-        }
-        Repeater {
-            model: mfx.effectKind === "starfield" ? 18 : 0
-            Rectangle {
-                id: starDot
-                required property int index
-                property var sx: [0.08, 0.19, 0.28, 0.37, 0.46, 0.55, 0.64, 0.73, 0.84, 0.13, 0.24, 0.33, 0.49, 0.59, 0.70, 0.79, 0.89, 0.42]
-                property var sy: [0.22, 0.68, 0.34, 0.76, 0.18, 0.62, 0.28, 0.74, 0.40, 0.52, 0.20, 0.64, 0.46, 0.22, 0.58, 0.30, 0.66, 0.80]
-                property real safePadX: Math.max(8, mfx.cornerRadius * 0.32)
-                width: (2.2 + (index % 3) * 1.4) * root.s
-                height: width
-                radius: width * 0.5
-                color: index % 3 === 0 ? "#ffffff" : (index % 3 === 1 ? mfx.col1 : mfx.col2)
-                x: safePadX + Math.max(10, mfx.width - safePadX * 2 - width) * sx[index % 18]
-                y: 5 + Math.max(8, mfx.height - 10 - height) * sy[index % 18]
-                opacity: 0.15
-                SequentialAnimation on opacity {
-                    running: mfx.activeAnim && mfx.effectKind === "starfield"
-                    loops: Animation.Infinite
-                    PauseAnimation { duration: (starDot.index % 6) * 210 }
-                    NumberAnimation { to: 0.92; duration: 650 + (starDot.index % 4) * 190; easing.type: Easing.InOutSine }
-                    NumberAnimation { to: 0.10; duration: 750 + (starDot.index % 5) * 170; easing.type: Easing.InOutSine }
+        // 1C. STARFIELD: Cosmic Nebula Wash, 4-Point Sparkle Flares & Streaking Shooting Stars
+        Canvas {
+            id: starCanvas
+            width: visible ? parent.width : 0
+            height: visible ? parent.height : 0
+            visible: mfx.visible && mfx.effectKind === "starfield"
+            property real phase: 0.0
+            FrameAnimation {
+                running: mfx.activeAnim && mfx.effectKind === "starfield"
+                onTriggered: {
+                    starCanvas.phase = (starCanvas.phase + 0.606 * Math.min(0.05, Math.max(0.002, frameTime))) % (Math.PI * 200);
+                    starCanvas.requestPaint();
                 }
-                SequentialAnimation on scale {
-                    running: mfx.activeAnim && mfx.effectKind === "starfield"
-                    loops: Animation.Infinite
-                    PauseAnimation { duration: (starDot.index % 6) * 210 }
-                    NumberAnimation { to: 1.55; duration: 650 + (starDot.index % 4) * 190; easing.type: Easing.InOutSine }
-                    NumberAnimation { to: 0.75; duration: 750 + (starDot.index % 5) * 170; easing.type: Easing.InOutSine }
+            }
+            onWidthChanged: if (visible) requestPaint()
+            onHeightChanged: if (visible) requestPaint()
+            onPaint: {
+                var ctx = getContext("2d");
+                ctx.clearRect(0, 0, width, height);
+                if (width <= 2 || height <= 2) return;
+                var r = Math.min(mfx.cornerRadius, height * 0.5);
+                ctx.save();
+                ctx.beginPath();
+                ctx.roundedRect(0, 0, width, height, r, r);
+                ctx.clip();
+
+                var c1 = mfx.col1;
+                var c2 = mfx.col2;
+
+                // Subtle dual-tone nebula cloud background
+                var neb1 = ctx.createRadialGradient(width * 0.25, height * 0.35, 0, width * 0.25, height * 0.35, width * 0.5);
+                neb1.addColorStop(0.0, Qt.rgba(c2.r, c2.g, c2.b, 0.26));
+                neb1.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.0));
+                ctx.fillStyle = neb1;
+                ctx.fillRect(0, 0, width, height);
+
+                var neb2 = ctx.createRadialGradient(width * 0.78, height * 0.68, 0, width * 0.78, height * 0.68, width * 0.45);
+                neb2.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.22));
+                neb2.addColorStop(1.0, Qt.rgba(c1.r, c1.g, c1.b, 0.0));
+                ctx.fillStyle = neb2;
+                ctx.fillRect(0, 0, width, height);
+
+                // Parallax drifting star field (28 stars + hero 4-point sparkles)
+                var pad = Math.max(8, r * 0.25);
+                var uw = Math.max(10, width - pad * 2);
+                var uh = Math.max(8, height - 10);
+                for (var i = 0; i < 28; i++) {
+                    var drift = ((i * 0.137 + phase * (0.008 + (i % 3) * 0.004)) % 1.0);
+                    var sx = pad + drift * uw;
+                    var sy = 5 + (((i * 0.381 + 0.17) % 1.0) * uh);
+                    var tw = 0.25 + 0.75 * (0.5 + 0.5 * Math.sin(phase * (1.2 + (i % 5) * 0.35) + i * 1.9));
+                    var scol = (i % 4 === 0) ? Qt.rgba(1, 1, 1, 1) : ((i % 2 === 0) ? c1 : c2);
+                    var rad = (0.9 + (i % 4) * 0.55) * root.s;
+
+                    if (i % 7 === 0) {
+                        // Hero 4-point optical cross flare + halo
+                        var hRad = 6.5 * root.s * tw;
+                        var glow = ctx.createRadialGradient(sx, sy, 0, sx, sy, hRad);
+                        glow.addColorStop(0.0, Qt.rgba(scol.r, scol.g, scol.b, 0.65 * tw));
+                        glow.addColorStop(1.0, Qt.rgba(scol.r, scol.g, scol.b, 0.0));
+                        ctx.fillStyle = glow;
+                        ctx.fillRect(sx - hRad, sy - hRad, hRad * 2, hRad * 2);
+
+                        ctx.strokeStyle = Qt.rgba(1, 1, 1, 0.85 * tw);
+                        ctx.lineWidth = 1.0 * root.s;
+                        var arm = (3.4 + tw * 2.4) * root.s;
+                        ctx.beginPath();
+                        ctx.moveTo(sx - arm, sy); ctx.lineTo(sx + arm, sy);
+                        ctx.moveTo(sx, sy - arm); ctx.lineTo(sx, sy + arm);
+                        ctx.stroke();
+                    } else {
+                        ctx.beginPath();
+                        ctx.arc(sx, sy, rad * (0.7 + 0.35 * tw), 0, Math.PI * 2);
+                        ctx.fillStyle = Qt.rgba(scol.r, scol.g, scol.b, 0.20 + 0.75 * tw);
+                        ctx.fill();
+                    }
                 }
+
+                // 2 staggered diagonal shooting stars
+                for (var m = 0; m < 2; m++) {
+                    var mp = ((phase * 0.22 + m * 0.5) % 1.0);
+                    if (mp < 0.42) {
+                        var t = mp / 0.42;
+                        var x1 = width * (-0.05 + 1.15 * t);
+                        var y1 = height * (0.12 + 0.72 * t + m * 0.14);
+                        var x0 = x1 - 36 * root.s;
+                        var y0 = y1 - 14 * root.s;
+                        var mg = ctx.createLinearGradient(x0, y0, x1, y1);
+                        mg.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.0));
+                        mg.addColorStop(0.7, Qt.rgba(c1.r, c1.g, c1.b, 0.55));
+                        mg.addColorStop(1.0, Qt.rgba(1, 1, 1, 0.95));
+                        ctx.strokeStyle = mg;
+                        ctx.lineWidth = 1.6 * root.s;
+                        ctx.lineCap = "round";
+                        ctx.beginPath();
+                        ctx.moveTo(x0, y0);
+                        ctx.lineTo(x1, y1);
+                        ctx.stroke();
+                    }
+                }
+                ctx.restore();
             }
         }
 
-        // 2. PULSE: Rhythmic beat glow + expanding concentric pill rings
-        Rectangle {
-            anchors.fill: parent
-            radius: mfx.cornerRadius
-            visible: mfx.effectKind === "pulse"
-            gradient: Gradient {
-                orientation: Gradient.Horizontal
-                GradientStop { position: 0.0; color: Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.10 + 0.24 * mfx.beatPhase) }
-                GradientStop { position: 0.5; color: Qt.rgba(mfx.col2.r, mfx.col2.g, mfx.col2.b, 0.16 + 0.34 * mfx.beatPhase) }
-                GradientStop { position: 1.0; color: Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.10 + 0.24 * mfx.beatPhase) }
-            }
-        }
-        Repeater {
-            model: mfx.effectKind === "pulse" ? 2 : 0
-            Rectangle {
-                required property int index
-                property real ringProg: 0.0
-                anchors.centerIn: parent
-                width: mfx.width * (0.45 + 0.53 * ringProg)
-                height: mfx.height * (0.45 + 0.53 * ringProg)
-                radius: Math.min(mfx.cornerRadius, height * 0.5)
-                color: "transparent"
-                border.width: 1.6 * root.s
-                border.color: index === 0 ? mfx.col1 : mfx.col2
-                opacity: (1.0 - ringProg) * 0.55
-                SequentialAnimation on ringProg {
-                    running: mfx.activeAnim && mfx.effectKind === "pulse"
-                    loops: Animation.Infinite
-                    PauseAnimation { duration: index * 450 }
-                    NumberAnimation { from: 0.0; to: 1.0; duration: 900; easing.type: Easing.OutCubic }
+        // 2. PULSE: Double-Thump Bass Shockwave + Dynamic Harmonic Spectrum Silhouette
+        Canvas {
+            id: pulseCanvas
+            width: visible ? parent.width : 0
+            height: visible ? parent.height : 0
+            visible: mfx.visible && mfx.effectKind === "pulse"
+            property real phase: 0.0
+            FrameAnimation {
+                running: mfx.activeAnim && mfx.effectKind === "pulse"
+                onTriggered: {
+                    pulseCanvas.phase = (pulseCanvas.phase + 0.667 * Math.min(0.05, Math.max(0.002, frameTime))) % 1.0;
+                    pulseCanvas.requestPaint();
                 }
+            }
+            onWidthChanged: if (visible) requestPaint()
+            onHeightChanged: if (visible) requestPaint()
+            onPaint: {
+                var ctx = getContext("2d");
+                ctx.clearRect(0, 0, width, height);
+                if (width <= 2 || height <= 2) return;
+                var r = Math.min(mfx.cornerRadius, height * 0.5);
+                ctx.save();
+                ctx.beginPath();
+                ctx.roundedRect(0, 0, width, height, r, r);
+                ctx.clip();
+
+                var c1 = mfx.col1;
+                var c2 = mfx.col2;
+
+                // Rhythmic double-kick envelope
+                var b1 = Math.exp(-Math.pow((phase - 0.14) * 9.5, 2));
+                var b2 = 0.72 * Math.exp(-Math.pow((phase - 0.36) * 11.0, 2));
+                var beat = Math.min(1.0, b1 + b2);
+
+                // Dual volumetric speaker cores
+                var rgL = ctx.createRadialGradient(width * 0.14, height * 0.5, 0, width * 0.14, height * 0.5, width * (0.42 + 0.18 * beat));
+                rgL.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.30 + 0.42 * beat));
+                rgL.addColorStop(1.0, Qt.rgba(c1.r, c1.g, c1.b, 0.0));
+                ctx.fillStyle = rgL;
+                ctx.fillRect(0, 0, width, height);
+
+                var rgR = ctx.createRadialGradient(width * 0.86, height * 0.5, 0, width * 0.86, height * 0.5, width * (0.38 + 0.16 * beat));
+                rgR.addColorStop(0.0, Qt.rgba(c2.r, c2.g, c2.b, 0.26 + 0.38 * beat));
+                rgR.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.0));
+                ctx.fillStyle = rgR;
+                ctx.fillRect(0, 0, width, height);
+
+                // Subtle harmonic equalizer backdrop silhouette along lower edge
+                var barCnt = 16;
+                var bw = (width - 24 * root.s) / barCnt;
+                for (var bi = 0; bi < barCnt; bi++) {
+                    var env = 0.35 + 0.65 * Math.sin(((bi + 0.5) / barCnt) * Math.PI);
+                    var hOsc = 0.35 + 0.65 * Math.abs(Math.sin(phase * Math.PI * 4 + bi * 0.85));
+                    var bh = height * (0.14 + 0.36 * beat * env + 0.18 * hOsc * env);
+                    var bx = 12 * root.s + bi * bw + bw * 0.22;
+                    var bc = (bi % 2 === 0) ? c1 : c2;
+                    ctx.fillStyle = Qt.rgba(bc.r, bc.g, bc.b, 0.16 + 0.18 * beat);
+                    ctx.beginPath();
+                    ctx.roundedRect(bx, height - bh, bw * 0.56, bh + 4, 2 * root.s, 2 * root.s);
+                    ctx.fill();
+                }
+
+                // 2 expanding rounded shockwave rings per cycle
+                for (var k = 0; k < 2; k++) {
+                    var kp = (phase + k * 0.5) % 1.0;
+                    var scale = 0.52 + 0.48 * (1.0 - Math.pow(1.0 - kp, 2));
+                    var rw = width * scale;
+                    var rh = height * scale;
+                    var rx = (width - rw) * 0.5;
+                    var ry = (height - rh) * 0.5;
+                    var rr = Math.min(r, rh * 0.5);
+                    var sc = (k === 0) ? c1 : c2;
+                    ctx.beginPath();
+                    ctx.roundedRect(rx, ry, rw, rh, rr, rr);
+                    ctx.strokeStyle = Qt.rgba(sc.r, sc.g, sc.b, (1.0 - kp) * 0.55);
+                    ctx.lineWidth = (2.6 - kp * 1.4) * root.s;
+                    ctx.stroke();
+                }
+                ctx.restore();
             }
         }
 
         // 3. WAVE: Smooth flowing sine waves clipped cleanly to rounded corners
         Canvas {
             id: waveCanvas
-            anchors.fill: parent
-            visible: mfx.effectKind === "wave"
+            width: visible ? parent.width : 0
+            height: visible ? parent.height : 0
+            visible: mfx.visible && mfx.effectKind === "wave"
             property real phase: 0.0
-            Timer {
-                interval: 33
+            FrameAnimation {
                 running: mfx.activeAnim && mfx.effectKind === "wave"
-                repeat: true
                 onTriggered: {
-                    waveCanvas.phase += 0.11;
+                    waveCanvas.phase += 3.333 * Math.min(0.05, Math.max(0.002, frameTime));
                     waveCanvas.requestPaint();
                 }
             }
@@ -4788,105 +815,163 @@ Window {
             }
         }
 
-        // 4. PARTICLES / ORBS: Theme-colored backdrop + organically scattering album-cover orbs
-        Rectangle {
-            anchors.fill: parent
-            radius: mfx.cornerRadius
-            visible: mfx.effectKind === "particles"
-            color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.16)
-        }
-        Repeater {
-            model: mfx.effectKind === "particles" ? 14 : 0
-            Rectangle {
-                id: orbItem
-                required property int index
-                property var xSeeds: [0.14, 0.78, 0.36, 0.61, 0.22, 0.85, 0.48, 0.30, 0.69, 0.18, 0.54, 0.82, 0.41, 0.64]
-                property var ySeeds: [0.24, 0.68, 0.18, 0.74, 0.56, 0.30, 0.42, 0.76, 0.22, 0.44, 0.66, 0.54, 0.32, 0.60]
-                property var xTargets: [0.34, 0.52, 0.16, 0.81, 0.45, 0.62, 0.28, 0.55, 0.40, 0.38, 0.74, 0.58, 0.19, 0.83]
-                property var yTargets: [0.68, 0.22, 0.62, 0.28, 0.20, 0.72, 0.74, 0.26, 0.64, 0.70, 0.24, 0.18, 0.70, 0.24]
-                property real safePadX: Math.max(8, mfx.cornerRadius * 0.35)
-                property real usableW: Math.max(20, mfx.width - safePadX * 2 - width)
-                property real usableH: Math.max(12, mfx.height - 10 - height)
+        // 4. PARTICLES / ORBS: Photographic Optical Bokeh Depth Spheres on Lissajous Orbits
+        Canvas {
+            id: bokehCanvas
+            width: visible ? parent.width : 0
+            height: visible ? parent.height : 0
+            visible: mfx.visible && mfx.effectKind === "particles"
+            property real phase: 0.0
+            FrameAnimation {
+                running: mfx.activeAnim && mfx.effectKind === "particles"
+                onTriggered: {
+                    bokehCanvas.phase = (bokehCanvas.phase + 0.394 * Math.min(0.05, Math.max(0.002, frameTime))) % (Math.PI * 200);
+                    bokehCanvas.requestPaint();
+                }
+            }
+            onWidthChanged: if (visible) requestPaint()
+            onHeightChanged: if (visible) requestPaint()
+            onPaint: {
+                var ctx = getContext("2d");
+                ctx.clearRect(0, 0, width, height);
+                if (width <= 2 || height <= 2) return;
+                var r = Math.min(mfx.cornerRadius, height * 0.5);
+                ctx.save();
+                ctx.beginPath();
+                ctx.roundedRect(0, 0, width, height, r, r);
+                ctx.clip();
 
-                width: (6 + (index % 4) * 3.5) * root.s
-                height: width
-                radius: width * 0.5
-                color: index % 2 === 0 ? mfx.col1 : mfx.col2
-                x: safePadX + usableW * xSeeds[index % 14]
-                y: 5 + usableH * ySeeds[index % 14]
-                opacity: 0.30
+                var c1 = mfx.col1;
+                var c2 = mfx.col2;
+                var ac = Bridge.accentColor;
 
-                SequentialAnimation on x {
-                    running: mfx.activeAnim && mfx.effectKind === "particles"
-                    loops: Animation.Infinite
-                    NumberAnimation {
-                        to: orbItem.safePadX + orbItem.usableW * orbItem.xTargets[orbItem.index % 14]
-                        duration: 2100 + (orbItem.index % 5) * 470
-                        easing.type: Easing.InOutSine
-                    }
-                    NumberAnimation {
-                        to: orbItem.safePadX + orbItem.usableW * orbItem.xSeeds[orbItem.index % 14]
-                        duration: 2300 + (orbItem.index % 4) * 430
-                        easing.type: Easing.InOutSine
-                    }
+                // Soft atmospheric backdrop wash
+                var wash = ctx.createLinearGradient(0, 0, width, height);
+                wash.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.14));
+                wash.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.16));
+                ctx.fillStyle = wash;
+                ctx.fillRect(0, 0, width, height);
+
+                var orbs = [
+                    { fx: 0.51, fy: 0.72, ax: 0.36, ay: 0.34, sz: 18, spd: 0.55, col: c1, layer: 0 },
+                    { fx: 0.34, fy: 0.43, ax: 0.34, ay: 0.32, sz: 15, spd: 0.65, col: c2, layer: 0 },
+                    { fx: 0.77, fy: 0.61, ax: 0.32, ay: 0.30, sz: 13, spd: 0.70, col: ac, layer: 0 },
+                    { fx: 0.62, fy: 0.38, ax: 0.40, ay: 0.35, sz: 10, spd: 0.85, col: c1, layer: 1 },
+                    { fx: 0.42, fy: 0.88, ax: 0.42, ay: 0.33, sz: 9,  spd: 0.92, col: c2, layer: 1 },
+                    { fx: 0.89, fy: 0.52, ax: 0.38, ay: 0.36, sz: 8,  spd: 1.05, col: c1, layer: 1 },
+                    { fx: 0.57, fy: 0.96, ax: 0.41, ay: 0.34, sz: 7.5, spd: 1.12, col: c2, layer: 1 },
+                    { fx: 0.71, fy: 0.47, ax: 0.43, ay: 0.37, sz: 6,  spd: 1.25, col: ac, layer: 2 },
+                    { fx: 0.95, fy: 0.63, ax: 0.44, ay: 0.36, sz: 5,  spd: 1.38, col: c1, layer: 2 },
+                    { fx: 0.66, fy: 0.81, ax: 0.42, ay: 0.35, sz: 4.5, spd: 1.48, col: c2, layer: 2 }
+                ];
+                for (var i = 0; i < orbs.length; i++) {
+                    var o = orbs[i];
+                    var t = phase * o.spd + i * 1.7;
+                    var ox = width * (0.5 + o.ax * Math.sin(t * o.fx + i));
+                    var oy = height * (0.5 + o.ay * Math.cos(t * o.fy + i * 0.8));
+                    var rad = o.sz * root.s * (0.90 + 0.14 * Math.sin(phase * 1.4 + i));
+                    var col = o.col;
+                    var baseA = (o.layer === 0 ? 0.24 : (o.layer === 1 ? 0.36 : 0.48));
+
+                    // Outer photographic bokeh bloom
+                    var bg = ctx.createRadialGradient(ox, oy, rad * 0.1, ox, oy, rad);
+                    bg.addColorStop(0.0, Qt.rgba(col.r, col.g, col.b, baseA * 0.45));
+                    bg.addColorStop(0.68, Qt.rgba(col.r, col.g, col.b, baseA * 0.85));
+                    bg.addColorStop(0.88, Qt.rgba(1, 1, 1, baseA * 0.55));
+                    bg.addColorStop(1.0, Qt.rgba(col.r, col.g, col.b, 0.0));
+                    ctx.fillStyle = bg;
+                    ctx.beginPath();
+                    ctx.arc(ox, oy, rad, 0, Math.PI * 2);
+                    ctx.fill();
                 }
-                SequentialAnimation on y {
-                    running: mfx.activeAnim && mfx.effectKind === "particles"
-                    loops: Animation.Infinite
-                    NumberAnimation {
-                        to: 5 + orbItem.usableH * orbItem.yTargets[orbItem.index % 14]
-                        duration: 1750 + (orbItem.index % 6) * 390
-                        easing.type: Easing.InOutSine
-                    }
-                    NumberAnimation {
-                        to: 5 + orbItem.usableH * orbItem.ySeeds[orbItem.index % 14]
-                        duration: 1950 + (orbItem.index % 5) * 350
-                        easing.type: Easing.InOutSine
-                    }
-                }
-                SequentialAnimation on opacity {
-                    running: mfx.activeAnim && mfx.effectKind === "particles"
-                    loops: Animation.Infinite
-                    NumberAnimation { to: 0.72; duration: 1100 + (orbItem.index % 4) * 290; easing.type: Easing.InOutSine }
-                    NumberAnimation { to: 0.14; duration: 1250 + (orbItem.index % 3) * 310; easing.type: Easing.InOutSine }
-                }
-                SequentialAnimation on scale {
-                    running: mfx.activeAnim && mfx.effectKind === "particles"
-                    loops: Animation.Infinite
-                    NumberAnimation { to: 1.38; duration: 1400 + (orbItem.index % 5) * 260; easing.type: Easing.InOutSine }
-                    NumberAnimation { to: 0.68; duration: 1500 + (orbItem.index % 4) * 240; easing.type: Easing.InOutSine }
-                }
+                ctx.restore();
             }
         }
 
-        // 5. NEON: Sweeping cyber light beam + color-cycling neon border
-        Rectangle {
-            anchors.fill: parent
-            radius: mfx.cornerRadius
-            visible: mfx.effectKind === "neon"
-            color: "transparent"
-            border.width: 2 * root.s
-            border.color: mfx.col1
-            SequentialAnimation on border.color {
+        // 5. NEON: Twin Opposing Plasma Comets + Multi-Pass Neon Bloom Border + Corner Flares
+        Canvas {
+            id: neonCanvas
+            width: visible ? parent.width : 0
+            height: visible ? parent.height : 0
+            visible: mfx.visible && mfx.effectKind === "neon"
+            property real phase: 0.0
+            FrameAnimation {
                 running: mfx.activeAnim && mfx.effectKind === "neon"
-                loops: Animation.Infinite
-                ColorAnimation { to: mfx.col2; duration: 1100; easing.type: Easing.InOutSine }
-                ColorAnimation { to: mfx.col1; duration: 1100; easing.type: Easing.InOutSine }
-            }
-            gradient: Gradient {
-                orientation: Gradient.Horizontal
-                GradientStop { position: 0.0; color: Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.10) }
-                GradientStop {
-                    position: 0.25
-                    color: Qt.rgba(mfx.col2.r, mfx.col2.g, mfx.col2.b, 0.34)
-                    SequentialAnimation on position {
-                        running: mfx.activeAnim && mfx.effectKind === "neon"
-                        loops: Animation.Infinite
-                        NumberAnimation { from: 0.10; to: 0.90; duration: 1800; easing.type: Easing.InOutSine }
-                        NumberAnimation { from: 0.90; to: 0.10; duration: 1800; easing.type: Easing.InOutSine }
-                    }
+                onTriggered: {
+                    neonCanvas.phase = (neonCanvas.phase + 0.364 * Math.min(0.05, Math.max(0.002, frameTime))) % 1.0;
+                    neonCanvas.requestPaint();
                 }
-                GradientStop { position: 1.0; color: Qt.rgba(mfx.col1.r, mfx.col1.g, mfx.col1.b, 0.10) }
+            }
+            onWidthChanged: if (visible) requestPaint()
+            onHeightChanged: if (visible) requestPaint()
+            onPaint: {
+                var ctx = getContext("2d");
+                ctx.clearRect(0, 0, width, height);
+                if (width <= 6 || height <= 6) return;
+                var r = Math.min(mfx.cornerRadius, height * 0.5);
+                var c1 = mfx.col1;
+                var c2 = mfx.col2;
+
+                ctx.save();
+                ctx.beginPath();
+                ctx.roundedRect(0, 0, width, height, r, r);
+                ctx.clip();
+
+                // Dark cyber-glass core + sweeping internal laser sheen
+                var sheenPos = 0.5 + 0.45 * Math.sin(phase * Math.PI * 2);
+                var ig = ctx.createRadialGradient(width * sheenPos, height * 0.5, 0, width * sheenPos, height * 0.5, width * 0.52);
+                ig.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.24));
+                ig.addColorStop(0.5, Qt.rgba(c2.r, c2.g, c2.b, 0.14));
+                ig.addColorStop(1.0, Qt.rgba(0, 0, 0, 0.18));
+                ctx.fillStyle = ig;
+                ctx.fillRect(0, 0, width, height);
+
+                // Multi-pass outer/inner neon tube bloom
+                var pad = 1.5 * root.s;
+                var rw = Math.max(4, width - pad * 2);
+                var rh = Math.max(4, height - pad * 2);
+                var rr = Math.min(r, rh * 0.5);
+                var perim = 2 * (rw - 2 * rr) + 2 * (rh - 2 * rr) + 2 * Math.PI * rr;
+
+                ctx.beginPath();
+                ctx.roundedRect(pad, pad, rw, rh, rr, rr);
+                ctx.strokeStyle = Qt.rgba(c1.r, c1.g, c1.b, 0.20);
+                ctx.lineWidth = 6.0 * root.s;
+                ctx.stroke();
+
+                ctx.strokeStyle = Qt.rgba(c2.r, c2.g, c2.b, 0.34);
+                ctx.lineWidth = 2.8 * root.s;
+                ctx.stroke();
+
+                // Dual plasma energy comets chasing along the neon perimeter
+                var tailLen = Math.max(24 * root.s, perim * 0.24);
+                ctx.setLineDash([tailLen, Math.max(1, perim - tailLen)]);
+                ctx.lineCap = "round";
+
+                // Comet 1 (Color 1)
+                ctx.lineDashOffset = -phase * perim;
+                ctx.strokeStyle = Qt.rgba(c1.r, c1.g, c1.b, 0.92);
+                ctx.lineWidth = 2.2 * root.s;
+                ctx.stroke();
+
+                // Comet 2 (Color 2, opposite side)
+                ctx.lineDashOffset = -(phase * perim + perim * 0.5);
+                ctx.strokeStyle = Qt.rgba(c2.r, c2.g, c2.b, 0.92);
+                ctx.lineWidth = 2.2 * root.s;
+                ctx.stroke();
+
+                // Hot white tips on both comets
+                var tipLen = Math.max(8 * root.s, perim * 0.055);
+                ctx.setLineDash([tipLen, Math.max(1, perim - tipLen)]);
+                ctx.lineDashOffset = -phase * perim;
+                ctx.strokeStyle = Qt.rgba(1, 1, 1, 0.85);
+                ctx.lineWidth = 1.3 * root.s;
+                ctx.stroke();
+
+                ctx.lineDashOffset = -(phase * perim + perim * 0.5);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.restore();
             }
         }
     }
@@ -4906,9 +991,24 @@ Window {
 
         function svgFor(k, colStr) {
             var body = "";
-            if (k === "wifi") {
+            if (k === "wifi" || k === "wifi-3") {
                 body = "<circle cx='12' cy='19' r='1.7' fill='" + colStr + "'/>"
                      + "<path d='M8.5 15.5a5 5 0 0 1 7 0M5.2 12.2a9.5 9.5 0 0 1 13.6 0M2 9a14 14 0 0 1 20 0' fill='none' stroke='" + colStr + "' stroke-width='2.1' stroke-linecap='round'/>";
+            } else if (k === "wifi-2") {
+                body = "<circle cx='12' cy='19' r='1.7' fill='" + colStr + "'/>"
+                     + "<path d='M8.5 15.5a5 5 0 0 1 7 0M5.2 12.2a9.5 9.5 0 0 1 13.6 0' fill='none' stroke='" + colStr + "' stroke-width='2.1' stroke-linecap='round'/>"
+                     + "<path d='M2 9a14 14 0 0 1 20 0' fill='none' stroke='" + colStr + "' stroke-opacity='0.26' stroke-width='2.1' stroke-linecap='round'/>";
+            } else if (k === "wifi-1") {
+                body = "<circle cx='12' cy='19' r='1.7' fill='" + colStr + "'/>"
+                     + "<path d='M8.5 15.5a5 5 0 0 1 7 0' fill='none' stroke='" + colStr + "' stroke-width='2.1' stroke-linecap='round'/>"
+                     + "<path d='M5.2 12.2a9.5 9.5 0 0 1 13.6 0M2 9a14 14 0 0 1 20 0' fill='none' stroke='" + colStr + "' stroke-opacity='0.26' stroke-width='2.1' stroke-linecap='round'/>";
+            } else if (k === "wifi-0") {
+                body = "<circle cx='12' cy='19' r='1.7' fill='" + colStr + "' fill-opacity='0.65'/>"
+                     + "<path d='M8.5 15.5a5 5 0 0 1 7 0M5.2 12.2a9.5 9.5 0 0 1 13.6 0M2 9a14 14 0 0 1 20 0' fill='none' stroke='" + colStr + "' stroke-opacity='0.32' stroke-width='2.1' stroke-linecap='round'/>";
+            } else if (k === "wifi-off") {
+                body = "<circle cx='12' cy='19' r='1.6' fill='" + colStr + "' fill-opacity='0.55'/>"
+                     + "<path d='M8.5 15.5a5 5 0 0 1 7 0M5.2 12.2a9.5 9.5 0 0 1 13.6 0M2 9a14 14 0 0 1 20 0' fill='none' stroke='" + colStr + "' stroke-opacity='0.35' stroke-width='2.0' stroke-linecap='round'/>"
+                     + "<path d='M4 4l16 16' fill='none' stroke='" + colStr + "' stroke-width='2.2' stroke-linecap='round'/>";
             } else if (k === "bluetooth") {
                 body = "<path d='M7 7l10 10-5 5V2l5 5L7 17' fill='none' stroke='" + colStr + "' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'/>";
             } else if (k === "clock") {
@@ -4973,6 +1073,20 @@ Window {
                 } else {
                     body += "<rect x='4.8' y='8.8' width='11.8' height='6.4' rx='1' fill='" + colStr + "'/>";
                 }
+            } else if (k === "caffeine") {
+                body = "<path d='M4.5 9.5h11v4.8a4.5 4.5 0 0 1-4.5 4.5H9a4.5 4.5 0 0 1-4.5-4.5V9.5z' fill='" + colStr + "'/>"
+                     + "<path d='M15.5 10.5h1.8a2.2 2.2 0 0 1 0 4.4h-1.8M7.8 3.6c0 1.4 1.3 1.4 1.3 2.8M11.8 3.6c0 1.4 1.3 1.4 1.3 2.8' fill='none' stroke='" + colStr + "' stroke-width='1.9' stroke-linecap='round'/>";
+            } else if (k === "power-saver") {
+                body = "<path d='M19.2 4.2C11.2 4.2 5.2 9.6 5.2 17c0 1.1.3 2.1.8 2.9 4.4-4.4 8-6.4 11-7.4-2.5 2-5.1 4.2-7.2 7.2 6-0.2 10.2-5.5 9.4-15.5z' fill='" + colStr + "'/>";
+            } else if (k === "power-balanced") {
+                body = "<path d='M4.5 17.5a9 9 0 1 1 15 0' fill='none' stroke='" + colStr + "' stroke-width='2.1' stroke-linecap='round'/>"
+                     + "<path d='M12 13.5l2.6-5.5' fill='none' stroke='" + colStr + "' stroke-width='2.2' stroke-linecap='round'/>"
+                     + "<circle cx='12' cy='13.8' r='1.9' fill='" + colStr + "'/>";
+            } else if (k === "power-perf") {
+                body = "<path d='M13.2 2.2L5.8 13.2h5.4L9.8 21.8l8.6-11.2h-5.4z' fill='" + colStr + "'/>";
+            } else if (k === "rotate") {
+                body = "<rect x='5' y='4.5' width='10.5' height='15' rx='2' fill='none' stroke='" + colStr + "' stroke-width='2.0'/>"
+                     + "<path d='M18.8 8.5a5 5 0 0 1 0 7m0 0l-2-1.8m2 1.8l1.8-2' fill='none' stroke='" + colStr + "' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/>";
             }
             var svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>" + body + "</svg>";
             return "data:image/svg+xml;utf8," + encodeURIComponent(svg);
@@ -5010,6 +1124,87 @@ Window {
         }
 
         source: svgFor(ic.kind, String(ic.iconColor))
+    }
+
+    component MarqueeText: Item {
+        id: mq
+        property string text: ""
+        property color color: Bridge.textColor
+        property real fontPixelSize: 10 * root.s
+        property bool fontBold: false
+        property bool fontStrikeout: false
+        property string fontFamily: root.defaultFontFamily
+        property int horizontalAlignment: Text.AlignLeft
+
+        implicitWidth: mqTxt.implicitWidth
+        implicitHeight: mqTxt.implicitHeight
+        height: mqTxt.implicitHeight
+        clip: true
+
+        readonly property real travelPx: Math.max(0, mqTxt.implicitWidth - mq.width + 4 * root.s)
+        readonly property bool overflows: mq.visible && mq.width > 6 && (mqTxt.implicitWidth > mq.width + 1.5)
+        readonly property bool shouldAnimate: mq.overflows
+            && !Bridge.reduceMotion
+            && root.mode !== "hidden"
+            && !root.fsMasked
+
+        Text {
+            id: mqTxt
+            x: 0
+            y: Math.round((mq.height - implicitHeight) * 0.5)
+            width: mq.overflows ? implicitWidth : mq.width
+            text: mq.text
+            color: mq.color
+            font.family: mq.fontFamily
+            font.pixelSize: mq.fontPixelSize
+            font.bold: mq.fontBold
+            font.strikeout: mq.fontStrikeout
+            horizontalAlignment: mq.overflows ? Text.AlignLeft : mq.horizontalAlignment
+            elide: mq.shouldAnimate ? Text.ElideNone : (mq.overflows ? Text.ElideRight : Text.ElideNone)
+            maximumLineCount: 1
+        }
+
+        SequentialAnimation {
+            id: mqAnim
+            running: mq.shouldAnimate
+            loops: Animation.Infinite
+
+            PauseAnimation { duration: 1100 }
+            NumberAnimation {
+                target: mqTxt
+                property: "x"
+                from: 0
+                to: -mq.travelPx
+                duration: Math.max(900, Math.round((mq.travelPx / Math.max(12, 28 * root.s)) * 1000))
+                easing.type: Easing.InOutSine
+            }
+            PauseAnimation { duration: 950 }
+            NumberAnimation {
+                target: mqTxt
+                property: "x"
+                from: -mq.travelPx
+                to: 0
+                duration: Math.max(800, Math.round((mq.travelPx / Math.max(12, 34 * root.s)) * 1000))
+                easing.type: Easing.InOutSine
+            }
+        }
+
+        onTextChanged: {
+            mqTxt.x = 0;
+            if (mq.shouldAnimate) {
+                mqAnim.restart();
+            }
+        }
+        onShouldAnimateChanged: {
+            if (!mq.shouldAnimate) {
+                mqTxt.x = 0;
+            }
+        }
+        onWidthChanged: {
+            if (!mq.overflows) {
+                mqTxt.x = 0;
+            }
+        }
     }
 
     // Mini In-Island Animated Switch (used inside Bluetooth Settings menu)
@@ -5235,7 +1430,7 @@ Window {
         }
     }
 
-    // Unified Customizable Quick Tile Component (supports all 8 system toggles, 3 sizes, and Android Edit Mode!)
+    // Unified Customizable Quick Tile Component (supports all system toggles, smart Wi-Fi/BT, animated icons & 6 click animations!)
     component DynamicQuickTile: Rectangle {
         id: dqt
         property string tileId: "wifi"
@@ -5246,10 +1441,26 @@ Window {
         property int gridCols: 4
         property real cellW: 72 * root.s
 
+        readonly property bool showLabel: Bridge.showCcTileLabels || root.ccEditMode
+        readonly property bool hasBtBat: tileId === "bluetooth" && Bridge.btOn && Bridge.btConnectedCount > 0 && Bridge.btBatteryPct >= 0
+        readonly property int animMs: Math.max(80, Math.min(800, Bridge.ccBtnAnimSpeedMs || 240))
+        readonly property string animStyle: Bridge.reduceMotion ? "none" : (Bridge.ccBtnAnim || "bounce")
+
+        property real animScale: 1.0
+        property real animFlipX: 1.0
+        property real animOffsetX: 0.0
+        property real animGlowAlpha: 0.0
+        property real animPulseProg: 0.0
+        property real iconRot: 0.0
+        property real iconScale: 1.0
+        property real iconOffsetY: 0.0
+
         readonly property bool isActive: {
             if (tileId === "wifi") return Bridge.wifiOn;
             if (tileId === "bluetooth") return Bridge.btOn;
             if (tileId === "mute") return Bridge.volMuted;
+            if (tileId === "powerprofile") return Bridge.powerProfile === "performance" || Bridge.powerProfile === "power-saver";
+            if (tileId === "caffeine") return Bridge.caffeineOn;
             if (tileId === "theme") return false;
             if (tileId === "hotspot") return Bridge.hotspotOn;
             if (tileId === "nightlight") return Bridge.nightLightOn;
@@ -5258,10 +1469,28 @@ Window {
             return false;
         }
 
+        onIsActiveChanged: {
+            if (!Bridge.reduceMotion && root.mode === "control_center") {
+                iconPopAnim.restart();
+            }
+        }
+
         readonly property string iconKind: {
-            if (tileId === "wifi") return "wifi";
+            if (tileId === "wifi") {
+                if (!Bridge.wifiOn) return "wifi-off";
+                if (Bridge.wifiSsid === "") return "wifi-0";
+                if (Bridge.wifiSignalPct >= 67) return "wifi-3";
+                if (Bridge.wifiSignalPct >= 34) return "wifi-2";
+                return "wifi-1";
+            }
             if (tileId === "bluetooth") return "bluetooth";
             if (tileId === "mute") return Bridge.volMuted ? "mute" : "volume";
+            if (tileId === "powerprofile") {
+                if (Bridge.powerProfile === "power-saver") return "power-saver";
+                if (Bridge.powerProfile === "performance") return "power-perf";
+                return "power-balanced";
+            }
+            if (tileId === "caffeine") return "caffeine";
             if (tileId === "theme") return Bridge.darkTheme ? "moon" : "brightness";
             if (tileId === "hotspot") return "hotspot";
             if (tileId === "nightlight") return "nightlight";
@@ -5271,9 +1500,22 @@ Window {
         }
 
         readonly property string tileLabel: {
-            if (tileId === "wifi") return "Wi-Fi ▾";
-            if (tileId === "bluetooth") return "Bluetooth ▾";
+            if (tileId === "wifi") {
+                var wLbl = (Bridge.wifiOn && Bridge.wifiSsid !== "") ? Bridge.wifiSsid : (Bridge.tr.wifi || "Wi-Fi");
+                return wLbl + " ▾";
+            }
+            if (tileId === "bluetooth") {
+                if (!Bridge.btOn || Bridge.btConnectedCount <= 0) return (Bridge.tr.bluetooth || "Bluetooth") + " ▾";
+                if (Bridge.btConnectedCount === 1 && Bridge.btConnectedName !== "") return Bridge.btConnectedName + " ▾";
+                return Bridge.btConnectedCount + " " + (Bridge.tr.devices_suffix || "Cihaz") + " ▾";
+            }
             if (tileId === "mute") return Bridge.volMuted ? (Bridge.tr.silent || "Sessiz") : (Bridge.tr.sound_on || "Ses Açık");
+            if (tileId === "powerprofile") {
+                if (Bridge.powerProfile === "power-saver") return Bridge.tr.power_saver || "Tasarruf";
+                if (Bridge.powerProfile === "performance") return Bridge.tr.power_perf || "Performans";
+                return Bridge.tr.power_balanced || "Dengeli";
+            }
+            if (tileId === "caffeine") return Bridge.tr.caffeine || "Uyanık Tut";
             if (tileId === "theme") return Bridge.darkTheme ? (Bridge.tr.dark || "Koyu") : (Bridge.tr.light || "Açık");
             if (tileId === "hotspot") return Bridge.tr.hotspot || "Hotspot";
             if (tileId === "nightlight") return Bridge.tr.night_light || "Gece Işığı";
@@ -5285,26 +1527,143 @@ Window {
         readonly property color fgColor: {
             if (tileId === "mute" && Bridge.volMuted) return Bridge.textColor;
             if (tileId === "theme") return Bridge.textColor;
+            if (tileId === "powerprofile" && Bridge.powerProfile === "balanced") return Bridge.textColor;
             return isActive ? "#0d0e13" : Bridge.textColor;
         }
 
         readonly property color icColor: {
             if (tileId === "mute" && Bridge.volMuted) return Bridge.textColor;
             if (tileId === "theme") return Bridge.darkTheme ? Bridge.accentColor : "#fbbf24";
+            if (tileId === "powerprofile" && Bridge.powerProfile === "balanced") return Bridge.accentColor;
             return isActive ? "#0d0e13" : Bridge.textColor;
         }
 
         width: Math.max(40 * root.s, dqt.cellW)
-        height: (tileStyle === "compact" ? 34 : (tileStyle === "large" ? 40 : 44)) * root.s + (root.ccEditMode ? 16 * root.s : 0)
+        height: (dqt.showLabel
+            ? (tileStyle === "compact" ? 34 : (tileStyle === "large" ? 40 : 44))
+            : (tileStyle === "compact" ? 30 : 36)) * root.s + (root.ccEditMode ? 16 * root.s : 0)
         radius: 11 * root.s
-        color: (tileId === "mute" && Bridge.volMuted)
-            ? "#f43f5e"
-            : (isActive ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.08))
+        color: {
+            if (tileId === "mute" && Bridge.volMuted) return "#f43f5e";
+            if (tileId === "powerprofile") {
+                if (Bridge.powerProfile === "power-saver") return "#10b981";
+                if (Bridge.powerProfile === "performance") return Bridge.accentColor;
+                return Qt.rgba(1, 1, 1, 0.08);
+            }
+            return isActive ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.08);
+        }
+        Behavior on color { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 170 } }
         border.width: root.ccEditMode ? 1 : 0
         border.color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.45)
 
+        transform: [
+            Scale {
+                origin.x: dqt.width * 0.5
+                origin.y: dqt.height * 0.5
+                xScale: dqt.animScale * dqt.animFlipX
+                yScale: dqt.animScale
+            },
+            Translate {
+                x: dqt.animOffsetX
+            }
+        ]
+
+        // Icon micro-animation (runs on toggle & click)
+        ParallelAnimation {
+            id: iconPopAnim
+            SequentialAnimation {
+                NumberAnimation { target: dqt; property: "iconScale"; from: 1.0; to: 1.28; duration: Math.round(dqt.animMs * 0.42); easing.type: Easing.OutQuad }
+                NumberAnimation { target: dqt; property: "iconScale"; to: 1.0; duration: Math.round(dqt.animMs * 0.58); easing.type: Easing.OutBack; easing.overshoot: 1.8 }
+            }
+            SequentialAnimation {
+                NumberAnimation { target: dqt; property: "iconRot"; from: 0; to: dqt.tileId === "airplane" ? -20 : -14; duration: Math.round(dqt.animMs * 0.34); easing.type: Easing.OutQuad }
+                NumberAnimation { target: dqt; property: "iconRot"; to: dqt.tileId === "airplane" ? 6 : 11; duration: Math.round(dqt.animMs * 0.34); easing.type: Easing.InOutSine }
+                NumberAnimation { target: dqt; property: "iconRot"; to: 0; duration: Math.round(dqt.animMs * 0.32); easing.type: Easing.OutCubic }
+            }
+            SequentialAnimation {
+                NumberAnimation { target: dqt; property: "iconOffsetY"; from: 0; to: -2.0 * root.s; duration: Math.round(dqt.animMs * 0.38); easing.type: Easing.OutQuad }
+                NumberAnimation { target: dqt; property: "iconOffsetY"; to: 0; duration: Math.round(dqt.animMs * 0.62); easing.type: Easing.OutBounce }
+            }
+        }
+
+        // 1. BOUNCE button animation
+        SequentialAnimation {
+            id: btnBounceAnim
+            NumberAnimation { target: dqt; property: "animScale"; from: 1.0; to: 0.86; duration: Math.round(dqt.animMs * 0.28); easing.type: Easing.OutQuad }
+            NumberAnimation { target: dqt; property: "animScale"; to: 1.0; duration: Math.round(dqt.animMs * 0.72); easing.type: Easing.OutBack; easing.overshoot: 2.2 }
+        }
+        // 2. PULSE RING button animation
+        ParallelAnimation {
+            id: btnPulseAnim
+            SequentialAnimation {
+                NumberAnimation { target: dqt; property: "animScale"; from: 1.0; to: 1.05; duration: Math.round(dqt.animMs * 0.35); easing.type: Easing.OutQuad }
+                NumberAnimation { target: dqt; property: "animScale"; to: 1.0; duration: Math.round(dqt.animMs * 0.65); easing.type: Easing.OutCubic }
+            }
+            NumberAnimation { target: dqt; property: "animPulseProg"; from: 0.01; to: 1.0; duration: dqt.animMs; easing.type: Easing.OutCubic }
+        }
+        // 3. 3D FLIP button animation
+        SequentialAnimation {
+            id: btnFlipAnim
+            NumberAnimation { target: dqt; property: "animFlipX"; from: 1.0; to: 0.08; duration: Math.round(dqt.animMs * 0.45); easing.type: Easing.InQuad }
+            NumberAnimation { target: dqt; property: "animFlipX"; to: 1.0; duration: Math.round(dqt.animMs * 0.55); easing.type: Easing.OutBack; easing.overshoot: 1.3 }
+        }
+        // 4. GLOW FLASH button animation
+        SequentialAnimation {
+            id: btnGlowAnim
+            NumberAnimation { target: dqt; property: "animGlowAlpha"; from: 0.0; to: 0.68; duration: Math.round(dqt.animMs * 0.28); easing.type: Easing.OutQuad }
+            NumberAnimation { target: dqt; property: "animGlowAlpha"; to: 0.0; duration: Math.round(dqt.animMs * 0.72); easing.type: Easing.OutCubic }
+        }
+        // 5. ELASTIC SHAKE button animation
+        SequentialAnimation {
+            id: btnShakeAnim
+            NumberAnimation { target: dqt; property: "animOffsetX"; from: 0; to: -4.5 * root.s; duration: Math.round(dqt.animMs * 0.20); easing.type: Easing.OutQuad }
+            NumberAnimation { target: dqt; property: "animOffsetX"; to: 4.5 * root.s; duration: Math.round(dqt.animMs * 0.24); easing.type: Easing.InOutSine }
+            NumberAnimation { target: dqt; property: "animOffsetX"; to: -2.6 * root.s; duration: Math.round(dqt.animMs * 0.22); easing.type: Easing.InOutSine }
+            NumberAnimation { target: dqt; property: "animOffsetX"; to: 1.4 * root.s; duration: Math.round(dqt.animMs * 0.18); easing.type: Easing.InOutSine }
+            NumberAnimation { target: dqt; property: "animOffsetX"; to: 0; duration: Math.round(dqt.animMs * 0.16); easing.type: Easing.OutCubic }
+        }
+        // 6. SOFT PRESS button animation
+        SequentialAnimation {
+            id: btnPressAnim
+            NumberAnimation { target: dqt; property: "animScale"; from: 1.0; to: 0.91; duration: Math.round(dqt.animMs * 0.38); easing.type: Easing.OutQuad }
+            NumberAnimation { target: dqt; property: "animScale"; to: 1.0; duration: Math.round(dqt.animMs * 0.62); easing.type: Easing.OutCubic }
+        }
+
+        function playClickAnim() {
+            if (Bridge.reduceMotion) return;
+            iconPopAnim.restart();
+            var st = dqt.animStyle;
+            if (st === "bounce") btnBounceAnim.restart();
+            else if (st === "pulse") btnPulseAnim.restart();
+            else if (st === "flip") btnFlipAnim.restart();
+            else if (st === "glow") btnGlowAnim.restart();
+            else if (st === "shake") btnShakeAnim.restart();
+            else if (st === "press") btnPressAnim.restart();
+        }
+
+        // Visual overlay for Glow & Pulse animations
+        Rectangle {
+            anchors.fill: parent
+            radius: parent.radius
+            color: "#ffffff"
+            opacity: dqt.animGlowAlpha
+            visible: opacity > 0.01
+        }
+        Rectangle {
+            anchors.centerIn: parent
+            width: parent.width * (0.72 + 0.42 * dqt.animPulseProg)
+            height: parent.height * (0.72 + 0.42 * dqt.animPulseProg)
+            radius: parent.radius * (0.8 + 0.35 * dqt.animPulseProg)
+            color: "transparent"
+            border.width: 2 * root.s
+            border.color: Bridge.accentColor
+            opacity: (dqt.animPulseProg > 0.005 && dqt.animPulseProg < 0.995) ? (1.0 - dqt.animPulseProg) * 0.90 : 0.0
+            visible: opacity > 0.01
+        }
+
         function triggerTile(isRightOrHold) {
             if (root.ccEditMode) return;
+            dqt.playClickAnim();
             if (tileId === "wifi") {
                 if (isRightOrHold) Bridge.openSubMenu("wifi");
                 else Bridge.toggleWifi();
@@ -5313,6 +1672,10 @@ Window {
                 else Bridge.toggleBluetooth();
             } else if (tileId === "mute") {
                 Bridge.toggleMute();
+            } else if (tileId === "powerprofile") {
+                Bridge.cyclePowerProfile();
+            } else if (tileId === "caffeine") {
+                Bridge.toggleCaffeine();
             } else if (tileId === "theme") {
                 Bridge.toggleDarkTheme();
             } else if (tileId === "hotspot") {
@@ -5327,58 +1690,117 @@ Window {
         }
 
         // Wide Android 2-Column Pill Layout
-        Row {
+        Item {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
             anchors.leftMargin: 10 * root.s
             anchors.rightMargin: 8 * root.s
-            height: 40 * root.s
-            spacing: 8 * root.s
+            height: (dqt.showLabel ? 40 : 36) * root.s
             visible: dqt.tileStyle === "large"
 
             SysIcon {
+                id: lgIcon
+                anchors.left: dqt.showLabel ? parent.left : undefined
+                anchors.horizontalCenter: dqt.showLabel ? undefined : parent.horizontalCenter
                 anchors.verticalCenter: parent.verticalCenter
+                anchors.verticalCenterOffset: dqt.iconOffsetY
                 kind: dqt.iconKind
                 iconColor: dqt.icColor
                 width: 15 * root.s
                 height: 15 * root.s
+                rotation: dqt.iconRot
+                scale: dqt.iconScale
             }
-            Text {
+
+            Rectangle {
+                id: lgBtBatPill
+                visible: dqt.hasBtBat
+                width: lgBtBatTxt.implicitWidth + 8 * root.s
+                height: 15 * root.s
+                radius: 7.5 * root.s
+                anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                width: parent.width - 26 * root.s
-                elide: Text.ElideRight
+                color: dqt.isActive ? Qt.rgba(0, 0, 0, 0.22) : Qt.rgba(1, 1, 1, 0.14)
+
+                Text {
+                    id: lgBtBatTxt
+                    anchors.centerIn: parent
+                    text: Bridge.btBatteryPct + "%"
+                    color: dqt.fgColor
+                    font.pixelSize: 8.2 * root.s
+                    font.bold: true
+                }
+            }
+
+            MarqueeText {
+                visible: dqt.showLabel
+                anchors.left: lgIcon.right
+                anchors.right: dqt.hasBtBat ? lgBtBatPill.left : parent.right
+                anchors.leftMargin: 8 * root.s
+                anchors.rightMargin: dqt.hasBtBat ? (5 * root.s) : 0
+                anchors.verticalCenter: parent.verticalCenter
                 text: dqt.tileLabel
                 color: dqt.fgColor
-                font.pixelSize: 9.8 * root.s
-                font.bold: true
+                fontPixelSize: 9.8 * root.s
+                fontBold: true
             }
         }
 
-        // Standard & Compact 4-Column Vertical Layout
-        Column {
-            anchors.horizontalCenter: parent.horizontalCenter
+        // Standard & Compact 4-Column Layout
+        Item {
+            anchors.left: parent.left
+            anchors.right: parent.right
             anchors.top: parent.top
-            anchors.topMargin: (dqt.tileStyle === "compact" ? 4 : 6) * root.s
-            spacing: (dqt.tileStyle === "compact" ? 1.5 : 3) * root.s
+            height: parent.height - (root.ccEditMode ? 16 * root.s : 0)
             visible: dqt.tileStyle !== "large"
 
-            SysIcon {
-                anchors.horizontalCenter: parent.horizontalCenter
-                kind: dqt.iconKind
-                iconColor: dqt.icColor
-                width: (dqt.tileStyle === "compact" ? 13 : 15) * root.s
-                height: (dqt.tileStyle === "compact" ? 13 : 15) * root.s
+            // Connected Bluetooth battery badge on right side
+            Rectangle {
+                visible: dqt.hasBtBat
+                width: smBtBatTxt.implicitWidth + 5 * root.s
+                height: 12 * root.s
+                radius: 6 * root.s
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.rightMargin: 3 * root.s
+                anchors.topMargin: 3 * root.s
+                color: dqt.isActive ? Qt.rgba(0, 0, 0, 0.22) : Qt.rgba(1, 1, 1, 0.16)
+
+                Text {
+                    id: smBtBatTxt
+                    anchors.centerIn: parent
+                    text: Bridge.btBatteryPct + "%"
+                    color: dqt.fgColor
+                    font.pixelSize: 7.2 * root.s
+                    font.bold: true
+                }
             }
-            Text {
-                anchors.horizontalCenter: parent.horizontalCenter
-                width: dqt.width - 6 * root.s
-                horizontalAlignment: Text.AlignHCenter
-                elide: Text.ElideRight
-                text: dqt.tileLabel
-                color: dqt.fgColor
-                font.pixelSize: (dqt.tileStyle === "compact" ? 8.2 : 9) * root.s
-                font.bold: true
+
+            Column {
+                anchors.centerIn: parent
+                spacing: (dqt.tileStyle === "compact" ? 1.5 : 3) * root.s
+
+                SysIcon {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    kind: dqt.iconKind
+                    iconColor: dqt.icColor
+                    width: (dqt.tileStyle === "compact" ? 13.5 : 15.5) * root.s
+                    height: (dqt.tileStyle === "compact" ? 13.5 : 15.5) * root.s
+                    rotation: dqt.iconRot
+                    scale: dqt.iconScale
+                    transform: Translate { y: dqt.iconOffsetY }
+                }
+                MarqueeText {
+                    visible: dqt.showLabel
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: dqt.width - 6 * root.s
+                    horizontalAlignment: Text.AlignHCenter
+                    text: dqt.tileLabel
+                    color: dqt.fgColor
+                    fontPixelSize: (dqt.tileStyle === "compact" ? 8.2 : 9) * root.s
+                    fontBold: true
+                }
             }
         }
 
@@ -5558,7 +1980,7 @@ Window {
                         }
                     }
 
-                    Text {
+                    MarqueeText {
                         id: srTitleTxt
                         anchors.left: srIconBox.right
                         anchors.right: srSubTxt.left
@@ -5567,9 +1989,8 @@ Window {
                         anchors.verticalCenter: parent.verticalCenter
                         text: modelData.name
                         color: Bridge.textColor
-                        font.pixelSize: 10.5 * root.s
-                        font.bold: true
-                        elide: Text.ElideRight
+                        fontPixelSize: 10.5 * root.s
+                        fontBold: true
                     }
 
                     Text {
@@ -5697,7 +2118,7 @@ Window {
                             ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.26)
                             : Qt.rgba(1, 1, 1, 0.05)
 
-                        Text {
+                        MarqueeText {
                             anchors.left: parent.left
                             anchors.right: parent.right
                             anchors.leftMargin: 9 * root.s
@@ -5705,9 +2126,8 @@ Window {
                             anchors.verticalCenter: parent.verticalCenter
                             text: modelData.label
                             color: Bridge.textColor
-                            font.pixelSize: 9.8 * root.s
-                            font.bold: srActHover.containsMouse
-                            elide: Text.ElideRight
+                            fontPixelSize: 9.8 * root.s
+                            fontBold: srActHover.containsMouse
                         }
 
                         MouseArea {
@@ -5742,7 +2162,7 @@ Window {
         interval: 1200
         repeat: false
         onTriggered: {
-            if (!root.isHovered && root.mode !== "control_center") {
+            if (!root.isHovered && !Bridge.searchForced && !(Bridge.desktopFocused && Bridge.desktopTypeSearch) && root.mode !== "control_center") {
                 root.ctxSearchIdx = -1;
                 Bridge.clearSearch();
             }
@@ -5766,6 +2186,8 @@ Window {
         }
     }
 
+    readonly property real ccContentW: Math.max((root.activeTabId === "calendar" || root.activeTabId === "tasks" || root.ccEditMode) ? 396 : 340, Bridge.searchWidth + 24) * s - 24 * s
+
     property real targetW: {
         if (mode === "hidden") return 28 * s;
         if (root.isSearching && mode !== "control_center") return Bridge.searchWidth * s;
@@ -5779,7 +2201,10 @@ Window {
         if (mode === "media_expanded") return 296 * s;
         if (mode === "slider") return 188 * s;
         if (mode === "notification") return (Bridge.notifActions.length > 0 ? 300 : 276) * s;
-        if (mode === "control_center") return Math.max((root.activeTabId === "calendar" || root.activeTabId === "tasks" || root.ccEditMode) ? 396 : 340, Bridge.searchWidth + 24) * s;
+        if (mode === "control_center") {
+            if (root.subMenu === "display") return Math.max(380, Bridge.searchWidth + 24) * s;
+            return Math.max((root.activeTabId === "calendar" || root.activeTabId === "tasks" || root.ccEditMode) ? 396 : 340, Bridge.searchWidth + 24) * s;
+        }
         return Bridge.idleWidth * s;
     }
 
@@ -5805,9 +2230,23 @@ Window {
             if (root.subMenu === "bluetooth") {
                 return (root.btSettingsOpen ? 266 : 230) * s;
             }
+            if (root.subMenu === "audio") {
+                return 276 * s;
+            }
+            if (root.subMenu === "display") {
+                return (Bridge.displayConfirmSec > 0 ? 372 : 316) * s;
+            }
             return ccMainCol.implicitHeight + 24 * s;
         }
         return Bridge.idleHeight * s;
+    }
+
+    property real targetR: {
+        if (mode === "hidden") return 3 * s;
+        if (mode === "control_center" || (mode === "notification" && Bridge.notifActions.length > 0) || (root.isSearching && Bridge.searchResults.length > 0)) {
+            return 22 * s;
+        }
+        return targetH / 2;
     }
 
     onModeChanged: {
@@ -5833,6 +2272,7 @@ Window {
                 islandSearchInput.forceActiveFocus();
             }
         } else if (root.subMenu === "") {
+            Bridge.requestWindowActivate();
             var initPage = root.tabIndexOf(Bridge.defaultCcTab);
             root.ccPage = initPage;
             var initTab = root.getTabId(initPage);
@@ -5893,17 +2333,27 @@ Window {
     }
 
     onTargetWChanged: {
+        Qt.callLater(pill.triggerGeoAnim);
         updateMask();
         maskSettledTimer.restart();
     }
     onTargetHChanged: {
+        Qt.callLater(pill.triggerGeoAnim);
         updateMask();
         maskSettledTimer.restart();
     }
+    onTargetRChanged: {
+        Qt.callLater(pill.triggerGeoAnim);
+    }
+
+    property bool showFloatingOsd: Bridge.osdPopupActive && (root.mode === "notification" || root.mode === "media_expanded")
+    onShowFloatingOsdChanged: updateMask()
+    property bool edgeGlowActive: root.dndGlowAlpha > 0.01 && (root.effectiveGlowFx === "breathe_edge" || root.effectiveGlowFx === "orbit" || root.effectiveGlowFx === "shimmer_edge") && root.mode !== "hidden"
+    onEdgeGlowActiveChanged: updateMask()
 
     function updateMask() {
-        if (mode === "hidden") {
-            Bridge.setInputRegion(0, 0, 1, 1);
+        if (mode === "hidden" || root.fsMasked) {
+            Bridge.setInputRegion(0, 0, 0, 0);
             return;
         }
         var effW = Math.max(pill.width, root.targetW);
@@ -5913,7 +2363,13 @@ Window {
         var x0 = Math.min(left, px);
         var extraW = root.secCount > 0 ? Math.round(secHoverHandler.hovered ? root.secExpandedW : root.secTotalW) : 0;
         var extraH = root.expBackCount > 0 ? Math.round(root.expBackCount * 12 * root.s + 6) : 0;
-        Bridge.setInputRegion(x0, 0, Math.round(effW + extraW + Math.abs(left - px) + 8), Math.round(pill.y + effH + extraH + 8));
+        var osdH = root.showFloatingOsd ? Math.round(40 * root.s) : 0;
+        var glowPad = root.edgeGlowActive ? Math.ceil((12 + Math.max(1, Math.min(10, Bridge.dndGlowThickness || 3)) * 1.8) * root.s) : 0;
+        var rx = Math.max(0, x0 - glowPad);
+        var leftAdded = x0 - rx;
+        var rw = Math.min(root.width - rx, Math.round(effW + extraW + Math.abs(left - px) + 8 + leftAdded + glowPad));
+        var rh = Math.min(root.height, Math.round(pill.y + effH + extraH + osdH + 8 + glowPad));
+        Bridge.setInputRegion(rx, 0, rw, rh);
     }
 
     // Apple Dynamic Island Stacked Secondary Task Bubbles (queued one behind another with depth; fans out smoothly on hover!)
@@ -5921,12 +2377,12 @@ Window {
     property int expBackCount: root.showBehindStack ? Math.min(4, Bridge.expandedBackTasks.length) : 0
     property real secPeekStep: 9 * s
     property real secGap: 4 * s
-    property real secTotalW: secCount > 0 ? (7 * s + root.targetH + (secCount - 1) * secPeekStep) : 0
-    property real secExpandedW: secCount > 0 ? (7 * s + secCount * Math.max(pill.height, root.targetH) + (secCount - 1) * secGap) : 0
+    property real secTotalW: secCount > 0 ? (7 * s + root.compactBubbleSz + (secCount - 1) * secPeekStep) : 0
+    property real secExpandedW: secCount > 0 ? (7 * s + secCount * root.compactBubbleSz + (secCount - 1) * secGap) : 0
     property real centerOffset: -Math.round(secTotalW / 2)
     Behavior on centerOffset {
         enabled: !Bridge.reduceMotion
-        NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic }
+        NumberAnimation { duration: Math.max(130, Math.round(Bridge.animDuration * 0.85)); easing.type: Easing.OutQuart }
     }
     onSecCountChanged: updateMask()
     onExpBackCountChanged: updateMask()
@@ -5940,10 +2396,11 @@ Window {
         width: pill.width
         height: pill.height + root.expBackCount * 11 * root.s
         opacity: pill.opacity
-        visible: root.expBackCount > 0
+        visible: root.expBackCount > 0 && !root.fsMasked
 
         HoverHandler {
             id: backStackHoverHandler
+            enabled: !root.fsMasked
             onHoveredChanged: {
                 if (hovered) {
                     peekHideTimer.stop();
@@ -5960,6 +2417,7 @@ Window {
             target: null
             acceptedDevices: PointerDevice.AllDevices
             orientation: Qt.Vertical
+            enabled: !(root.mode === "control_center" && (root.subMenu !== "" || root.notifMutedOpen || root.activeTabId === "tasks" || root.activeTabId === "notifications"))
             onWheel: function(event) {
                 root.handleIslandWheel(event);
             }
@@ -5972,6 +2430,7 @@ Window {
                 root.handleIslandWheel(event);
             }
         }
+
 
         Repeater {
             model: root.showBehindStack ? Bridge.expandedBackTasks.slice(0, 4) : []
@@ -6047,18 +2506,24 @@ Window {
         z: 15
         anchors.left: pill.right
         anchors.leftMargin: 7 * root.s
-        y: pill.y
-        height: pill.height
+        y: pill.y + Math.max(0, (pill.height - height) * 0.5)
+        height: root.compactBubbleSz
         width: root.secCount > 0
             ? (secHoverHandler.hovered && root.secCount > 1
-                ? (root.secCount * pill.height + (root.secCount - 1) * root.secGap)
-                : (pill.height + (root.secCount - 1) * root.secPeekStep))
+                ? (root.secCount * root.compactBubbleSz + (root.secCount - 1) * root.secGap)
+                : (root.compactBubbleSz + (root.secCount - 1) * root.secPeekStep))
             : 0
-        opacity: pill.opacity
-        visible: root.secCount > 0
+        opacity: (root.secCount <= 0 || root.fsMasked || (pill.height > root.compactBubbleSz * 2.4 && root.mode !== "notification")) ? 0.0 : pill.opacity
+        visible: root.secCount > 0 && !root.fsMasked && opacity > 0.01
+
+        Behavior on opacity {
+            enabled: !Bridge.reduceMotion
+            NumberAnimation { duration: 110; easing.type: Easing.OutQuad }
+        }
 
         HoverHandler {
             id: secHoverHandler
+            enabled: !root.fsMasked
             onHoveredChanged: {
                 if (hovered) {
                     peekHideTimer.stop();
@@ -6074,6 +2539,7 @@ Window {
             target: null
             acceptedDevices: PointerDevice.AllDevices
             orientation: Qt.Vertical
+            enabled: !(root.mode === "control_center" && (root.subMenu !== "" || root.notifMutedOpen || root.activeTabId === "tasks" || root.activeTabId === "notifications"))
             onWheel: function(event) {
                 root.handleIslandWheel(event);
             }
@@ -6086,6 +2552,7 @@ Window {
                 root.handleIslandWheel(event);
             }
         }
+
 
         Repeater {
             model: root.hasSecondTask ? Bridge.secondaryTasks.slice(0, 5) : []
@@ -6152,21 +2619,83 @@ Window {
         z: 20
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.horizontalCenterOffset: root.centerOffset
-        y: Bridge.marginTop
-        width: root.targetW
-        height: root.targetH
+        y: Bridge.screenTopInset > 0 ? Math.min(4, Bridge.marginTop) : Bridge.marginTop
+        property real animW: root.targetW
+        property real animH: root.targetH
+        property real animR: root.targetR
+        property bool _geoInit: false
+
+        width: animW
+        height: animH
         scale: (root.mode === "media_expanded" || root.mode === "media_compact") ? root.pillSwitchBounce : 1.0
-        radius: (root.mode === "control_center" || (root.mode === "notification" && Bridge.notifActions.length > 0) || (root.isSearching && Bridge.searchResults.length > 0)) ? 22 * root.s : height / 2
+        radius: Math.max(2, Math.min(height * 0.5, width * 0.5, animR))
         color: Bridge.bgColor
-        opacity: root.mode === "hidden" ? 0.0 : ((root.fsHidden && !root.fsPeek && !Bridge.cursorPeek && !root.isActivePopup) ? 0.004 : Bridge.bgOpacity)
+        opacity: (root.mode === "hidden" || root.fsMasked) ? 0.0 : Bridge.bgOpacity
         border.width: 1
         border.color: root.mode === "idle" && !root.isSearching ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(1, 1, 1, 0.22)
         clip: true
+
+        function triggerGeoAnim() {
+            if (!_geoInit || Bridge.reduceMotion) {
+                _geoInit = true;
+                pillGeoAnim.stop();
+                animW = root.targetW;
+                animH = root.targetH;
+                animR = root.targetR;
+                return;
+            }
+            var growing = (root.targetW * root.targetH) > (animW * animH + 30);
+            var dur = growing
+                ? Math.max(90, Bridge.animDuration)
+                : Math.max(120, Math.round(Bridge.animDuration * 0.85));
+            pillGeoAnim.stop();
+            wGeoAnim.to = root.targetW;
+            hGeoAnim.to = root.targetH;
+            rGeoAnim.to = root.targetR;
+            wGeoAnim.duration = dur;
+            hGeoAnim.duration = dur;
+            rGeoAnim.duration = dur;
+            if (growing) {
+                wGeoAnim.easing.type = Easing.OutBack;
+                wGeoAnim.easing.overshoot = 0.40;
+                hGeoAnim.easing.type = Easing.OutBack;
+                hGeoAnim.easing.overshoot = 0.40;
+                rGeoAnim.easing.type = Easing.OutCubic;
+            } else {
+                wGeoAnim.easing.type = Easing.OutQuart;
+                wGeoAnim.easing.overshoot = 0.0;
+                hGeoAnim.easing.type = Easing.OutQuart;
+                hGeoAnim.easing.overshoot = 0.0;
+                rGeoAnim.easing.type = Easing.OutQuart;
+            }
+            pillGeoAnim.start();
+        }
+
+        Component.onCompleted: {
+            _geoInit = true;
+            animW = root.targetW;
+            animH = root.targetH;
+            animR = root.targetR;
+            Qt.callLater(root.updateMask);
+        }
+
+        ParallelAnimation {
+            id: pillGeoAnim
+            NumberAnimation { id: wGeoAnim; target: pill; property: "animW" }
+            NumberAnimation { id: hGeoAnim; target: pill; property: "animH" }
+            NumberAnimation { id: rGeoAnim; target: pill; property: "animR" }
+            onRunningChanged: {
+                if (!running) {
+                    root.updateMask();
+                }
+            }
+        }
 
         onYChanged: root.updateMask()
 
         HoverHandler {
             id: hoverHandler
+            enabled: !root.fsMasked
             onHoveredChanged: {
                 if (hovered) {
                     peekHideTimer.stop();
@@ -6178,18 +2707,6 @@ Window {
             }
         }
 
-        Behavior on width {
-            enabled: !Bridge.reduceMotion
-            NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutBack; easing.overshoot: 0.65 }
-        }
-        Behavior on height {
-            enabled: !Bridge.reduceMotion
-            NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutBack; easing.overshoot: 0.65 }
-        }
-        Behavior on radius {
-            enabled: !Bridge.reduceMotion
-            NumberAnimation { duration: Math.round(Bridge.animDuration * 0.9) }
-        }
         Behavior on opacity {
             NumberAnimation { duration: Math.round(Bridge.animDuration * 0.75) }
         }
@@ -6198,6 +2715,7 @@ Window {
             target: null
             acceptedDevices: PointerDevice.AllDevices
             orientation: Qt.Vertical
+            enabled: !(root.mode === "control_center" && (root.subMenu !== "" || root.notifMutedOpen || root.activeTabId === "tasks" || root.activeTabId === "notifications"))
             onWheel: function(event) {
                 root.handleIslandWheel(event);
             }
@@ -6208,6 +2726,186 @@ Window {
             orientation: Qt.Horizontal
             onWheel: function(event) {
                 root.handleIslandWheel(event);
+            }
+        }
+
+        // NOTIFICATION LIGHT — INNER ISLAND EFFECTS (Lazy-loaded only while glowing -> 0 Canvas objects in idle!)
+        Loader {
+            anchors.fill: parent
+            z: 0
+            active: root.dndGlowAlpha > 0.01 && (root.effectiveGlowFx === "breathe_inner" || root.effectiveGlowFx === "wave_inner" || root.effectiveGlowFx === "shimmer_inner") && root.mode !== "hidden"
+            sourceComponent: Item {
+            id: dndInnerGlowOverlay
+            anchors.fill: parent
+            enabled: false
+            property string fx: root.effectiveGlowFx
+            property bool isInnerFx: true
+            visible: true
+            property color c1: Bridge.dndGlowColor1
+            property color c2: Bridge.dndGlowColor2
+            property real thick: Math.max(1, Math.min(10, Bridge.dndGlowThickness || 3))
+
+            // 1. BREATHE (INNER): Center-outward left/right gradient breathing glow inside the island
+            Canvas {
+                id: innerBreatheCanvas
+                width: visible ? parent.width : 0
+                height: visible ? parent.height : 0
+                visible: dndInnerGlowOverlay.visible && dndInnerGlowOverlay.fx === "breathe_inner"
+                property real prog: root.dndGlowProg
+                property real alp: root.dndGlowAlpha
+                onProgChanged: if (visible) requestPaint()
+                onAlpChanged: if (visible) requestPaint()
+                onPaint: {
+                    var ctx = getContext("2d");
+                    ctx.clearRect(0, 0, width, height);
+                    if (alp <= 0.01 || width <= 2 || height <= 2) return;
+                    var r = Math.min(pill.radius, height / 2);
+                    var breath = Math.sin(prog * Math.PI);
+                    var spread = 0.14 + 0.86 * (0.5 - 0.5 * Math.cos(prog * Math.PI * 2));
+                    var halfSpan = Math.max(8, (width * 0.5) * spread);
+                    var cx = width * 0.5;
+                    var intensity = Math.min(1.0, (0.42 + dndInnerGlowOverlay.thick * 0.06) * (0.45 + 0.55 * breath)) * alp;
+                    var c1 = dndInnerGlowOverlay.c1;
+                    var c2 = dndInnerGlowOverlay.c2;
+
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.moveTo(r, 0);
+                    ctx.lineTo(width - r, 0);
+                    ctx.arcTo(width, 0, width, r, r);
+                    ctx.lineTo(width, height - r);
+                    ctx.arcTo(width, height, width - r, height, r);
+                    ctx.lineTo(r, height);
+                    ctx.arcTo(0, height, 0, height - r, r);
+                    ctx.lineTo(0, r);
+                    ctx.arcTo(0, 0, r, 0, r);
+                    ctx.closePath();
+                    ctx.clip();
+
+                    // Symmetric horizontal gradient spreading from center to left & right
+                    var grad = ctx.createLinearGradient(cx - halfSpan, 0, cx + halfSpan, 0);
+                    grad.addColorStop(0.0, Qt.rgba(c2.r, c2.g, c2.b, 0.0));
+                    grad.addColorStop(0.24, Qt.rgba(c2.r, c2.g, c2.b, intensity * 0.55));
+                    grad.addColorStop(0.50, Qt.rgba(c1.r, c1.g, c1.b, intensity * 0.92));
+                    grad.addColorStop(0.76, Qt.rgba(c2.r, c2.g, c2.b, intensity * 0.55));
+                    grad.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.0));
+                    ctx.fillStyle = grad;
+                    ctx.fillRect(0, 0, width, height);
+                    ctx.restore();
+                }
+            }
+
+            // 2. WAVE (INNER): Flowing multi-layer sine wave inside the island (like media player wave)
+            Canvas {
+                id: innerWaveCanvas
+                width: visible ? parent.width : 0
+                height: visible ? parent.height : 0
+                visible: dndInnerGlowOverlay.visible && dndInnerGlowOverlay.fx === "wave_inner"
+                property real prog: root.dndGlowProg
+                property real alp: root.dndGlowAlpha
+                onProgChanged: if (visible) requestPaint()
+                onAlpChanged: if (visible) requestPaint()
+                onPaint: {
+                    var ctx = getContext("2d");
+                    ctx.clearRect(0, 0, width, height);
+                    if (alp <= 0.01 || width <= 2 || height <= 2) return;
+                    var r = Math.min(pill.radius, height / 2);
+                    var c1 = dndInnerGlowOverlay.c1;
+                    var c2 = dndInnerGlowOverlay.c2;
+                    var th = Math.max(1.2, dndInnerGlowOverlay.thick * 0.65) * root.s;
+                    var phase = prog * Math.PI * 2.4;
+
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.moveTo(r, 0);
+                    ctx.lineTo(width - r, 0);
+                    ctx.arcTo(width, 0, width, r, r);
+                    ctx.lineTo(width, height - r);
+                    ctx.arcTo(width, height, width - r, height, r);
+                    ctx.lineTo(r, height);
+                    ctx.arcTo(0, height, 0, height - r, r);
+                    ctx.lineTo(0, r);
+                    ctx.arcTo(0, 0, r, 0, r);
+                    ctx.closePath();
+                    ctx.clip();
+
+                    // Soft ambient tint
+                    ctx.fillStyle = Qt.rgba(c1.r, c1.g, c1.b, 0.14 * alp);
+                    ctx.fillRect(0, 0, width, height);
+
+                    // 3 flowing sine waves (media-player style)
+                    for (var wIdx = 0; wIdx < 3; wIdx++) {
+                        var col = wIdx === 1 ? c2 : c1;
+                        var amp = height * (0.20 + wIdx * 0.06);
+                        var freq = (0.045 + wIdx * 0.014) / Math.max(0.5, root.s);
+                        var midY = height * (0.50 + (wIdx - 1) * 0.08);
+                        var ph = phase * (1.0 + wIdx * 0.14) + wIdx * 1.9;
+
+                        ctx.beginPath();
+                        for (var x = 0; x <= width; x += 3) {
+                            var y = midY + Math.sin(x * freq + ph) * amp;
+                            if (x === 0) ctx.moveTo(x, y);
+                            else ctx.lineTo(x, y);
+                        }
+                        ctx.strokeStyle = Qt.rgba(col.r, col.g, col.b, (0.78 - wIdx * 0.18) * alp);
+                        ctx.lineWidth = Math.max(1.0, th * (1.0 - wIdx * 0.18));
+                        ctx.stroke();
+
+                        ctx.lineTo(width, height);
+                        ctx.lineTo(0, height);
+                        ctx.closePath();
+                        ctx.fillStyle = Qt.rgba(col.r, col.g, col.b, (0.16 - wIdx * 0.03) * alp);
+                        ctx.fill();
+                    }
+                    ctx.restore();
+                }
+            }
+
+            // 3. SHIMMER (INNER): Dual-color gradient flow sweeping inside the island
+            Canvas {
+                id: innerShimmerCanvas
+                width: visible ? parent.width : 0
+                height: visible ? parent.height : 0
+                visible: dndInnerGlowOverlay.visible && dndInnerGlowOverlay.fx === "shimmer_inner"
+                property real prog: root.dndGlowProg
+                property real alp: root.dndGlowAlpha
+                onProgChanged: if (visible) requestPaint()
+                onAlpChanged: if (visible) requestPaint()
+                onPaint: {
+                    var ctx = getContext("2d");
+                    ctx.clearRect(0, 0, width, height);
+                    if (alp <= 0.01 || width <= 2 || height <= 2) return;
+                    var r = Math.min(pill.radius, height / 2);
+                    var c1 = dndInnerGlowOverlay.c1;
+                    var c2 = dndInnerGlowOverlay.c2;
+                    var boost = Math.min(0.92, 0.45 + dndInnerGlowOverlay.thick * 0.05);
+                    var shift = (prog * 2.4 - 0.7) * width;
+
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.moveTo(r, 0);
+                    ctx.lineTo(width - r, 0);
+                    ctx.arcTo(width, 0, width, r, r);
+                    ctx.lineTo(width, height - r);
+                    ctx.arcTo(width, height, width - r, height, r);
+                    ctx.lineTo(r, height);
+                    ctx.arcTo(0, height, 0, height - r, r);
+                    ctx.lineTo(0, r);
+                    ctx.arcTo(0, 0, r, 0, r);
+                    ctx.closePath();
+                    ctx.clip();
+
+                    var grad = ctx.createLinearGradient(shift - width * 0.55, 0, shift + width * 0.55, height * 0.4);
+                    grad.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.0));
+                    grad.addColorStop(0.28, Qt.rgba(c1.r, c1.g, c1.b, boost * 0.75 * alp));
+                    grad.addColorStop(0.50, Qt.rgba(1.0, 1.0, 1.0, boost * 0.55 * alp));
+                    grad.addColorStop(0.72, Qt.rgba(c2.r, c2.g, c2.b, boost * 0.75 * alp));
+                    grad.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.0));
+                    ctx.fillStyle = grad;
+                    ctx.fillRect(0, 0, width, height);
+                    ctx.restore();
+                }
+            }
             }
         }
 
@@ -6241,8 +2939,23 @@ Window {
                     return;
                 }
                 if (root.mode === "control_center") {
-                    if (root.subMenu !== "") {
+                    if (root.btSettingsOpen) {
+                        root.btSettingsOpen = false;
+                    } else if (root.subMenu !== "") {
                         Bridge.closeSubMenu();
+                    } else if (root.powerMenuOpen) {
+                        root.powerMenuOpen = false;
+                    } else if (root.notifMutedOpen) {
+                        root.notifMutedOpen = false;
+                    } else if (root.ctxTaskIdx >= 0) {
+                        root.ctxTaskIdx = -1;
+                    } else if (root.ctxAppIdx >= 0) {
+                        root.ctxAppIdx = -1;
+                    } else if (root.ctxNotifId >= 0) {
+                        root.ctxNotifId = -1;
+                    } else if (root.ccEditMode) {
+                        Bridge.cancelCcEdit();
+                        root.ccEditMode = false;
                     } else {
                         Bridge.closeControlCenter();
                     }
@@ -6260,20 +2973,20 @@ Window {
             }
         }
 
-        // 0. IN-ISLAND TYPE-TO-SEARCH VIEW (Active whenever hovering & typing on the Dynamic Island; hides clock!)
+        // 0. IN-ISLAND TYPE-TO-SEARCH VIEW (Active whenever hovering, desktop-focused, or hotkey-triggered; zero hit-area until searching so clock clicks always open Control Center!)
         Column {
-            anchors.fill: parent
-            anchors.leftMargin: 11 * root.s
-            anchors.rightMargin: 11 * root.s
-            anchors.topMargin: 5 * root.s
-            anchors.bottomMargin: 5 * root.s
+            x: root.isSearching ? 11 * root.s : 0
+            y: root.isSearching ? 5 * root.s : 0
+            width: root.isSearching ? Math.max(0, parent.width - 22 * root.s) : 0
+            height: root.isSearching ? Math.max(0, parent.height - 10 * root.s) : 0
+            clip: !root.isSearching
             spacing: 6 * root.s
             visible: root.mode !== "control_center" && (root.isHovered || root.isSearching)
             opacity: root.isSearching ? 1.0 : 0.0
 
             Item {
                 width: parent.width
-                height: 24 * root.s
+                height: root.isSearching ? 24 * root.s : 0
 
                 SysIcon {
                     id: islSearchIcon
@@ -6319,8 +3032,8 @@ Window {
                     font.pixelSize: Bridge.fontSize * root.s
                     font.bold: true
                     clip: true
-                    selectByMouse: true
-                    text: Bridge.searchQuery
+                    selectByMouse: root.isSearching
+                    Component.onCompleted: text = Bridge.searchQuery
                     onTextEdited: {
                         root.searchSelIdx = 0;
                         root.ctxSearchIdx = -1;
@@ -6329,6 +3042,7 @@ Window {
                     Keys.onPressed: function(event) {
                         if (event.key === Qt.Key_Escape) {
                             Bridge.clearSearch();
+                            Bridge.setDesktopFocused(false);
                             event.accepted = true;
                         } else if (event.key === Qt.Key_Down) {
                             if (Bridge.searchResults.length > 0) {
@@ -6359,7 +3073,12 @@ Window {
         // 1. IDLE VIEW (Hidden immediately as soon as the user starts typing!)
         Row {
             anchors.centerIn: parent
-            visible: root.mode === "idle" && !root.isSearching
+            opacity: (root.mode === "idle" && !root.isSearching) ? 1.0 : 0.0
+            visible: (root.mode === "idle" && !root.isSearching) || opacity > 0.02
+            Behavior on opacity {
+                enabled: !Bridge.reduceMotion
+                NumberAnimation { duration: 95; easing.type: Easing.OutQuad }
+            }
 
             Text {
                 id: clockTxt
@@ -6389,11 +3108,17 @@ Window {
         // 2. COMPACT MEDIA VIEW (Hidden when typing in search!)
         Item {
             id: cmpTaskStage
-            anchors.fill: parent
-            anchors.leftMargin: 9 * root.s
-            anchors.rightMargin: 9 * root.s
-            visible: root.mode === "media_compact" && !root.isSearching
-            opacity: root.mode === "media_compact" ? root.taskSwitchOpacity : 1.0
+            anchors.centerIn: parent
+            width: Math.max(106, Bridge.primaryTaskKind === "media" ? Math.max(142, Bridge.idleWidth + 52) : Math.max(106, Bridge.idleWidth + 16)) * root.s - 18 * root.s
+            height: root.compactBubbleSz
+            property real cmpFade: (root.mode === "media_compact" && !root.isSearching) ? 1.0 : 0.0
+            Behavior on cmpFade {
+                enabled: !Bridge.reduceMotion
+                NumberAnimation { duration: 100; easing.type: Easing.OutQuad }
+            }
+            opacity: cmpFade * (root.mode === "media_compact" ? root.taskSwitchOpacity : 1.0)
+            visible: (root.mode === "media_compact" && !root.isSearching) || cmpFade > 0.02
+            enabled: root.mode === "media_compact" && !root.isSearching
             transform: Translate {
                 y: root.mode === "media_compact" ? (root.taskSwitchOffset * 0.42) : 0
             }
@@ -6424,13 +3149,12 @@ Window {
             }
 
             // When primaryTaskKind === "clock": shows centered Clock; when swapped to "media": shows Track Title!
-            Text {
+            MarqueeText {
                 text: Bridge.primaryTaskKind === "clock" ? clockTxt.text : Bridge.trackTitle
                 color: Bridge.textColor
-                font.family: (Bridge.primaryTaskKind === "clock" && root.activeClockFont !== "") ? root.activeClockFont : root.defaultFontFamily
-                font.pixelSize: Bridge.fontSize * root.s
-                font.bold: true
-                elide: Text.ElideRight
+                fontFamily: (Bridge.primaryTaskKind === "clock" && root.activeClockFont !== "") ? root.activeClockFont : root.defaultFontFamily
+                fontPixelSize: Bridge.fontSize * root.s
+                fontBold: true
                 horizontalAlignment: Bridge.primaryTaskKind === "clock" ? Text.AlignHCenter : Text.AlignLeft
                 anchors.left: cmpAppIconBox.right
                 anchors.right: cmpEqBars.left
@@ -6466,8 +3190,16 @@ Window {
 
         // 3. EXPANDED MEDIA & CLOCK VIEW (seek bar + wheel task cycling + stacked cards behind island!)
         Item {
-            anchors.fill: parent
-            visible: root.mode === "media_expanded" && !root.isSearching
+            anchors.centerIn: parent
+            width: 296 * root.s
+            height: 78 * root.s
+            opacity: (root.mode === "media_expanded" && !root.isSearching) ? 1.0 : 0.0
+            visible: (root.mode === "media_expanded" && !root.isSearching) || opacity > 0.02
+            enabled: root.mode === "media_expanded" && !root.isSearching
+            Behavior on opacity {
+                enabled: !Bridge.reduceMotion
+                NumberAnimation { duration: 95; easing.type: Easing.OutQuad }
+            }
 
             MediaBgEffect {
                 cornerRadius: pill.radius
@@ -6585,30 +3317,16 @@ Window {
                         anchors.leftMargin: 5 * root.s
                         anchors.verticalCenter: parent.verticalCenter
 
-                        Rectangle {
-                            id: expArtMask
-                            anchors.fill: parent
-                            radius: 10 * root.s
-                            layer.enabled: true
-                            visible: false
-                        }
-
                         Image {
                             id: artImg
                             anchors.fill: parent
+                            anchors.margins: 1
                             source: Bridge.trackArt !== "" ? Bridge.trackArt : Bridge.playerIconUrl
                             fillMode: Image.PreserveAspectCrop
                             asynchronous: true
+                            cache: false
                             sourceSize.width: 96
                             sourceSize.height: 96
-                            visible: false
-                        }
-
-                        MultiEffect {
-                            anchors.fill: artImg
-                            source: artImg
-                            maskEnabled: true
-                            maskSource: expArtMask
                             visible: artImg.status === Image.Ready
                         }
 
@@ -6661,20 +3379,18 @@ Window {
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 2 * root.s
 
-                        Text {
+                        MarqueeText {
                             text: Bridge.trackTitle || "Medya"
                             color: Bridge.textColor
-                            font.pixelSize: (Bridge.fontSize + 1) * root.s
-                            font.bold: true
-                            elide: Text.ElideRight
+                            fontPixelSize: (Bridge.fontSize + 1) * root.s
+                            fontBold: true
                             width: parent.width
                         }
 
-                        Text {
+                        MarqueeText {
                             text: Bridge.trackArtist
                             color: "#cbd5e1"
-                            font.pixelSize: Math.max(9, Bridge.fontSize - 1) * root.s
-                            elide: Text.ElideRight
+                            fontPixelSize: Math.max(9, Bridge.fontSize - 1) * root.s
                             width: parent.width
                         }
                     }
@@ -6745,10 +3461,16 @@ Window {
 
         // 5. NOTIFICATION VIEW
         Item {
-            anchors.fill: parent
-            anchors.leftMargin: 10 * root.s
-            anchors.rightMargin: 12 * root.s
-            visible: root.mode === "notification"
+            anchors.centerIn: parent
+            width: ((Bridge.notifActions.length > 0 ? 300 : 276) - 22) * root.s
+            height: (Bridge.notifActions.length > 0 ? 74 : 48) * root.s
+            opacity: root.mode === "notification" ? 1.0 : 0.0
+            visible: root.mode === "notification" || opacity > 0.02
+            enabled: root.mode === "notification"
+            Behavior on opacity {
+                enabled: !Bridge.reduceMotion
+                NumberAnimation { duration: 95; easing.type: Easing.OutQuad }
+            }
 
             Item {
                 id: notifTopRow
@@ -6796,20 +3518,18 @@ Window {
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 1
 
-                    Text {
+                    MarqueeText {
                         text: Bridge.notifTitle
                         color: Bridge.textColor
-                        font.pixelSize: Bridge.fontSize * root.s
-                        font.bold: true
-                        elide: Text.ElideRight
+                        fontPixelSize: Bridge.fontSize * root.s
+                        fontBold: true
                         width: parent.width
                     }
 
-                    Text {
+                    MarqueeText {
                         text: Bridge.notifBody
                         color: "#cbd5e1"
-                        font.pixelSize: Math.max(9, Bridge.fontSize - 1) * root.s
-                        elide: Text.ElideRight
+                        fontPixelSize: Math.max(9, Bridge.fontSize - 1) * root.s
                         width: parent.width
                     }
                 }
@@ -6863,15 +3583,14 @@ Window {
                         border.width: 1
                         border.color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.45)
 
-                        Text {
+                        MarqueeText {
                             anchors.centerIn: parent
                             width: parent.width - 10 * root.s
                             text: modelData.label || ""
                             color: Bridge.textColor
-                            font.pixelSize: 9.5 * root.s
-                            font.bold: true
+                            fontPixelSize: 9.5 * root.s
+                            fontBold: true
                             horizontalAlignment: Text.AlignHCenter
-                            elide: Text.ElideRight
                         }
 
                         MouseArea {
@@ -6888,16 +3607,33 @@ Window {
         // 6. CONTROL CENTER MAIN VIEW (page 1 = controls, page 2 = apps and extra toggles)
         Column {
             id: ccMainCol
-            anchors.fill: parent
-            anchors.margins: 12 * root.s
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: 12 * root.s
+            width: root.ccContentW
             spacing: 8 * root.s
-            visible: root.mode === "control_center" && root.subMenu === ""
+            opacity: (root.mode === "control_center" && root.subMenu === "") ? 1.0 : 0.0
+            visible: (root.mode === "control_center" && root.subMenu === "") || opacity > 0.02
+            enabled: root.mode === "control_center" && root.subMenu === ""
+            Behavior on opacity {
+                enabled: !Bridge.reduceMotion
+                NumberAnimation { duration: 90; easing.type: Easing.OutQuad }
+            }
 
             // Top Header: stats (or the search box when every stat is hidden) + Power + Settings
             Item {
                 id: ccHeader
                 width: parent.width
                 height: 28 * root.s
+
+                WheelHandler {
+                    target: null
+                    acceptedDevices: PointerDevice.AllDevices
+                    orientation: Qt.Vertical | Qt.Horizontal
+                    onWheel: function(event) {
+                        root.switchPageByWheel(event);
+                        event.accepted = true;
+                    }
+                }
 
                 CcSearchBar {
                     id: ccSearchTop
@@ -7302,6 +4038,26 @@ Window {
                                     anchors.fill: parent
                                     onClicked: Bridge.setCcTileStyle(root.activeTabId === "controls" ? "controls" : "apps", modelData.k)
                                 }
+                            }
+                        }
+
+                        Rectangle {
+                            width: tileLblToggleTxt.implicitWidth + 12 * root.s
+                            height: 19 * root.s
+                            radius: 9.5 * root.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: Bridge.showCcTileLabels ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.25) : Qt.rgba(1, 1, 1, 0.10)
+                            Text {
+                                id: tileLblToggleTxt
+                                anchors.centerIn: parent
+                                text: Bridge.tr.btn_sc_labels || "İsimler"
+                                color: Bridge.showCcTileLabels ? Bridge.accentColor : "#94a3b8"
+                                font.pixelSize: 8.2 * root.s
+                                font.bold: true
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: Bridge.toggleCcTileLabels()
                             }
                         }
                     }
@@ -7872,14 +4628,13 @@ Window {
                                             }
                                         }
 
-                                        Text {
+                                        MarqueeText {
                                             width: parent.width - ((modelData.time || "") !== "" ? (calEvTimeTxt.implicitWidth + 14 * root.s) : 0)
                                             anchors.verticalCenter: parent.verticalCenter
                                             text: modelData.title || ""
                                             color: modelData.done ? "#64748b" : Bridge.textColor
-                                            font.pixelSize: 9.3 * root.s
-                                            font.strikeout: modelData.done
-                                            elide: Text.ElideRight
+                                            fontPixelSize: 9.3 * root.s
+                                            fontStrikeout: Boolean(modelData.done)
 
                                             MouseArea {
                                                 anchors.fill: parent
@@ -8105,7 +4860,7 @@ Window {
                                         visible: status === Image.Ready && String(model.iconUrl || "") !== ""
                                     }
 
-                                    Text {
+                                    MarqueeText {
                                         anchors.left: tmIcon.right
                                         anchors.right: parent.right
                                         anchors.leftMargin: 5 * root.s
@@ -8113,9 +4868,8 @@ Window {
                                         anchors.verticalCenter: parent.verticalCenter
                                         text: model.procCount > 1 ? (model.name + " (" + model.procCount + ")") : model.name
                                         color: Bridge.textColor
-                                        font.pixelSize: 9.2 * root.s
-                                        font.bold: true
-                                        elide: Text.ElideRight
+                                        fontPixelSize: 9.2 * root.s
+                                        fontBold: true
                                     }
                                 }
 
@@ -8319,7 +5073,7 @@ Window {
                                 }
                             }
 
-                            // 2. Interactive Volume Slider
+                            // 2. Interactive Volume Slider + Audio Devices Button
                             Rectangle {
                                 width: parent.width
                                 height: 30 * root.s
@@ -8329,20 +5083,33 @@ Window {
 
                                 Row {
                                     anchors.fill: parent
-                                    anchors.leftMargin: 10 * root.s
-                                    anchors.rightMargin: 10 * root.s
-                                    spacing: 8 * root.s
+                                    anchors.leftMargin: 8 * root.s
+                                    anchors.rightMargin: 6 * root.s
+                                    spacing: 6 * root.s
 
-                                    SysIcon {
-                                        kind: Bridge.volMuted ? "mute" : "volume"
-                                        iconColor: Bridge.volMuted ? "#f43f5e" : Bridge.accentColor
-                                        width: 14 * root.s
-                                        height: 14 * root.s
+                                    Item {
+                                        width: 22 * root.s
+                                        height: 22 * root.s
                                         anchors.verticalCenter: parent.verticalCenter
+
+                                        SysIcon {
+                                            anchors.centerIn: parent
+                                            kind: Bridge.volMuted ? "mute" : "volume"
+                                            iconColor: Bridge.volMuted ? "#f43f5e" : Bridge.accentColor
+                                            width: 14 * root.s
+                                            height: 14 * root.s
+                                        }
+
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            enabled: !root.ccEditMode
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: Bridge.toggleMute()
+                                        }
                                     }
 
                                     Item {
-                                        width: parent.width - 68 * root.s
+                                        width: parent.width - 96 * root.s
                                         height: parent.height
                                         anchors.verticalCenter: parent.verticalCenter
 
@@ -8380,14 +5147,39 @@ Window {
                                         color: Bridge.textColor
                                         font.pixelSize: 10.5 * root.s
                                         font.bold: true
-                                        width: 32 * root.s
+                                        width: 30 * root.s
                                         horizontalAlignment: Text.AlignRight
                                         anchors.verticalCenter: parent.verticalCenter
+                                    }
+
+                                    Rectangle {
+                                        width: 22 * root.s
+                                        height: 22 * root.s
+                                        radius: 7 * root.s
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        color: audioBtnMa.containsMouse ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.24) : Qt.rgba(1, 1, 1, 0.10)
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "›"
+                                            color: audioBtnMa.containsMouse ? Bridge.accentColor : Bridge.textColor
+                                            font.pixelSize: 14 * root.s
+                                            font.bold: true
+                                        }
+
+                                        MouseArea {
+                                            id: audioBtnMa
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            enabled: !root.ccEditMode
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: Bridge.openSubMenu("audio")
+                                        }
                                     }
                                 }
                             }
 
-                            // 3. Interactive Brightness Slider
+                            // 3. Interactive Brightness Slider + Display & Theme Submenu Button
                             Rectangle {
                                 width: parent.width
                                 height: 30 * root.s
@@ -8401,16 +5193,29 @@ Window {
                                     anchors.rightMargin: 10 * root.s
                                     spacing: 8 * root.s
 
-                                    SysIcon {
-                                        kind: "brightness"
-                                        iconColor: "#fbbf24"
-                                        width: 14 * root.s
-                                        height: 14 * root.s
+                                    Item {
+                                        width: 22 * root.s
+                                        height: 22 * root.s
                                         anchors.verticalCenter: parent.verticalCenter
+
+                                        SysIcon {
+                                            anchors.centerIn: parent
+                                            kind: Bridge.nightLightOn ? "nightlight" : "brightness"
+                                            iconColor: Bridge.nightLightOn ? "#f59e0b" : "#fbbf24"
+                                            width: 14 * root.s
+                                            height: 14 * root.s
+                                        }
+
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            enabled: !root.ccEditMode
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: Bridge.toggleNightLight()
+                                        }
                                     }
 
                                     Item {
-                                        width: parent.width - 68 * root.s
+                                        width: parent.width - 96 * root.s
                                         height: parent.height
                                         anchors.verticalCenter: parent.verticalCenter
 
@@ -8448,9 +5253,34 @@ Window {
                                         color: Bridge.textColor
                                         font.pixelSize: 10.5 * root.s
                                         font.bold: true
-                                        width: 32 * root.s
+                                        width: 30 * root.s
                                         horizontalAlignment: Text.AlignRight
                                         anchors.verticalCenter: parent.verticalCenter
+                                    }
+
+                                    Rectangle {
+                                        width: 22 * root.s
+                                        height: 22 * root.s
+                                        radius: 7 * root.s
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        color: dispBtnMa.containsMouse ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.24) : Qt.rgba(1, 1, 1, 0.10)
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "›"
+                                            color: dispBtnMa.containsMouse ? Bridge.accentColor : Bridge.textColor
+                                            font.pixelSize: 14 * root.s
+                                            font.bold: true
+                                        }
+
+                                        MouseArea {
+                                            id: dispBtnMa
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            enabled: !root.ccEditMode
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: Bridge.openSubMenu("display")
+                                        }
                                     }
                                 }
                             }
@@ -8553,19 +5383,17 @@ Window {
                                         anchors.rightMargin: 8 * root.s
                                         anchors.verticalCenter: parent.verticalCenter
 
-                                        Text {
+                                        MarqueeText {
                                             text: Bridge.trackTitle || "Medya"
                                             color: Bridge.textColor
-                                            font.pixelSize: 11 * root.s
-                                            font.bold: true
-                                            elide: Text.ElideRight
+                                            fontPixelSize: 11 * root.s
+                                            fontBold: true
                                             width: parent.width
                                         }
-                                        Text {
+                                        MarqueeText {
                                             text: Bridge.trackArtist
                                             color: "#cbd5e1"
-                                            font.pixelSize: 9.5 * root.s
-                                            elide: Text.ElideRight
+                                            fontPixelSize: 9.5 * root.s
                                             width: parent.width
                                         }
                                     }
@@ -8687,15 +5515,14 @@ Window {
                                                 mipmap: true
                                             }
 
-                                            Text {
+                                            MarqueeText {
                                                 anchors.horizontalCenter: parent.horizontalCenter
                                                 text: modelData.name || "Uygulama"
                                                 color: Bridge.textColor
-                                                font.pixelSize: (Bridge.ccShortcutSize === "compact" ? 8.2 : 9) * root.s
-                                                font.bold: true
+                                                fontPixelSize: (Bridge.ccShortcutSize === "compact" ? 8.2 : 9) * root.s
+                                                fontBold: true
                                                 width: scItemRect.width - 6 * root.s
                                                 horizontalAlignment: Text.AlignHCenter
-                                                elide: Text.ElideRight
                                                 visible: Bridge.showShortcutLabels
                                             }
                                         }
@@ -8850,7 +5677,7 @@ Window {
                                 ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.24)
                                 : Qt.rgba(1, 1, 1, 0.05)
 
-                            Text {
+                            MarqueeText {
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 anchors.leftMargin: 10 * root.s
@@ -8858,9 +5685,8 @@ Window {
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: modelData.label
                                 color: Bridge.textColor
-                                font.pixelSize: 10 * root.s
-                                font.bold: actHover.containsMouse
-                                elide: Text.ElideRight
+                                fontPixelSize: 10 * root.s
+                                fontBold: actHover.containsMouse
                             }
 
                             MouseArea {
@@ -9381,12 +6207,11 @@ Window {
                                     Row {
                                         width: parent.width
                                         spacing: 5 * root.s
-                                        Text {
+                                        MarqueeText {
                                             text: modelData.title || ""
                                             color: Bridge.textColor
-                                            font.pixelSize: 10 * root.s
-                                            font.bold: true
-                                            elide: Text.ElideRight
+                                            fontPixelSize: 10 * root.s
+                                            fontBold: true
                                             width: Math.max(20, parent.width - nTimeTxt.implicitWidth - 5 * root.s)
                                         }
                                         Text {
@@ -9398,12 +6223,11 @@ Window {
                                         }
                                     }
 
-                                    Text {
+                                    MarqueeText {
                                         width: parent.width
                                         text: modelData.body || ""
                                         color: "#cbd5e1"
-                                        font.pixelSize: 9 * root.s
-                                        elide: Text.ElideRight
+                                        fontPixelSize: 9 * root.s
                                     }
                                 }
 
@@ -9457,15 +6281,14 @@ Window {
                                         border.width: 1
                                         border.color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.42)
 
-                                        Text {
+                                        MarqueeText {
                                             anchors.centerIn: parent
                                             width: parent.width - 8 * root.s
                                             text: modelData.label || ""
                                             color: Bridge.textColor
-                                            font.pixelSize: 8.8 * root.s
-                                            font.bold: true
+                                            fontPixelSize: 8.8 * root.s
+                                            fontBold: true
                                             horizontalAlignment: Text.AlignHCenter
-                                            elide: Text.ElideRight
                                         }
 
                                         MouseArea {
@@ -9482,10 +6305,28 @@ Window {
                 }
             }
 
-            // Bottom Footer: System Stats (Left) + Center/Right Arrows & Dots
+            // Bottom Footer: System Stats (Left) + Center/Right Arrows & Dots (Supports Wheel Page Switching across bottom strip!)
             Item {
+                id: ccFooterBar
                 width: parent.width
                 height: 20 * root.s
+
+                Item {
+                    x: -12 * root.s
+                    y: -8 * root.s
+                    width: parent.width + 24 * root.s
+                    height: parent.height + 20 * root.s
+
+                    WheelHandler {
+                        target: null
+                        acceptedDevices: PointerDevice.AllDevices
+                        orientation: Qt.Vertical | Qt.Horizontal
+                        onWheel: function(event) {
+                            root.switchPageByWheel(event);
+                            event.accepted = true;
+                        }
+                    }
+                }
 
                 Row {
                     id: ccStatsRow
@@ -9563,12 +6404,16 @@ Window {
             }
         }
 
-        // 7. IN-ISLAND WI-FI MENU
-        Column {
+        // 7. IN-ISLAND WI-FI MENU (Lazy-loaded)
+        Loader {
+            id: wifiMenuLoader
             anchors.fill: parent
             anchors.margins: 12 * root.s
+            active: root.mode === "control_center" && root.subMenu === "wifi"
+            visible: active
+            sourceComponent: Column {
+            width: wifiMenuLoader.width
             spacing: 8 * root.s
-            visible: root.mode === "control_center" && root.subMenu === "wifi"
 
             Item {
                 width: parent.width
@@ -9710,7 +6555,7 @@ Window {
                             anchors.verticalCenter: parent.verticalCenter
                         }
 
-                        Text {
+                        MarqueeText {
                             anchors.left: wnIcon.right
                             anchors.right: wnStatus.left
                             anchors.leftMargin: 8 * root.s
@@ -9718,9 +6563,8 @@ Window {
                             anchors.verticalCenter: parent.verticalCenter
                             text: modelData.ssid
                             color: Bridge.textColor
-                            font.pixelSize: 10.5 * root.s
-                            font.bold: modelData.connected
-                            elide: Text.ElideRight
+                            fontPixelSize: 10.5 * root.s
+                            fontBold: Boolean(modelData.connected)
                         }
 
                         Text {
@@ -9743,14 +6587,19 @@ Window {
                     }
                 }
             }
+            }
         }
 
-        // 8. IN-ISLAND BLUETOOTH MENU (With Built-in Bluetooth Settings Menu!)
-        Column {
+        // 8. IN-ISLAND BLUETOOTH MENU (Lazy-loaded)
+        Loader {
+            id: btMenuLoader
             anchors.fill: parent
             anchors.margins: 12 * root.s
+            active: root.mode === "control_center" && root.subMenu === "bluetooth"
+            visible: active
+            sourceComponent: Column {
+            width: btMenuLoader.width
             spacing: 8 * root.s
-            visible: root.mode === "control_center" && root.subMenu === "bluetooth"
 
             Item {
                 width: parent.width
@@ -9887,7 +6736,7 @@ Window {
                             anchors.verticalCenter: parent.verticalCenter
                         }
 
-                        Text {
+                        MarqueeText {
                             anchors.left: btdIcon.right
                             anchors.right: btdStatus.left
                             anchors.leftMargin: 8 * root.s
@@ -9895,16 +6744,17 @@ Window {
                             anchors.verticalCenter: parent.verticalCenter
                             text: modelData.name
                             color: Bridge.textColor
-                            font.pixelSize: 10.5 * root.s
-                            font.bold: modelData.connected
-                            elide: Text.ElideRight
+                            fontPixelSize: 10.5 * root.s
+                            fontBold: Boolean(modelData.connected)
                         }
 
                         Text {
                             id: btdStatus
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
-                            text: modelData.connected ? "Bağlı • Kes" : "Bağlan"
+                            text: modelData.connected
+                                ? (((modelData.battery !== undefined && modelData.battery >= 0) ? (modelData.battery + "% • ") : "") + "Bağlı • Kes")
+                                : "Bağlan"
                             color: modelData.connected ? "#4ade80" : Bridge.accentColor
                             font.pixelSize: 9.5 * root.s
                             font.bold: true
@@ -9917,234 +6767,1067 @@ Window {
                     }
                 }
             }
-        }
-    }
-
-    // Top-Layer Cursor Overlay for Fullscreen Gamescope / Counter-Strike 2 (Renders cursor ON TOP of Dynamic Island!)
-    Image {
-        id: fsSoftwareCursor
-        z: 99999
-        x: Bridge.fsCursorX - 2
-        y: Bridge.fsCursorY - 2
-        width: 24
-        height: 24
-        visible: root.fsHidden && Bridge.fsCursorVisible
-        sourceSize.width: 24
-        sourceSize.height: 24
-        source: "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M2 2v16.5l4.2-4 3.2 7 2.8-1.3-3.2-7h5.8z' fill='%23ffffff' stroke='%2308090c' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E"
-    }
-}
-"""
-
-
-class _KWinDBusAdapter(QObject):
-    """Minimal least-privilege DBus adapter exposing ONLY fullscreen & cursor peek callbacks to KWin."""
-
-    def __init__(self, bridge: DynaisBridge):
-        super().__init__(bridge)
-        self._bridge = bridge
-
-    @Slot(bool)
-    def setFullscreen(self, is_fs: bool):
-        self._bridge.setFullscreen(is_fs)
-
-    @Slot(bool)
-    def setCursorPeek(self, peek: bool):
-        self._bridge.setCursorPeek(peek)
-
-
-def setup_kwin_fullscreen_watcher(bridge: DynaisBridge):
-    kwin_loaded = False
-    try:
-        bus = QDBusConnection.sessionBus()
-        bus.registerService("org.dynais.Daemon")
-        bridge._kwin_dbus_adapter = _KWinDBusAdapter(bridge)
-        bus.registerObject("/Dynais", bridge._kwin_dbus_adapter, QDBusConnection.ExportAllSlots)
-
-        import dbus
-
-        sbus = dbus.SessionBus()
-        scripting = dbus.Interface(
-            sbus.get_object("org.kde.KWin", "/Scripting"),
-            "org.kde.kwin.Scripting",
-        )
-        if scripting.isScriptLoaded("dynais_fs_watcher"):
-            scripting.unloadScript("dynais_fs_watcher")
-
-        js_path = RUNTIME_DIR / "dynais_fs_watcher.js"
-        js_code = """
-var isCurrentFs = false;
-var lastKwinPeek = false;
-
-function evaluateWindow(w) {
-    if (!w || w.desktopWindow || w.dock || w.specialWindow || w.popupWindow || workspace.showingDesktop) {
-        isCurrentFs = false;
-        callDBus("org.dynais.Daemon", "/Dynais", "", "setFullscreen", false);
-        return;
-    }
-    var fs = Boolean(w.fullScreen);
-    var sg = workspace.activeScreen ? workspace.activeScreen.geometry : {x: 0, y: 0, width: 1920, height: 1080};
-    var rcl = String(w.resourceClass || "").toLowerCase();
-    if (rcl === "plasmashell" || rcl === "org.kde.plasmashell") {
-        fs = false;
-    } else if (!fs && w.normalWindow !== false && w.noBorder && w.frameGeometry) {
-        if (w.frameGeometry.width >= sg.width - 12 && w.frameGeometry.height >= sg.height - 12) {
-            fs = true;
-        }
-    }
-    var rc = String(w.resourceClass || "").toLowerCase();
-    var rn = String(w.resourceName || "").toLowerCase();
-    if (!fs && (rc.indexOf("gamescope") !== -1 || rc.indexOf("cs2") !== -1 || rn.indexOf("gamescope") !== -1 || rn.indexOf("cs2") !== -1)) {
-        if (w.frameGeometry && w.frameGeometry.width >= sg.width * 0.85 && w.frameGeometry.height >= sg.height * 0.85) {
-            fs = true;
-        }
-    }
-    isCurrentFs = fs;
-    callDBus("org.dynais.Daemon", "/Dynais", "", "setFullscreen", fs);
-}
-
-if (workspace.cursorPosChanged) {
-    workspace.cursorPosChanged.connect(function() {
-        if (!isCurrentFs) {
-            if (lastKwinPeek) {
-                lastKwinPeek = false;
-                callDBus("org.dynais.Daemon", "/Dynais", "", "setCursorPeek", false);
             }
-            return;
         }
-        var sg = workspace.activeScreen ? workspace.activeScreen.geometry : {x: 0, y: 0, width: 1920, height: 1080};
-        var p = workspace.cursorPos;
-        var cx = sg.x + sg.width / 2;
-        var hitW = lastKwinPeek ? 190 : 135;
-        var hitH = lastKwinPeek ? 95 : 44;
-        var peek = (p.y >= sg.y && p.y <= sg.y + hitH) && (Math.abs(p.x - cx) <= hitW);
-        if (peek !== lastKwinPeek) {
-            lastKwinPeek = peek;
-            callDBus("org.dynais.Daemon", "/Dynais", "", "setCursorPeek", peek);
+
+        // 9. IN-ISLAND AUDIO INPUT & OUTPUT DEVICES MENU (Lazy-loaded)
+        Loader {
+            id: audioMenuLoader
+            anchors.fill: parent
+            anchors.margins: 12 * root.s
+            active: root.mode === "control_center" && root.subMenu === "audio"
+            visible: active
+            sourceComponent: Column {
+            width: audioMenuLoader.width
+            spacing: 7 * root.s
+
+            // Header Bar
+            Item {
+                width: parent.width
+                height: 24 * root.s
+
+                Rectangle {
+                    width: 58 * root.s; height: 24 * root.s; radius: 12 * root.s
+                    color: Qt.rgba(1, 1, 1, 0.10)
+                    anchors.left: parent.left
+                    Text {
+                        anchors.centerIn: parent
+                        text: "‹ " + (Bridge.tr.back || "Geri")
+                        color: Bridge.textColor
+                        font.pixelSize: 10 * root.s
+                        font.bold: true
+                    }
+                    MouseArea { anchors.fill: parent; onClicked: Bridge.closeSubMenu() }
+                }
+
+                Text {
+                    anchors.centerIn: parent
+                    text: Bridge.audioScanning ? (Bridge.tr.scanning || "Taranıyor...") : (Bridge.tr.audio_devices_title || "Ses Cihazları")
+                    color: Bridge.textColor
+                    font.pixelSize: 11.5 * root.s
+                    font.bold: true
+                }
+
+                Rectangle {
+                    width: 48 * root.s; height: 24 * root.s; radius: 12 * root.s
+                    color: Qt.rgba(1, 1, 1, 0.10)
+                    anchors.right: parent.right
+                    Text {
+                        anchors.centerIn: parent
+                        text: Bridge.tr.scan || "Yenile"
+                        color: Bridge.accentColor
+                        font.pixelSize: 10 * root.s
+                        font.bold: true
+                    }
+                    MouseArea { anchors.fill: parent; onClicked: Bridge.refreshAudioDevices() }
+                }
+            }
+
+            // Scrollable Output & Input Devices Lists
+            Flickable {
+                width: parent.width
+                height: 184 * root.s
+                contentWidth: width
+                contentHeight: audioListsCol.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+
+                Column {
+                    id: audioListsCol
+                    width: parent.width
+                    spacing: 6 * root.s
+
+                    // OUTPUT DEVICES SECTION
+                    Text {
+                        text: Bridge.tr.audio_outputs || "Çıkış Cihazları (Hoparlör / Kulaklık)"
+                        color: Qt.rgba(1, 1, 1, 0.62)
+                        font.pixelSize: 9.5 * root.s
+                        font.bold: true
+                    }
+
+                    Repeater {
+                        model: Bridge.audioOutputs
+                        delegate: Rectangle {
+                            width: audioListsCol.width
+                            height: 30 * root.s
+                            radius: 8 * root.s
+                            color: modelData.active ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.22) : Qt.rgba(1, 1, 1, 0.07)
+                            border.width: modelData.active ? 1 : 0
+                            border.color: Bridge.accentColor
+
+                            Item {
+                                anchors.fill: parent
+                                anchors.leftMargin: 9 * root.s
+                                anchors.rightMargin: 9 * root.s
+
+                                SysIcon {
+                                    id: outDevIcon
+                                    kind: modelData.muted ? "mute" : "volume"
+                                    iconColor: modelData.active ? Bridge.accentColor : Bridge.textColor
+                                    width: 13 * root.s
+                                    height: 13 * root.s
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+
+                                MarqueeText {
+                                    anchors.left: outDevIcon.right
+                                    anchors.right: outDevBadge.left
+                                    anchors.leftMargin: 7 * root.s
+                                    anchors.rightMargin: 6 * root.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData.desc
+                                    color: Bridge.textColor
+                                    fontPixelSize: 10 * root.s
+                                    fontBold: Boolean(modelData.active)
+                                }
+
+                                Text {
+                                    id: outDevBadge
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData.active ? "●" : (modelData.volPct + "%")
+                                    color: modelData.active ? "#4ade80" : Qt.rgba(1, 1, 1, 0.55)
+                                    font.pixelSize: 9.5 * root.s
+                                    font.bold: true
+                                }
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: Bridge.setDefaultAudioOutput(modelData.name)
+                            }
+                        }
+                    }
+
+                    Text {
+                        visible: Bridge.audioOutputs.length === 0
+                        text: Bridge.tr.audio_no_devices || "Ses cihazı bulunamadı"
+                        color: Qt.rgba(1, 1, 1, 0.45)
+                        font.pixelSize: 9.5 * root.s
+                    }
+
+                    // INPUT DEVICES SECTION
+                    Text {
+                        text: Bridge.tr.audio_inputs || "Giriş Cihazları (Mikrofon)"
+                        color: Qt.rgba(1, 1, 1, 0.62)
+                        font.pixelSize: 9.5 * root.s
+                        font.bold: true
+                        topPadding: 3 * root.s
+                    }
+
+                    Repeater {
+                        model: Bridge.audioInputs
+                        delegate: Rectangle {
+                            width: audioListsCol.width
+                            height: 30 * root.s
+                            radius: 8 * root.s
+                            color: modelData.active ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.22) : Qt.rgba(1, 1, 1, 0.07)
+                            border.width: modelData.active ? 1 : 0
+                            border.color: Bridge.accentColor
+
+                            Item {
+                                anchors.fill: parent
+                                anchors.leftMargin: 9 * root.s
+                                anchors.rightMargin: 9 * root.s
+
+                                Rectangle {
+                                    id: inDevDot
+                                    width: 7 * root.s
+                                    height: 7 * root.s
+                                    radius: 3.5 * root.s
+                                    color: modelData.active ? "#4ade80" : Qt.rgba(1, 1, 1, 0.35)
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+
+                                MarqueeText {
+                                    anchors.left: inDevDot.right
+                                    anchors.right: inDevBadge.left
+                                    anchors.leftMargin: 7 * root.s
+                                    anchors.rightMargin: 6 * root.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData.desc
+                                    color: Bridge.textColor
+                                    fontPixelSize: 10 * root.s
+                                    fontBold: Boolean(modelData.active)
+                                }
+
+                                Text {
+                                    id: inDevBadge
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData.active ? "●" : (modelData.volPct + "%")
+                                    color: modelData.active ? "#4ade80" : Qt.rgba(1, 1, 1, 0.55)
+                                    font.pixelSize: 9.5 * root.s
+                                    font.bold: true
+                                }
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: Bridge.setDefaultAudioInput(modelData.name)
+                            }
+                        }
+                    }
+
+                    Text {
+                        visible: Bridge.audioInputs.length === 0
+                        text: Bridge.tr.audio_no_devices || "Ses cihazı bulunamadı"
+                        color: Qt.rgba(1, 1, 1, 0.45)
+                        font.pixelSize: 9.5 * root.s
+                    }
+                }
+            }
+
+            // Bottom Microphone Gain & Mute Bar
+            Rectangle {
+                width: parent.width
+                height: 28 * root.s
+                radius: 9 * root.s
+                color: Qt.rgba(1, 1, 1, 0.08)
+
+                Row {
+                    anchors.fill: parent
+                    anchors.leftMargin: 9 * root.s
+                    anchors.rightMargin: 9 * root.s
+                    spacing: 7 * root.s
+
+                    Rectangle {
+                        width: 48 * root.s
+                        height: 20 * root.s
+                        radius: 6 * root.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: Bridge.micMuted ? Qt.rgba(0.96, 0.25, 0.37, 0.28) : Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.20)
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: Bridge.micMuted ? (Bridge.tr.silent || "Sessiz") : (Bridge.tr.audio_mic || "Mik.")
+                            color: Bridge.micMuted ? "#f43f5e" : Bridge.accentColor
+                            font.pixelSize: 9 * root.s
+                            font.bold: true
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Bridge.toggleMicMute()
+                        }
+                    }
+
+                    Item {
+                        width: parent.width - 96 * root.s
+                        height: parent.height
+                        anchors.verticalCenter: parent.verticalCenter
+
+                        Rectangle {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width
+                            height: 5 * root.s
+                            radius: 2.5 * root.s
+                            color: Qt.rgba(1, 1, 1, 0.16)
+
+                            Rectangle {
+                                width: parent.width * (Bridge.micMuted ? 0 : (Bridge.micPct / 100.0))
+                                height: parent.height
+                                radius: parent.radius
+                                color: Bridge.micMuted ? "#f43f5e" : Bridge.accentColor
+                            }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onPressed: function(mouse) {
+                                Bridge.setMicVolume(Math.round((mouse.x / width) * 100));
+                            }
+                            onPositionChanged: function(mouse) {
+                                if (pressed) {
+                                    Bridge.setMicVolume(Math.round((mouse.x / width) * 100));
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: Bridge.micMuted ? "0%" : (Bridge.micPct + "%")
+                        color: Bridge.textColor
+                        font.pixelSize: 9.5 * root.s
+                        font.bold: true
+                        width: 30 * root.s
+                        horizontalAlignment: Text.AlignRight
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                }
+            }
+            }
         }
-    });
-}
 
-function hookWindow(w) {
-    if (!w) return;
-    if (!w._dynaisHooked) {
-        w._dynaisHooked = true;
-        try {
-            w.fullScreenChanged.connect(function() {
-                if (workspace.activeWindow === w) evaluateWindow(w);
-            });
-        } catch (e) {}
-        try {
-            w.frameGeometryChanged.connect(function() {
-                if (workspace.activeWindow === w) evaluateWindow(w);
-            });
-        } catch (e) {}
+        // 10. IN-ISLAND DISPLAY, BRIGHTNESS, NIGHT LIGHT & THEME MENU (Lazy-loaded)
+        Loader {
+            id: displayMenuLoader
+            anchors.fill: parent
+            anchors.margins: 12 * root.s
+            active: root.mode === "control_center" && root.subMenu === "display"
+            visible: active
+            sourceComponent: Column {
+                id: dispMenuCol
+                width: displayMenuLoader.width
+                spacing: 7 * root.s
+
+                readonly property int safeIdx: Math.max(0, Math.min(root.selectedDisplayIdx, Math.max(0, Bridge.displayOutputs.length - 1)))
+                readonly property var curOut: Bridge.displayOutputs.length > 0 ? Bridge.displayOutputs[safeIdx] : null
+
+                readonly property var resEntries: (curOut && curOut.resolutions) ? curOut.resolutions : []
+
+                readonly property var hzModesForCurrentRes: {
+                    if (!curOut || !curOut.resolutions) return [];
+                    var targetRes = String(curOut.curRes || "");
+                    for (var i = 0; i < curOut.resolutions.length; i++) {
+                        if (String(curOut.resolutions[i].res || "") === targetRes) {
+                            return curOut.resolutions[i].rates || [];
+                        }
+                    }
+                    return curOut.resolutions.length > 0 ? (curOut.resolutions[0].rates || []) : [];
+                }
+
+                readonly property var curRateObj: {
+                    var rates = hzModesForCurrentRes;
+                    if (!curOut || rates.length === 0) return null;
+                    var curLbl = String(curOut.curHz || "");
+                    for (var i = 0; i < rates.length; i++) {
+                        if (String(rates[i].label || "") === curLbl) return rates[i];
+                    }
+                    return rates[0];
+                }
+
+                function applyRes(resEntry) {
+                    if (!curOut || !resEntry || !resEntry.rates || resEntry.rates.length === 0) return;
+                    var best = resEntry.rates[0];
+                    var curLbl = String(curOut.curHz || "");
+                    for (var i = 0; i < resEntry.rates.length; i++) {
+                        if (String(resEntry.rates[i].label || "") === curLbl) {
+                            best = resEntry.rates[i];
+                            break;
+                        }
+                    }
+                    Bridge.applyDisplayConfig(
+                        String(curOut.backend || ""),
+                        String(curOut.name || ""),
+                        String(resEntry.res || ""),
+                        Number(best.hz || 60),
+                        String(best.modeId || ""),
+                        String(curOut.curRot || "normal")
+                    );
+                }
+
+                function applyHzMode(rate) {
+                    if (!curOut || !rate) return;
+                    Bridge.applyDisplayConfig(
+                        String(curOut.backend || ""),
+                        String(curOut.name || ""),
+                        String(curOut.curRes || ""),
+                        Number(rate.hz || 60),
+                        String(rate.modeId || ""),
+                        String(curOut.curRot || "normal")
+                    );
+                }
+
+                function applyRot(rotStr) {
+                    if (!curOut) return;
+                    var r = curRateObj;
+                    Bridge.applyDisplayConfig(
+                        String(curOut.backend || ""),
+                        String(curOut.name || ""),
+                        String(curOut.curRes || ""),
+                        r ? Number(r.hz || 60) : 60.0,
+                        r ? String(r.modeId || "") : "",
+                        rotStr
+                    );
+                }
+
+                // Header Bar
+                Item {
+                    width: parent.width
+                    height: 24 * root.s
+
+                    Rectangle {
+                        width: 58 * root.s; height: 24 * root.s; radius: 12 * root.s
+                        color: Qt.rgba(1, 1, 1, 0.10)
+                        anchors.left: parent.left
+                        Text {
+                            anchors.centerIn: parent
+                            text: "‹ " + (Bridge.tr.back || "Geri")
+                            color: Bridge.textColor
+                            font.pixelSize: 10 * root.s
+                            font.bold: true
+                        }
+                        MouseArea { anchors.fill: parent; onClicked: Bridge.closeSubMenu() }
+                    }
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: Bridge.displayScanning
+                            ? (Bridge.tr.scanning || "Taranıyor...")
+                            : (Bridge.tr.display_menu_title || "Ekran & Parlaklık")
+                        color: Bridge.textColor
+                        font.pixelSize: 11.5 * root.s
+                        font.bold: true
+                    }
+
+                    Rectangle {
+                        width: 50 * root.s; height: 24 * root.s; radius: 12 * root.s
+                        color: Qt.rgba(1, 1, 1, 0.10)
+                        anchors.right: parent.right
+                        Text {
+                            anchors.centerIn: parent
+                            text: Bridge.tr.scan || "Tara"
+                            color: Bridge.accentColor
+                            font.pixelSize: 10 * root.s
+                            font.bold: true
+                        }
+                        MouseArea { anchors.fill: parent; onClicked: Bridge.refreshDisplays() }
+                    }
+                }
+
+                // NVIDIA-Style 10-Second Display Change Confirmation & Auto-Revert Banner
+                Rectangle {
+                    width: parent.width
+                    height: 48 * root.s
+                    radius: 10 * root.s
+                    visible: Bridge.displayConfirmSec > 0
+                    color: Qt.rgba(245/255, 158/255, 11/255, 0.16)
+                    border.width: 1
+                    border.color: "#f59e0b"
+                    clip: true
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.bottom: parent.bottom
+                        height: 3 * root.s
+                        width: parent.width * Math.max(0.0, Math.min(1.0, Bridge.displayConfirmSec / 10.0))
+                        color: "#f59e0b"
+                        Behavior on width { NumberAnimation { duration: 950; easing.type: Easing.Linear } }
+                    }
+
+                    Item {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10 * root.s
+                        anchors.rightMargin: 8 * root.s
+                        anchors.bottomMargin: 3 * root.s
+
+                        MarqueeText {
+                            anchors.left: parent.left
+                            anchors.right: dispConfirmBtns.left
+                            anchors.rightMargin: 6 * root.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: (Bridge.tr.display_confirm_q || "Değişiklikler kaydedilsin mi?") + " (" + Bridge.displayConfirmSec + " sn)"
+                            color: Bridge.textColor
+                            fontPixelSize: 9.8 * root.s
+                            fontBold: true
+                        }
+
+                        Row {
+                            id: dispConfirmBtns
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 5 * root.s
+
+                            Rectangle {
+                                width: revDispTxt.implicitWidth + 14 * root.s
+                                height: 24 * root.s
+                                radius: 8 * root.s
+                                color: Qt.rgba(239/255, 68/255, 68/255, 0.25)
+                                border.width: 1
+                                border.color: "#ef4444"
+
+                                Text {
+                                    id: revDispTxt
+                                    anchors.centerIn: parent
+                                    text: Bridge.tr.display_revert || "Geri Al"
+                                    color: "#fca5a5"
+                                    font.pixelSize: 9.2 * root.s
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: Bridge.revertDisplayChange()
+                                }
+                            }
+
+                            Rectangle {
+                                width: keepDispTxt.implicitWidth + 14 * root.s
+                                height: 24 * root.s
+                                radius: 8 * root.s
+                                color: "#10b981"
+
+                                Text {
+                                    id: keepDispTxt
+                                    anchors.centerIn: parent
+                                    text: Bridge.tr.display_keep || "Kaydet"
+                                    color: "#0d0e13"
+                                    font.pixelSize: 9.2 * root.s
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: Bridge.confirmDisplayChange()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Top 2-Column Row: Dark/Light Theme + Night Light (Moved here per User Item #3!)
+                Row {
+                    width: parent.width
+                    height: 32 * root.s
+                    spacing: 6 * root.s
+
+                    Rectangle {
+                        width: (parent.width - 6 * root.s) / 2
+                        height: 32 * root.s
+                        radius: 10 * root.s
+                        color: Bridge.darkTheme
+                            ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.22)
+                            : Qt.rgba(251/255, 191/255, 36/255, 0.22)
+                        border.width: 1
+                        border.color: Bridge.darkTheme ? Bridge.accentColor : "#fbbf24"
+
+                        Row {
+                            anchors.centerIn: parent
+                            spacing: 6 * root.s
+                            SysIcon {
+                                kind: Bridge.darkTheme ? "moon" : "brightness"
+                                iconColor: Bridge.darkTheme ? Bridge.accentColor : "#fbbf24"
+                                width: 13.5 * root.s
+                                height: 13.5 * root.s
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                            Text {
+                                text: Bridge.darkTheme ? (Bridge.tr.dark || "Koyu") : (Bridge.tr.light || "Açık")
+                                color: Bridge.textColor
+                                font.pixelSize: 10 * root.s
+                                font.bold: true
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Bridge.toggleDarkTheme()
+                        }
+                    }
+
+                    Rectangle {
+                        width: (parent.width - 6 * root.s) / 2
+                        height: 32 * root.s
+                        radius: 10 * root.s
+                        color: Bridge.nightLightOn ? "#f59e0b" : Qt.rgba(1, 1, 1, 0.08)
+                        Behavior on color { ColorAnimation { duration: 150 } }
+
+                        Row {
+                            anchors.centerIn: parent
+                            spacing: 6 * root.s
+                            SysIcon {
+                                kind: "nightlight"
+                                iconColor: Bridge.nightLightOn ? "#0d0e13" : "#fbbf24"
+                                width: 13.5 * root.s
+                                height: 13.5 * root.s
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                            Text {
+                                text: Bridge.tr.night_light || "Gece Işığı"
+                                color: Bridge.nightLightOn ? "#0d0e13" : Bridge.textColor
+                                font.pixelSize: 10 * root.s
+                                font.bold: true
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Bridge.toggleNightLight()
+                        }
+                    }
+                }
+
+                // Brightness Slider inside Display Menu
+                Rectangle {
+                    width: parent.width
+                    height: 28 * root.s
+                    radius: 9 * root.s
+                    color: Qt.rgba(1, 1, 1, 0.08)
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10 * root.s
+                        anchors.rightMargin: 10 * root.s
+                        spacing: 8 * root.s
+
+                        SysIcon {
+                            kind: "brightness"
+                            iconColor: "#fbbf24"
+                            width: 13.5 * root.s
+                            height: 13.5 * root.s
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+
+                        Item {
+                            width: parent.width - 68 * root.s
+                            height: parent.height
+                            anchors.verticalCenter: parent.verticalCenter
+
+                            Rectangle {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width
+                                height: 5.5 * root.s
+                                radius: 2.75 * root.s
+                                color: Qt.rgba(1, 1, 1, 0.16)
+
+                                Rectangle {
+                                    width: parent.width * (Bridge.briPct / 100.0)
+                                    height: parent.height
+                                    radius: parent.radius
+                                    color: "#fbbf24"
+                                }
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                onPressed: function(mouse) {
+                                    Bridge.setSystemBrightness(Math.round((mouse.x / width) * 100));
+                                }
+                                onPositionChanged: function(mouse) {
+                                    if (pressed) {
+                                        Bridge.setSystemBrightness(Math.round((mouse.x / width) * 100));
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: Bridge.briPct + "%"
+                            color: Bridge.textColor
+                            font.pixelSize: 10 * root.s
+                            font.bold: true
+                            width: 32 * root.s
+                            horizontalAlignment: Text.AlignRight
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                }
+
+                // Scrollable Resolution, Refresh Rate & Orientation Controls
+                Flickable {
+                    id: dispFlick
+                    width: parent.width
+                    height: 186 * root.s
+                    contentWidth: width
+                    contentHeight: dispCfgCol.implicitHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+
+                    WheelHandler {
+                        target: null
+                        acceptedDevices: PointerDevice.AllDevices
+                        orientation: Qt.Vertical
+                        onWheel: function(event) {
+                            var dy = event.pixelDelta && event.pixelDelta.y !== 0 ? -event.pixelDelta.y : -(event.angleDelta.y * 0.45);
+                            var maxY = Math.max(0, dispFlick.contentHeight - dispFlick.height);
+                            dispFlick.contentY = Math.max(0, Math.min(maxY, dispFlick.contentY + dy));
+                            event.accepted = true;
+                        }
+                    }
+
+                    Column {
+                        id: dispCfgCol
+                        width: parent.width
+                        spacing: 6 * root.s
+
+                        // Monitor Selector (shown when multi-monitor)
+                        Row {
+                            width: parent.width
+                            spacing: 5 * root.s
+                            visible: Bridge.displayOutputs.length > 1
+
+                            Repeater {
+                                model: Bridge.displayOutputs
+                                Rectangle {
+                                    readonly property bool sel: index === dispMenuCol.safeIdx
+                                    width: monTxt.implicitWidth + 14 * root.s
+                                    height: 22 * root.s
+                                    radius: 8 * root.s
+                                    color: sel ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.09)
+                                    Text {
+                                        id: monTxt
+                                        anchors.centerIn: parent
+                                        text: modelData.name || ("Ekran " + (index + 1))
+                                        color: sel ? "#0d0e13" : Bridge.textColor
+                                        font.pixelSize: 9.2 * root.s
+                                        font.bold: true
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: root.selectedDisplayIdx = index
+                                    }
+                                }
+                            }
+                        }
+
+                        // 1. Resolution (Screen Size)
+                        Text {
+                            visible: dispMenuCol.curOut !== null
+                            text: (Bridge.tr.display_res || "Çözünürlük (Boyut)") + (dispMenuCol.curOut ? (" • " + dispMenuCol.curOut.name) : "")
+                            color: Qt.rgba(1, 1, 1, 0.65)
+                            font.pixelSize: 9.2 * root.s
+                            font.bold: true
+                        }
+
+                        Flow {
+                            width: parent.width
+                            spacing: 5 * root.s
+                            visible: dispMenuCol.curOut !== null
+
+                            Repeater {
+                                model: dispMenuCol.resEntries
+                                Rectangle {
+                                    readonly property bool sel: dispMenuCol.curOut && String(dispMenuCol.curOut.curRes) === String(modelData.res)
+                                    width: resPillTxt.implicitWidth + 14 * root.s
+                                    height: 23 * root.s
+                                    radius: 8 * root.s
+                                    color: sel ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.08)
+                                    border.width: sel ? 0 : 1
+                                    border.color: Qt.rgba(1, 1, 1, 0.12)
+
+                                    Text {
+                                        id: resPillTxt
+                                        anchors.centerIn: parent
+                                        text: String(modelData.res)
+                                        color: sel ? "#0d0e13" : Bridge.textColor
+                                        font.pixelSize: 9.2 * root.s
+                                        font.bold: true
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: dispMenuCol.applyRes(modelData)
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Refresh Rate (Hz)
+                        Text {
+                            visible: dispMenuCol.hzModesForCurrentRes.length > 0
+                            text: Bridge.tr.display_hz || "Tazeleme Oranı"
+                            color: Qt.rgba(1, 1, 1, 0.65)
+                            font.pixelSize: 9.2 * root.s
+                            font.bold: true
+                            topPadding: 2 * root.s
+                        }
+
+                        Flow {
+                            width: parent.width
+                            spacing: 5 * root.s
+                            visible: dispMenuCol.hzModesForCurrentRes.length > 0
+
+                            Repeater {
+                                model: dispMenuCol.hzModesForCurrentRes
+                                Rectangle {
+                                    readonly property bool sel: dispMenuCol.curOut && String(dispMenuCol.curOut.curHz) === String(modelData.label)
+                                    width: hzPillTxt.implicitWidth + 16 * root.s
+                                    height: 23 * root.s
+                                    radius: 8 * root.s
+                                    color: sel ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.08)
+                                    border.width: sel ? 0 : 1
+                                    border.color: Qt.rgba(1, 1, 1, 0.12)
+
+                                    Text {
+                                        id: hzPillTxt
+                                        anchors.centerIn: parent
+                                        text: String(modelData.label)
+                                        color: sel ? "#0d0e13" : Bridge.textColor
+                                        font.pixelSize: 9.2 * root.s
+                                        font.bold: true
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: dispMenuCol.applyHzMode(modelData)
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. Screen Orientation (Rotation)
+                        Text {
+                            visible: dispMenuCol.curOut !== null
+                            text: Bridge.tr.display_rot || "Ekran Yönü"
+                            color: Qt.rgba(1, 1, 1, 0.65)
+                            font.pixelSize: 9.2 * root.s
+                            font.bold: true
+                            topPadding: 2 * root.s
+                        }
+
+                        Row {
+                            width: parent.width
+                            spacing: 5 * root.s
+                            visible: dispMenuCol.curOut !== null
+
+                            Repeater {
+                                model: [
+                                    { k: "normal", lbl: Bridge.tr.rot_normal || "Normal" },
+                                    { k: "left", lbl: Bridge.tr.rot_left || "90° Sol" },
+                                    { k: "right", lbl: Bridge.tr.rot_right || "90° Sağ" },
+                                    { k: "inverted", lbl: Bridge.tr.rot_inverted || "180° Ters" }
+                                ]
+                                Rectangle {
+                                    readonly property bool sel: dispMenuCol.curOut && String(dispMenuCol.curOut.curRot || "normal") === modelData.k
+                                    width: (parent.width - 15 * root.s) / 4
+                                    height: 24 * root.s
+                                    radius: 8 * root.s
+                                    color: sel ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.08)
+                                    border.width: sel ? 0 : 1
+                                    border.color: Qt.rgba(1, 1, 1, 0.12)
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: modelData.lbl
+                                        color: sel ? "#0d0e13" : Bridge.textColor
+                                        font.pixelSize: 8.8 * root.s
+                                        font.bold: true
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: dispMenuCol.applyRot(modelData.k)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    evaluateWindow(w);
-}
 
-workspace.windowActivated.connect(hookWindow);
-try {
-    workspace.showingDesktopChanged.connect(function() { evaluateWindow(workspace.activeWindow); });
-} catch (e) {}
-try {
-    var wins = workspace.windowList();
-    for (var i = 0; i < wins.length; i++) {
-        hookWindow(wins[i]);
+    // FLOATING SECONDARY OSD PILL (Shown below pill when Notification or Expanded Media Player is active -> zero overlap!)
+    Rectangle {
+        id: floatingOsdPill
+        z: 30
+        anchors.horizontalCenter: pill.horizontalCenter
+        y: pill.y + pill.height + (root.expBackCount > 0 ? root.expBackCount * 12 * root.s + 6 : 0) + (root.showFloatingOsd ? 6 * root.s : 0)
+        width: 188 * root.s
+        height: 30 * root.s
+        radius: height / 2
+        color: Qt.rgba(Bridge.bgColor.r, Bridge.bgColor.g, Bridge.bgColor.b, Bridge.bgOpacity)
+        border.width: 1
+        border.color: Qt.rgba(1, 1, 1, 0.15)
+        opacity: root.showFloatingOsd ? 1.0 : 0.0
+        visible: opacity > 0.01
+
+        Behavior on opacity {
+            enabled: !Bridge.reduceMotion
+            NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+        }
+        Behavior on y {
+            enabled: !Bridge.reduceMotion
+            NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+        }
+
+        Row {
+            anchors.fill: parent
+            anchors.leftMargin: 12 * root.s
+            anchors.rightMargin: 12 * root.s
+            spacing: 8 * root.s
+
+            SysIcon {
+                kind: Bridge.sliderIcon
+                iconColor: Bridge.sliderIcon === "mute" ? "#f43f5e" : Bridge.accentColor
+                width: 14 * root.s
+                height: 14 * root.s
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Rectangle {
+                width: parent.width - 66 * root.s
+                height: 5 * root.s
+                radius: 2.5 * root.s
+                color: Qt.rgba(1, 1, 1, 0.18)
+                anchors.verticalCenter: parent.verticalCenter
+
+                Rectangle {
+                    width: parent.width * Math.max(0, Math.min(1, Bridge.sliderPct / 100.0))
+                    height: parent.height
+                    radius: parent.radius
+                    color: Bridge.sliderIcon === "mute" ? "#f43f5e" : Bridge.accentColor
+                    Behavior on width {
+                        enabled: !Bridge.reduceMotion
+                        NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
+                    }
+                }
+            }
+
+            Text {
+                text: Bridge.sliderText
+                color: Bridge.textColor
+                font.pixelSize: 10.5 * root.s
+                font.bold: true
+                width: 34 * root.s
+                horizontalAlignment: Text.AlignRight
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
     }
-} catch (e) {}
-if (workspace.activeWindow) {
-    hookWindow(workspace.activeWindow);
+
+    // NOTIFICATION LIGHT — EDGE EFFECTS OVERLAY (Lazy-loaded only while glowing -> 0 Canvas objects in idle!)
+    Loader {
+        z: 25
+        active: root.edgeGlowActive
+        sourceComponent: Item {
+        id: dndEdgeGlowOverlay
+        enabled: false
+        property string fx: root.effectiveGlowFx
+        property bool isEdgeFx: true
+        visible: true
+        property real thick: Math.max(1, Math.min(10, Bridge.dndGlowThickness || 3))
+        property real padPx: (10 + thick * 1.4) * root.s
+        x: pill.x - padPx
+        y: pill.y - padPx
+        width: pill.width + padPx * 2
+        height: pill.height + padPx * 2
+        property color c1: Bridge.dndGlowColor1
+        property color c2: Bridge.dndGlowColor2
+
+        // Effect 1: BREATHE (EDGE) — Smooth breathing luminous dual-halo around the pill perimeter
+        Rectangle {
+            visible: dndEdgeGlowOverlay.fx === "breathe_edge"
+            anchors.centerIn: parent
+            property real breath: 0.5 - 0.5 * Math.cos(root.dndGlowProg * Math.PI * 2)
+            width: pill.width + dndEdgeGlowOverlay.thick * (1.0 + 0.8 * breath) * root.s
+            height: pill.height + dndEdgeGlowOverlay.thick * (1.0 + 0.8 * breath) * root.s
+            radius: pill.radius + dndEdgeGlowOverlay.thick * (0.5 + 0.4 * breath) * root.s
+            color: "transparent"
+            border.width: dndEdgeGlowOverlay.thick * (0.55 + 0.55 * breath) * root.s
+            border.color: Qt.rgba(dndEdgeGlowOverlay.c1.r, dndEdgeGlowOverlay.c1.g, dndEdgeGlowOverlay.c1.b, (0.45 + 0.50 * breath) * root.dndGlowAlpha)
+        }
+        Rectangle {
+            visible: dndEdgeGlowOverlay.fx === "breathe_edge"
+            anchors.centerIn: parent
+            property real breath: 0.5 - 0.5 * Math.cos(root.dndGlowProg * Math.PI * 2)
+            width: pill.width + (dndEdgeGlowOverlay.thick * (2.2 + 1.0 * breath) + 3) * root.s
+            height: pill.height + (dndEdgeGlowOverlay.thick * (2.2 + 1.0 * breath) + 3) * root.s
+            radius: pill.radius + (dndEdgeGlowOverlay.thick * (1.1 + 0.5 * breath) + 1.5) * root.s
+            color: "transparent"
+            border.width: dndEdgeGlowOverlay.thick * (0.45 + 0.45 * breath) * root.s
+            border.color: Qt.rgba(dndEdgeGlowOverlay.c2.r, dndEdgeGlowOverlay.c2.g, dndEdgeGlowOverlay.c2.b, (0.20 + 0.30 * breath) * root.dndGlowAlpha)
+        }
+
+        // Effect 2: ORBIT — Glowing colored comet racing around the rounded island border
+        Canvas {
+            id: dndOrbitCanvas
+            width: visible ? parent.width : 0
+            height: visible ? parent.height : 0
+            visible: dndEdgeGlowOverlay.visible && dndEdgeGlowOverlay.fx === "orbit"
+            property real prog: root.dndGlowProg
+            property real alp: root.dndGlowAlpha
+            onProgChanged: if (visible) requestPaint()
+            onAlpChanged: if (visible) requestPaint()
+            onPaint: {
+                var ctx = getContext("2d");
+                ctx.clearRect(0, 0, width, height);
+                if (alp <= 0.01) return;
+                var pad = dndEdgeGlowOverlay.padPx - 1.0 * root.s;
+                var th = dndEdgeGlowOverlay.thick * root.s;
+                var w = Math.max(8, width - pad * 2);
+                var h = Math.max(8, height - pad * 2);
+                var r = Math.min(pill.radius + 1 * root.s, h / 2);
+                var perim = 2 * (w - 2 * r) + 2 * (h - 2 * r) + 2 * Math.PI * r;
+                ctx.save();
+                ctx.beginPath();
+                ctx.moveTo(pad + r, pad);
+                ctx.lineTo(pad + w - r, pad);
+                ctx.arcTo(pad + w, pad, pad + w, pad + r, r);
+                ctx.lineTo(pad + w, pad + h - r);
+                ctx.arcTo(pad + w, pad + h, pad + w - r, pad + h, r);
+                ctx.lineTo(pad + r, pad + h);
+                ctx.arcTo(pad, pad + h, pad, pad + h - r, r);
+                ctx.lineTo(pad, pad + r);
+                ctx.arcTo(pad, pad, pad + r, pad, r);
+                ctx.closePath();
+
+                var c1 = dndEdgeGlowOverlay.c1;
+                var c2 = dndEdgeGlowOverlay.c2;
+                ctx.strokeStyle = Qt.rgba(c1.r, c1.g, c1.b, 0.22 * alp);
+                ctx.lineWidth = Math.max(1.0, th * 0.65);
+                ctx.stroke();
+
+                var arcLen = Math.max(24 * root.s, perim * 0.28);
+                ctx.setLineDash([arcLen, perim]);
+                ctx.lineDashOffset = -prog * perim * 2.0;
+                ctx.strokeStyle = Qt.rgba(c1.r, c1.g, c1.b, 0.96 * alp);
+                ctx.lineWidth = th;
+                ctx.lineCap = "round";
+                ctx.stroke();
+
+                ctx.lineDashOffset = -(prog * perim * 2.0 + perim * 0.5);
+                ctx.strokeStyle = Qt.rgba(c2.r, c2.g, c2.b, 0.78 * alp);
+                ctx.lineWidth = Math.max(1.0, th * 0.82);
+                ctx.stroke();
+                ctx.restore();
+            }
+        }
+
+        // Effect 3: SHIMMER (EDGE) — Dual-color gradient flow sweeping across the pill border
+        Canvas {
+            id: dndShimmerCanvas
+            width: visible ? parent.width : 0
+            height: visible ? parent.height : 0
+            visible: dndEdgeGlowOverlay.visible && dndEdgeGlowOverlay.fx === "shimmer_edge"
+            property real prog: root.dndGlowProg
+            property real alp: root.dndGlowAlpha
+            onProgChanged: if (visible) requestPaint()
+            onAlpChanged: if (visible) requestPaint()
+            onPaint: {
+                var ctx = getContext("2d");
+                ctx.clearRect(0, 0, width, height);
+                if (alp <= 0.01) return;
+                var pad = dndEdgeGlowOverlay.padPx - 1.0 * root.s;
+                var th = dndEdgeGlowOverlay.thick * root.s;
+                var w = Math.max(8, width - pad * 2);
+                var h = Math.max(8, height - pad * 2);
+                var r = Math.min(pill.radius + 1 * root.s, h / 2);
+                var c1 = dndEdgeGlowOverlay.c1;
+                var c2 = dndEdgeGlowOverlay.c2;
+                var shift = (prog * 2.4 - 0.7) * w;
+                var grad = ctx.createLinearGradient(pad + shift - w * 0.5, pad, pad + shift + w * 0.5, pad + h);
+                grad.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.25 * alp));
+                grad.addColorStop(0.35, Qt.rgba(c1.r, c1.g, c1.b, 0.96 * alp));
+                grad.addColorStop(0.55, Qt.rgba(1.0, 1.0, 1.0, 0.85 * alp));
+                grad.addColorStop(0.75, Qt.rgba(c2.r, c2.g, c2.b, 0.96 * alp));
+                grad.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.25 * alp));
+                ctx.save();
+                ctx.beginPath();
+                ctx.moveTo(pad + r, pad);
+                ctx.lineTo(pad + w - r, pad);
+                ctx.arcTo(pad + w, pad, pad + w, pad + r, r);
+                ctx.lineTo(pad + w, pad + h - r);
+                ctx.arcTo(pad + w, pad + h, pad + w - r, pad + h, r);
+                ctx.lineTo(pad + r, pad + h);
+                ctx.arcTo(pad, pad + h, pad, pad + h - r, r);
+                ctx.lineTo(pad, pad + r);
+                ctx.arcTo(pad, pad, pad + r, pad, r);
+                ctx.closePath();
+                ctx.strokeStyle = grad;
+                ctx.lineWidth = th;
+                ctx.stroke();
+                ctx.restore();
+            }
+        }
+        }
+    }
 }
-"""
-        js_path.write_text(js_code, encoding="utf-8")
-        sid = scripting.loadScript(str(js_path), "dynais_fs_watcher", signature="ss")
-        script_obj = sbus.get_object("org.kde.KWin", f"/Scripting/Script{sid}")
-        dbus.Interface(script_obj, "org.kde.kwin.Script").run()
-        kwin_loaded = True
-        bridge._kwin_cursor_active = True
-    except Exception:
-        pass
-
-    if not kwin_loaded:
-        # Universal fullscreen poller for Hyprland, Sway, i3, Niri, and X11 desktops (GNOME/XFCE/Cinnamon/MATE)
-        fs_timer = QTimer(bridge)
-        fs_timer.setInterval(1200)
-
-        def poll_other_de_fs():
-            is_fs = False
-            try:
-                if shutil.which("hyprctl") and "hyprland" in CURRENT_DESKTOP:
-                    out = subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True, stderr=subprocess.DEVNULL)
-                    data = json.loads(out)
-                    is_fs = bool(data.get("fullscreen", 0))
-                elif shutil.which("swaymsg") and "sway" in CURRENT_DESKTOP:
-                    out = subprocess.check_output(["swaymsg", "-t", "get_tree"], text=True, stderr=subprocess.DEVNULL)
-                    is_fs = '"focused": true' in out and '"fullscreen_mode": 1' in out
-                elif shutil.which("xprop") and os.environ.get("DISPLAY"):
-                    root_out = subprocess.check_output(["xprop", "-root", "_NET_ACTIVE_WINDOW"], text=True, stderr=subprocess.DEVNULL)
-                    m = re.search(r"0x[0-9a-fA-F]+", root_out)
-                    if m and m.group(0) != "0x0":
-                        win_out = subprocess.check_output(["xprop", "-id", m.group(0), "_NET_WM_STATE"], text=True, stderr=subprocess.DEVNULL)
-                        is_fs = "_NET_WM_STATE_FULLSCREEN" in win_out
-            except Exception:
-                pass
-            bridge.setFullscreen(is_fs)
-
-        fs_timer.timeout.connect(poll_other_de_fs)
-        fs_timer.start()
-
-
-def build_qml_for_environment(use_layer_shell: bool) -> str:
-    if use_layer_shell:
-        return QML_SOURCE
-    # Fallback QML for X11 or GNOME Wayland without org.kde.layershell
-    fallback = QML_SOURCE.replace("import org.kde.layershell 1.0 as LayerShell\n", "")
-    fallback = re.sub(
-        r"^\s*LayerShell\.Window\.keyboardInteractivity:[\s\S]*?LayerShell\.Window\.scope:\s*\"dock\"\s*$",
-        "",
-        fallback,
-        flags=re.M,
-    )
-    fallback = re.sub(r"^\s*LayerShell\.Window\..*$", "", fallback, flags=re.M)
-    fallback = fallback.replace(
-        "flags: Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus",
-        "x: Math.round((Screen.width - width) / 2)\n    y: 0\n    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.BypassWindowManagerHint | Qt.WindowDoesNotAcceptFocus",
-    )
-    return fallback
-
-
-def main():
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
-    app = QGuiApplication(sys.argv)
-    app.setApplicationName("dynais")
-    app.setApplicationVersion(__version__)
-    app.setDesktopFileName("dev.dynais.Overlay")
-
-    bridge = DynaisBridge()
-    setup_kwin_fullscreen_watcher(bridge)
-    start_ipc_server(bridge)
-    start_volume_watcher(bridge)
-    start_brightness_watcher(bridge)
-    start_notification_watcher(bridge)
-
-    engine = QQmlApplicationEngine()
-    engine.rootContext().setContextProperty("Bridge", bridge)
-    qml_code = build_qml_for_environment(USE_LAYER_SHELL)
-    engine.loadData(qml_code.encode("utf-8"), QUrl("qrc:/main.qml"))
-
-    if not engine.rootObjects() and USE_LAYER_SHELL:
-        # Automatic runtime fallback if org.kde.layershell QML plugin is missing
-        fallback_code = build_qml_for_environment(False)
-        engine.loadData(fallback_code.encode("utf-8"), QUrl("qrc:/main_fallback.qml"))
-
-    if not engine.rootObjects():
-        sys.exit(1)
-
-    win = engine.rootObjects()[0]
-    bridge.attach_window(win)
-    sys.exit(app.exec())
-
-
-if __name__ == "__main__":
-    main()

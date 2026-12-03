@@ -12,9 +12,13 @@ rm -f \
     "${HOME}/.local/bin/dynais-ctl" \
     "${HOME}/.local/share/applications/dynais-settings.desktop" \
     "${HOME}/.local/share/applications/dev.dynais.Overlay.desktop" \
+    "${HOME}/.local/share/icons/hicolor/48x48/apps/dynais-settings.png" \
+    "${HOME}/.local/share/icons/hicolor/64x64/apps/dynais-settings.png" \
+    "${HOME}/.local/share/icons/hicolor/128x128/apps/dynais-settings.png" \
+    "${HOME}/.local/share/icons/hicolor/256x256/apps/dynais-settings.png" \
     "${HOME}/.config/systemd/user/dynais.service"
 
-rm -rf "${HOME}/.local/share/dynais"
+rm -rf "${HOME}/.local/share/dynais" "${HOME}/.local/share/gnome-shell/extensions/dynais-bridge@dynais.dev"
 
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload >/dev/null 2>&1 || true

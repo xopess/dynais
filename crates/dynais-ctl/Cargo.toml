@@ -1,0 +1,12 @@
+[package]
+name = "dynais-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dynais-ctl"
+path = "src/main.rs"
+
+[dependencies]
+dynais-core = { path = "../dynais-core" }
