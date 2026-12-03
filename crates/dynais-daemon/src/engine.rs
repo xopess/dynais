@@ -1,0 +1,6496 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
+use std::ffi::{c_char, CString};
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use dynais_core::calendar::{
+    build_cal_days, build_cal_month_title, build_cal_selected_date_text, build_today_date_str,
+    format_cal_time_input, local_now_parts, load_cal_events, now_hm_string, save_cal_events,
+    today_ymd_string, weekday_headers, CalendarEvent,
+};
+use dynais_core::config::{
+    bin_dir, cache_dir, config_dir, home_dir, load_cc_layout, load_config, load_shortcuts_raw,
+    runtime_dir, save_cc_layout, save_config, save_shortcuts_raw, translations_to_json, CcLayout,
+    DynaisConfig, Shortcut,
+};
+use dynais_core::desktop::{
+    get_app_context_actions, scan_desktop_apps, which_bin, DesktopApp, CMD_ICON_FALLBACKS,
+};
+use dynais_core::fonts::ensure_clock_font_cached;
+use dynais_core::i18n::get_translations;
+use dynais_core::math::{format_math_value, safe_eval_math};
+use dynais_core::security::{is_safe_public_http_url, sanitize_cache_filename};
+
+use crate::ffi::*;
+use crate::proc_monitor::{read_sys_metrics, TaskManagerSampler, X11PointerQuerier};
+
+pub const TIMER_COLLAPSE: i32 = 1;
+pub const TIMER_CC_LEAVE: i32 = 2;
+pub const TIMER_PERIODIC: i32 = 3;
+pub const TIMER_FS_CURSOR: i32 = 4;
+pub const TIMER_TM_DEBOUNCE: i32 = 5;
+pub const TIMER_TM_WARMUP: i32 = 6;
+pub const TIMER_TM_LIVE: i32 = 7;
+pub const TIMER_IGNORE_VOL: i32 = 8;
+pub const TIMER_IGNORE_BRI: i32 = 9;
+pub const TIMER_IGNORE_POS: i32 = 10;
+pub const TIMER_INIT: i32 = 11;
+pub const TIMER_OTHER_DE_FS: i32 = 12;
+pub const TIMER_MPRIS_QUICK: i32 = 13;
+pub const TIMER_OSD_HIDE: i32 = 14;
+pub const TIMER_X11_OUTSIDE: i32 = 15;
+pub const TIMER_DISPLAY_REVERT: i32 = 16;
+
+static ICON_CACHE_MAP: OnceLock<Mutex<HashMap<(String, String, String), String>>> = OnceLock::new();
+static COLOR_CACHE_MAP: OnceLock<Mutex<HashMap<(String, String), (String, String)>>> = OnceLock::new();
+
+fn icon_cache_dir() -> PathBuf {
+    cache_dir().join("icons")
+}
+
+fn art_cache_dir() -> PathBuf {
+    cache_dir().join("art")
+}
+
+fn short_hash(s: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    let d = h.finalize();
+    let mut out = String::with_capacity(12);
+    for b in &d[..6] {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+fn find_freedesktop_icon_file(cand: &str) -> Option<PathBuf> {
+    let mut base_dirs = Vec::new();
+    let home = home_dir();
+    base_dirs.push(home.join(".local/share/icons"));
+    base_dirs.push(home.join(".icons"));
+    if let Some(xdg) = env::var_os("XDG_DATA_DIRS") {
+        for d in env::split_paths(&xdg) {
+            base_dirs.push(d.join("icons"));
+            base_dirs.push(d.join("pixmaps"));
+        }
+    }
+    for sys in [
+        "/usr/share/icons",
+        "/usr/local/share/icons",
+        "/var/lib/flatpak/exports/share/icons",
+        "/usr/share/pixmaps",
+    ] {
+        base_dirs.push(PathBuf::from(sys));
+    }
+
+    let subpaths = [
+        "hicolor/128x128/apps",
+        "hicolor/64x64/apps",
+        "hicolor/48x48/apps",
+        "hicolor/256x256/apps",
+        "hicolor/scalable/apps",
+        "breeze-dark/apps/48",
+        "breeze/apps/48",
+        "Adwaita/scalable/apps",
+        "Papirus/64x64/apps",
+        "",
+    ];
+    for dir in &base_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for sub in &subpaths {
+            let folder = if sub.is_empty() {
+                dir.clone()
+            } else {
+                dir.join(sub)
+            };
+            if !folder.is_dir() {
+                continue;
+            }
+            for ext in ["png", "svg", "xpm"] {
+                let p = folder.join(format!("{}.{}", cand, ext));
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_icon_to_url(icon_name: &str, cmd: &str, name: &str) -> String {
+    let map_mtx = ICON_CACHE_MAP.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (icon_name.to_string(), cmd.to_string(), name.to_string());
+    if let Ok(guard) = map_mtx.lock() {
+        if let Some(cached) = guard.get(&key) {
+            if !cached.is_empty() {
+                return cached.clone();
+            }
+        }
+    }
+
+    let ic_dir = icon_cache_dir();
+    let _ = fs::create_dir_all(&ic_dir);
+
+    let mut candidates: Vec<String> = Vec::new();
+    if !icon_name.is_empty() && icon_name.is_ascii() {
+        candidates.push(icon_name.to_string());
+    }
+    let low_all = format!("{} {}", cmd, name).to_lowercase();
+    for &(k, v) in CMD_ICON_FALLBACKS {
+        if low_all.contains(k) && !candidates.iter().any(|x| x == v) {
+            candidates.push(v.to_string());
+        }
+    }
+    if let Some(first_tok) = cmd.split_whitespace().next() {
+        if let Some(base) = Path::new(first_tok).file_name().and_then(|s| s.to_str()) {
+            if !base.is_empty() && !candidates.iter().any(|x| x == base) {
+                candidates.push(base.to_string());
+            }
+        }
+    }
+    candidates.push("application-x-executable".to_string());
+
+    let mut resolved = String::new();
+    for cand in &candidates {
+        let p = Path::new(cand);
+        if p.is_file() {
+            resolved = format!("file://{}", p.display());
+            break;
+        }
+        let hash = short_hash(cand);
+        let safe_name = sanitize_cache_filename(cand, 40);
+        let out_png = ic_dir.join(format!("{}_{}.png", safe_name, hash));
+        if out_png.is_file() {
+            resolved = format!("file://{}", out_png.display());
+            break;
+        }
+        if let (Ok(c_cand), Ok(c_out)) = (
+            CString::new(cand.as_str()),
+            CString::new(out_png.to_string_lossy().as_bytes()),
+        ) {
+            let ok = unsafe { qt_resolve_theme_icon_to_png(c_cand.as_ptr(), c_out.as_ptr()) };
+            if ok && out_png.is_file() {
+                resolved = format!("file://{}", out_png.display());
+                break;
+            }
+        }
+        if let Some(fs_icon) = find_freedesktop_icon_file(cand) {
+            resolved = format!("file://{}", fs_icon.display());
+            break;
+        }
+    }
+
+    if !resolved.is_empty() {
+        if let Ok(mut guard) = map_mtx.lock() {
+            if guard.len() > 512 {
+                guard.clear();
+            }
+            guard.insert(key, resolved.clone());
+        }
+    }
+    resolved
+}
+
+pub fn extract_colors_cached(img_url: &str, fallback_hex: &str) -> (String, String) {
+    let map_mtx = COLOR_CACHE_MAP.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (img_url.to_string(), fallback_hex.to_string());
+    if let Ok(guard) = map_mtx.lock() {
+        if let Some(res) = guard.get(&key) {
+            return res.clone();
+        }
+    }
+    let local_path = img_url.strip_prefix("file://").unwrap_or(img_url);
+    if local_path.is_empty() || !Path::new(local_path).is_file() {
+        return (fallback_hex.to_string(), "#cba6f7".to_string());
+    }
+    let (Ok(c_path), Ok(c_fb)) = (CString::new(local_path), CString::new(fallback_hex)) else {
+        return (fallback_hex.to_string(), "#cba6f7".to_string());
+    };
+    let mut b1 = [0 as c_char; 16];
+    let mut b2 = [0 as c_char; 16];
+    unsafe {
+        qt_extract_colors_from_image(c_path.as_ptr(), c_fb.as_ptr(), b1.as_mut_ptr(), b2.as_mut_ptr());
+    }
+    let c1 = unsafe { std::ffi::CStr::from_ptr(b1.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let c2 = unsafe { std::ffi::CStr::from_ptr(b2.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let res = (
+        if c1.is_empty() { fallback_hex.to_string() } else { c1 },
+        if c2.is_empty() { "#cba6f7".to_string() } else { c2 },
+    );
+    if let Ok(mut guard) = map_mtx.lock() {
+        if guard.len() > 128 {
+            guard.clear();
+        }
+        guard.insert(key, res.clone());
+    }
+    res
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn trim_process_heap() {
+    unsafe {
+        qt_trim_qml_gc();
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+fn cmd_c<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    let mut c = Command::new(program);
+    c.env("LC_ALL", "C");
+    c
+}
+
+pub fn get_system_volume() -> (i32, bool) {
+    if let Some(wpctl) = which_bin("wpctl") {
+        if let Ok(out) = cmd_c(wpctl)
+            .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+            .stderr(Stdio::null())
+            .output()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let muted = txt.contains("[MUTED]");
+            for tok in txt.split_whitespace() {
+                if tok.bytes().next().map(|b| b.is_ascii_digit()).unwrap_or(false) {
+                    if let Ok(f) = tok.parse::<f64>() {
+                        return (((f * 100.0).round() as i32).clamp(0, 100), muted);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(pactl) = which_bin("pactl") {
+        if let (Ok(v_out), Ok(m_out)) = (
+            cmd_c(&pactl)
+                .args(["get-sink-volume", "@DEFAULT_SINK@"])
+                .stderr(Stdio::null())
+                .output(),
+            cmd_c(&pactl)
+                .args(["get-sink-mute", "@DEFAULT_SINK@"])
+                .stderr(Stdio::null())
+                .output(),
+        ) {
+            let v_txt = String::from_utf8_lossy(&v_out.stdout);
+            let m_txt = String::from_utf8_lossy(&m_out.stdout);
+            let muted = m_txt.to_lowercase().contains("yes");
+            for tok in v_txt.split(|c: char| !c.is_ascii_digit() && c != '%') {
+                if let Some(num) = tok.strip_suffix('%') {
+                    if let Ok(pct) = num.parse::<i32>() {
+                        return (pct.clamp(0, 100), muted);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(amixer) = which_bin("amixer") {
+        if let Ok(out) = cmd_c(amixer)
+            .args(["get", "Master"])
+            .stderr(Stdio::null())
+            .output()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let muted = txt.contains("[off]");
+            if let Some(lb) = txt.find('[') {
+                let rest = &txt[lb + 1..];
+                if let Some(p_idx) = rest.find("%]") {
+                    if let Ok(pct) = rest[..p_idx].parse::<i32>() {
+                        return (pct.clamp(0, 100), muted);
+                    }
+                }
+            }
+        }
+    }
+    (75, false)
+}
+
+pub fn get_system_mic_volume() -> (i32, bool) {
+    if let Some(wpctl) = which_bin("wpctl") {
+        if let Ok(out) = cmd_c(wpctl)
+            .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+            .stderr(Stdio::null())
+            .output()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let muted = txt.contains("[MUTED]");
+            for tok in txt.split_whitespace() {
+                if tok.bytes().next().map(|b| b.is_ascii_digit()).unwrap_or(false) {
+                    if let Ok(f) = tok.parse::<f64>() {
+                        return (((f * 100.0).round() as i32).clamp(0, 100), muted);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(pactl) = which_bin("pactl") {
+        if let (Ok(v_out), Ok(m_out)) = (
+            cmd_c(&pactl)
+                .args(["get-source-volume", "@DEFAULT_SOURCE@"])
+                .stderr(Stdio::null())
+                .output(),
+            cmd_c(&pactl)
+                .args(["get-source-mute", "@DEFAULT_SOURCE@"])
+                .stderr(Stdio::null())
+                .output(),
+        ) {
+            let v_txt = String::from_utf8_lossy(&v_out.stdout);
+            let m_txt = String::from_utf8_lossy(&m_out.stdout);
+            let muted = m_txt.to_lowercase().contains("yes");
+            for tok in v_txt.split(|c: char| !c.is_ascii_digit() && c != '%') {
+                if let Some(num) = tok.strip_suffix('%') {
+                    if let Ok(pct) = num.parse::<i32>() {
+                        return (pct.clamp(0, 100), muted);
+                    }
+                }
+            }
+        }
+    }
+    (75, false)
+}
+
+pub fn parse_pactl_devices_json(raw: &str, default_name: &str, is_input: bool) -> Vec<Value> {
+    let Ok(arr) = serde_json::from_str::<Vec<Value>>(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else { continue };
+        let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        if is_input && name.ends_with(".monitor") {
+            continue;
+        }
+        let desc = obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or(name)
+            .trim();
+        let muted = obj.get("mute").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut vol_pct = 100i32;
+        if let Some(vol_map) = obj.get("volume").and_then(|v| v.as_object()) {
+            for (_ch, cv) in vol_map {
+                if let Some(vp) = cv.get("value_percent").and_then(|v| v.as_str()) {
+                    if let Ok(p) = vp.trim_end_matches('%').trim().parse::<i32>() {
+                        vol_pct = p.clamp(0, 150);
+                        break;
+                    }
+                }
+            }
+        }
+        let active = !default_name.is_empty() && name == default_name;
+        out.push(json!({
+            "name": name,
+            "desc": desc,
+            "active": active,
+            "volPct": vol_pct,
+            "muted": muted,
+        }));
+    }
+    out.sort_by(|a, b| {
+        let aa = a.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ba = b.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+        ba.cmp(&aa).then_with(|| {
+            let ad = a.get("desc").and_then(|v| v.as_str()).unwrap_or("");
+            let bd = b.get("desc").and_then(|v| v.as_str()).unwrap_or("");
+            ad.cmp(bd)
+        })
+    });
+    out
+}
+
+pub fn parse_pactl_devices_text(raw: &str, default_name: &str, is_input: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut cur_name = String::new();
+    let mut cur_desc = String::new();
+    let mut cur_muted = false;
+    let mut cur_vol = 100i32;
+
+    let flush = |out: &mut Vec<Value>, name: &mut String, desc: &mut String, muted: bool, vol: i32| {
+        let nm = name.trim();
+        if !nm.is_empty() && !(is_input && nm.ends_with(".monitor")) {
+            let d = if desc.trim().is_empty() { nm } else { desc.trim() };
+            out.push(json!({
+                "name": nm,
+                "desc": d,
+                "active": !default_name.is_empty() && nm == default_name,
+                "volPct": vol,
+                "muted": muted,
+            }));
+        }
+        name.clear();
+        desc.clear();
+    };
+
+    for line in raw.lines() {
+        let tr = line.trim();
+        if tr.starts_with("Sink #") || tr.starts_with("Source #") {
+            flush(&mut out, &mut cur_name, &mut cur_desc, cur_muted, cur_vol);
+            cur_muted = false;
+            cur_vol = 100;
+        } else if let Some(rest) = tr.strip_prefix("Name:") {
+            cur_name = rest.trim().to_string();
+        } else if let Some(rest) = tr.strip_prefix("Description:") {
+            cur_desc = rest.trim().to_string();
+        } else if let Some(rest) = tr.strip_prefix("Mute:") {
+            cur_muted = rest.trim().eq_ignore_ascii_case("yes");
+        } else if tr.starts_with("Volume:") {
+            for tok in tr.split(|c: char| !c.is_ascii_digit() && c != '%') {
+                if let Some(num) = tok.strip_suffix('%') {
+                    if let Ok(p) = num.parse::<i32>() {
+                        cur_vol = p.clamp(0, 150);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    flush(&mut out, &mut cur_name, &mut cur_desc, cur_muted, cur_vol);
+    out.sort_by(|a, b| {
+        let aa = a.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ba = b.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+        ba.cmp(&aa)
+    });
+    out
+}
+
+pub fn collect_audio_devices() -> (Vec<Value>, Vec<Value>, i32, bool) {
+    let (mic_pct, mic_muted) = get_system_mic_volume();
+    let Some(pactl) = which_bin("pactl") else {
+        return (Vec::new(), Vec::new(), mic_pct, mic_muted);
+    };
+    let def_sink = cmd_c(&pactl)
+        .args(["get-default-sink"])
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let def_source = cmd_c(&pactl)
+        .args(["get-default-source"])
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    let outputs = cmd_c(&pactl)
+        .args(["-f", "json", "list", "sinks"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_pactl_devices_json(&String::from_utf8_lossy(&o.stdout), &def_sink, false))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            cmd_c(&pactl)
+                .args(["list", "sinks"])
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .map(|o| parse_pactl_devices_text(&String::from_utf8_lossy(&o.stdout), &def_sink, false))
+                .unwrap_or_default()
+        });
+
+    let inputs = cmd_c(&pactl)
+        .args(["-f", "json", "list", "sources"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_pactl_devices_json(&String::from_utf8_lossy(&o.stdout), &def_source, true))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            cmd_c(&pactl)
+                .args(["list", "sources"])
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .map(|o| parse_pactl_devices_text(&String::from_utf8_lossy(&o.stdout), &def_source, true))
+                .unwrap_or_default()
+        });
+
+    (outputs, inputs, mic_pct, mic_muted)
+}
+
+pub fn read_sysfs_backlight() -> Option<(i32, i32)> {
+    let rd = fs::read_dir("/sys/class/backlight").ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let cur: i32 = fs::read_to_string(p.join("brightness")).ok()?.trim().parse().ok()?;
+        let max_b: i32 = fs::read_to_string(p.join("max_brightness")).ok()?.trim().parse().ok()?;
+        if max_b > 0 {
+            let pct = (((cur as f64) / (max_b as f64)) * 100.0).round() as i32;
+            return Some((pct.clamp(5, 100), max_b));
+        }
+    }
+    None
+}
+
+pub fn is_unnamed_bt_device(name: &str, mac: &str) -> bool {
+    let clean = name.trim();
+    if clean.is_empty() || matches!(clean.to_ascii_lowercase().as_str(), "unknown" | "unnamed" | "n/a") {
+        return true;
+    }
+    let clean_up = clean.to_ascii_uppercase();
+    let mac_up = mac.to_ascii_uppercase();
+    if clean_up == mac_up || clean_up == mac_up.replace(':', "-") {
+        return true;
+    }
+    // XX:XX:XX:XX:XX:XX or XX-XX-XX-XX-XX-XX
+    if clean.len() == 17 {
+        let bytes = clean.as_bytes();
+        let sep = bytes[2];
+        if (sep == b':' || sep == b'-')
+            && (0..6).all(|i| {
+                let o = i * 3;
+                bytes[o].is_ascii_hexdigit()
+                    && bytes[o + 1].is_ascii_hexdigit()
+                    && (i == 5 || bytes[o + 2] == sep)
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn spawn_isolated_argv(argv: &[String]) {
+    if argv.is_empty() {
+        return;
+    }
+    let spawn_one = |prog: &str, args: &[String]| -> bool {
+        let mut c = Command::new(prog);
+        c.args(args)
+            .env_remove("QT_WAYLAND_SHELL_INTEGRATION")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            c.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        c.spawn().is_ok()
+    };
+
+    if let Some(sd_run) = which_bin("systemd-run") {
+        let mut args = vec![
+            "--user".to_string(),
+            "--scope".to_string(),
+            "--collect".to_string(),
+            "--".to_string(),
+        ];
+        args.extend(argv.iter().cloned());
+        if spawn_one(&sd_run.to_string_lossy(), &args) {
+            return;
+        }
+    }
+    let _ = spawn_one(&argv[0], &argv[1..]);
+}
+
+fn split_simple_words(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '\\' if !in_single => {
+                if let Some(nxt) = chars.next() {
+                    cur.push(nxt);
+                }
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn is_interactive_cli_cmd(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Extract first non-env-assignment command token
+    let mut first = "";
+    for tok in trimmed.split_whitespace() {
+        if tok.contains('=') && !tok.starts_with('/') && !tok.starts_with('.') {
+            continue;
+        }
+        first = tok.rsplit('/').next().unwrap_or(tok);
+        break;
+    }
+    matches!(
+        first,
+        "sudo" | "doas" | "su" | "htop" | "btop" | "top" | "atop" | "nvtop" | "iotop"
+        | "fastfetch" | "neofetch" | "screenfetch" | "pacman" | "yay" | "paru" | "apt"
+        | "apt-get" | "dnf" | "zypper" | "xbps-install" | "apk" | "flatpak" | "snap"
+        | "nvim" | "vim" | "vi" | "nano" | "micro" | "emacs" | "helix" | "hx"
+        | "ssh" | "sftp" | "scp" | "rsync" | "ping" | "traceroute" | "mtr" | "dig" | "nslookup"
+        | "curl" | "wget" | "ls" | "ll" | "la" | "eza" | "exa" | "tree" | "cat" | "bat" | "less"
+        | "grep" | "rg" | "fd" | "find" | "df" | "du" | "ncdu" | "free" | "ip" | "ss" | "netstat"
+        | "ps" | "journalctl" | "dmesg" | "lsblk" | "lscpu" | "lspci" | "lsusb" | "uname" | "uptime"
+        | "sensors" | "nvidia-smi" | "watch" | "git" | "cargo" | "rustc" | "python" | "python3"
+        | "node" | "npm" | "pnpm" | "yarn" | "docker" | "podman" | "kubectl" | "tmux" | "screen"
+        | "man" | "info" | "ranger" | "yazi" | "lf" | "mc" | "echo" | "printf" | "env" | "whoami"
+        | "id" | "date" | "cal" | "which" | "whereis" | "file" | "stat" | "head" | "tail" | "wc"
+    )
+}
+
+fn launch_in_terminal(cmd: &str) {
+    let shell_cmd = format!(
+        "{}; printf '\\n[DynaIS] Komut tamamlandi. Kapatmak icin Enter... '; read _",
+        cmd.trim()
+    );
+    let terms: &[(&str, &[&str])] = &[
+        ("konsole", &["-e", "sh", "-lc"]),
+        ("kitty", &["sh", "-lc"]),
+        ("alacritty", &["-e", "sh", "-lc"]),
+        ("foot", &["sh", "-lc"]),
+        ("wezterm", &["start", "--", "sh", "-lc"]),
+        ("ptyxis", &["--", "sh", "-lc"]),
+        ("kgx", &["-e", "sh", "-lc"]),
+        ("gnome-terminal", &["--", "sh", "-lc"]),
+        ("xfce4-terminal", &["-x", "sh", "-lc"]),
+        ("xterm", &["-e", "sh", "-lc"]),
+    ];
+    for &(bin, flags) in terms {
+        if which_bin(bin).is_some() {
+            let mut argv = vec![bin.to_string()];
+            argv.extend(flags.iter().map(|s| s.to_string()));
+            argv.push(shell_cmd);
+            spawn_isolated_argv(&argv);
+            return;
+        }
+    }
+    // Fallback if no terminal emulator is found
+    spawn_isolated_argv(&["sh".to_string(), "-lc".to_string(), cmd.trim().to_string()]);
+}
+
+fn launch_command_detached(cmd: &str) {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let has_meta = ["|", "&&", "||", ";", ">", "<", "$", "`", "~", "*", "?", "(", ")", "&"]
+        .iter()
+        .any(|tok| trimmed.contains(tok));
+    let first_has_eq = trimmed
+        .split_whitespace()
+        .next()
+        .map(|t| t.contains('=') && !t.starts_with('/') && !t.starts_with('.'))
+        .unwrap_or(false);
+    if has_meta || first_has_eq {
+        spawn_isolated_argv(&["sh".to_string(), "-lc".to_string(), trimmed.to_string()]);
+    } else {
+        let argv = split_simple_words(trimmed);
+        if !argv.is_empty() {
+            if !argv[0].starts_with('/') && !argv[0].starts_with('.') && which_bin(&argv[0]).is_none() {
+                // Might be a shell builtin/function/user-PATH command
+                spawn_isolated_argv(&["sh".to_string(), "-lc".to_string(), trimmed.to_string()]);
+            } else {
+                spawn_isolated_argv(&argv);
+            }
+        }
+    }
+}
+
+fn strip_html_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut inside = false;
+    for ch in s.chars() {
+        if ch == '<' {
+            inside = true;
+        } else if ch == '>' {
+            inside = false;
+        } else if !inside {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MprisPlayer {
+    pub service: String,
+    pub playing: bool,
+    pub title: String,
+    pub artist: String,
+    pub art_url: String,
+    pub icon_url: String,
+    pub track_id: String,
+    pub len_sec: i32,
+    pub pos_sec: i32,
+    pub pos_fetched: bool,
+    pub has_de: bool,
+}
+
+pub fn query_wifi_status() -> (bool, String, i32) {
+    let mut wifi_on = true;
+    let mut ssid = String::new();
+    let mut signal = 0i32;
+
+    if let Some(nmcli) = which_bin("nmcli") {
+        if let Ok(out) = cmd_c(&nmcli)
+            .args(["radio", "wifi"])
+            .stderr(Stdio::null())
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let tr = s.trim();
+            if !tr.is_empty() {
+                wifi_on = tr == "enabled";
+            }
+        }
+        if wifi_on {
+            if let Ok(out) = cmd_c(&nmcli)
+                .args(["-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi"])
+                .stderr(Stdio::null())
+                .output()
+            {
+                for ln in String::from_utf8_lossy(&out.stdout).lines() {
+                    let line = ln.trim();
+                    if let Some(rest) = line.strip_prefix("yes:") {
+                        if let Some((raw_ssid, sig_str)) = rest.rsplit_once(':') {
+                            let clean_ssid = raw_ssid.replace("\\:", ":").trim().to_string();
+                            if !clean_ssid.is_empty() {
+                                ssid = clean_ssid;
+                                signal = sig_str.trim().parse::<i32>().unwrap_or(70).clamp(0, 100);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Fallback for non-NetworkManager distros (iwd, wpa_supplicant, ConnMan)
+        if let Ok(rd) = fs::read_dir("/sys/class/rfkill") {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if fs::read_to_string(p.join("type"))
+                    .map(|t| t.trim() == "wlan")
+                    .unwrap_or(false)
+                {
+                    if let Ok(soft) = fs::read_to_string(p.join("soft")) {
+                        wifi_on = soft.trim() == "0";
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if wifi_on && ssid.is_empty() {
+        if let Some(iwgetid) = which_bin("iwgetid") {
+            if let Ok(out) = cmd_c(iwgetid).arg("-r").stderr(Stdio::null()).output() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    ssid = s;
+                }
+            }
+        } else if let Some(iw) = which_bin("iw") {
+            if let Ok(out) = cmd_c(iw).arg("dev").stderr(Stdio::null()).output() {
+                for ln in String::from_utf8_lossy(&out.stdout).lines() {
+                    if let Some(rest) = ln.trim().strip_prefix("ssid ") {
+                        let s = rest.trim().to_string();
+                        if !s.is_empty() {
+                            ssid = s;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !ssid.is_empty() && signal == 0 {
+            if let Ok(wireless) = fs::read_to_string("/proc/net/wireless") {
+                for ln in wireless.lines().skip(2) {
+                    let toks: Vec<&str> = ln.split_whitespace().collect();
+                    if toks.len() >= 3 {
+                        let qual_str = toks[2].trim_end_matches('.');
+                        if let Ok(q) = qual_str.parse::<f64>() {
+                            signal = ((q * 100.0 / 70.0).round() as i32).clamp(1, 100);
+                            break;
+                        }
+                    }
+                }
+            }
+            if signal == 0 {
+                signal = 75;
+            }
+        }
+    }
+
+    if !wifi_on {
+        ssid.clear();
+        signal = 0;
+    }
+    (wifi_on, ssid, signal)
+}
+
+pub fn query_upower_bt_battery(mac: &str) -> i32 {
+    let Some(upower) = which_bin("upower") else {
+        return -1;
+    };
+    let Ok(out) = cmd_c(upower).arg("-d").stderr(Stdio::null()).output() else {
+        return -1;
+    };
+    let mac_low = mac.trim().to_lowercase();
+    let mac_underscore = mac_low.replace(':', "_");
+    let mac_dash = mac_low.replace(':', "-");
+
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let mut fallback_bt_pct = -1i32;
+    for block in txt.split("\nDevice:") {
+        let b_low = block.to_lowercase();
+        let mut pct_opt = None;
+        for ln in block.lines() {
+            if let Some(rest) = ln.trim().strip_prefix("percentage:") {
+                if let Ok(p) = rest.trim().trim_end_matches('%').trim().parse::<f64>() {
+                    let pi = (p.round() as i32).clamp(0, 100);
+                    pct_opt = Some(pi);
+                    break;
+                }
+            }
+        }
+        let Some(pct) = pct_opt else { continue };
+        if !mac_low.is_empty()
+            && (b_low.contains(&mac_low)
+                || b_low.contains(&mac_underscore)
+                || b_low.contains(&mac_dash))
+        {
+            return pct;
+        }
+        if fallback_bt_pct < 0
+            && !b_low.contains("line_power")
+            && !b_low.contains("battery_bat")
+            && (b_low.contains("bluez")
+                || b_low.contains("headset")
+                || b_low.contains("headphones")
+                || b_low.contains("mouse")
+                || b_low.contains("keyboard")
+                || b_low.contains("gamepad"))
+        {
+            fallback_bt_pct = pct;
+        }
+    }
+    fallback_bt_pct
+}
+
+pub fn summarize_bt_connected(devs: &[Value]) -> (i32, String, i32) {
+    let mut count = 0i32;
+    let mut first_name = String::new();
+    let mut first_mac = String::new();
+    let mut battery = -1i32;
+    for d in devs {
+        if d.get("connected").and_then(|v| v.as_bool()).unwrap_or(false) {
+            count += 1;
+            if first_name.is_empty() {
+                first_name = d
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                first_mac = d
+                    .get("mac")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+            }
+            if battery < 0 {
+                let b = d.get("battery").and_then(|v| v.as_i64()).unwrap_or(-1) as i32;
+                if (0..=100).contains(&b) {
+                    battery = b;
+                }
+            }
+        }
+    }
+    if count > 0 && battery < 0 {
+        battery = query_upower_bt_battery(&first_mac);
+    }
+    (count, first_name, battery)
+}
+
+pub fn query_power_profile() -> String {
+    if let Some(pctl) = which_bin("powerprofilesctl") {
+        if let Ok(out) = cmd_c(pctl).arg("get").stderr(Stdio::null()).output() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
+            if matches!(s.as_str(), "power-saver" | "balanced" | "performance") {
+                return s;
+            }
+        }
+    }
+    if let Some(tuned) = which_bin("tuned-adm") {
+        if let Ok(out) = cmd_c(tuned).arg("active").stderr(Stdio::null()).output() {
+            let s = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            if s.contains("powersave") || s.contains("battery") {
+                return "power-saver".to_string();
+            }
+            if s.contains("performance") || s.contains("latency") || s.contains("throughput") {
+                return "performance".to_string();
+            }
+        }
+    }
+    if let Ok(acpi) = fs::read_to_string("/sys/firmware/acpi/platform_profile") {
+        let tr = acpi.trim().to_lowercase();
+        if tr.contains("low-power") || tr.contains("quiet") || tr == "power-saver" {
+            return "power-saver".to_string();
+        }
+        if tr.contains("performance") {
+            return "performance".to_string();
+        }
+    }
+    if let Ok(epp) = fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference") {
+        let tr = epp.trim().to_lowercase();
+        if tr == "power" {
+            return "power-saver".to_string();
+        }
+        if tr == "performance" {
+            return "performance".to_string();
+        }
+    }
+    "balanced".to_string()
+}
+
+pub fn apply_power_profile(profile: &str) {
+    if let Some(pctl) = which_bin("powerprofilesctl") {
+        if cmd_c(pctl)
+            .args(["set", profile])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+    }
+    if let Some(tuned) = which_bin("tuned-adm") {
+        let tp = match profile {
+            "power-saver" => "powersave",
+            "performance" => "throughput-performance",
+            _ => "balanced",
+        };
+        let _ = cmd_c(tuned)
+            .args(["profile", tp])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+pub fn is_browser_window_class(win_class: &str) -> bool {
+    let low = win_class.trim().to_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    const BROWSERS: &[&str] = &[
+        "firefox",
+        "librewolf",
+        "waterfox",
+        "floorp",
+        "zen",
+        "icecat",
+        "palemoon",
+        "mullvadbrowser",
+        "tor browser",
+        "chromium",
+        "chrome",
+        "brave",
+        "vivaldi",
+        "opera",
+        "msedge",
+        "microsoft-edge",
+        "thorium",
+        "helium",
+        "epiphany",
+        "gnome-web",
+        "falkon",
+        "konqueror",
+        "qutebrowser",
+        "midori",
+        "nyxt",
+        "ladybird",
+        "yandex",
+        "slimjet",
+    ];
+    BROWSERS.iter().any(|b| low.contains(b))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EditSnapshot {
+    layout: CcLayout,
+    shortcuts: Vec<Shortcut>,
+    show_labels: bool,
+    show_tile_labels: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DisplayRevertSnapshot {
+    pub backend: String,
+    pub output_name: String,
+    pub res_wh: String,
+    pub hz: f64,
+    pub mode_id: String,
+    pub rotation: String,
+}
+
+pub struct DynaisState {
+    pub cfg: DynaisConfig,
+    pub tr: BTreeMap<String, String>,
+    pub clock_font_url: String,
+    pub clock_font_family: String,
+    pub shortcuts_raw: Vec<Shortcut>,
+    pub shortcuts_val: Vec<Value>,
+    pub desktop_apps: Vec<DesktopApp>,
+    pub search_query: String,
+    pub search_results: Vec<Value>,
+
+    pub mode: String,
+    pub cc_sub_menu: String,
+    pub wifi_networks: Vec<Value>,
+    pub bt_devices_raw: Vec<Value>,
+    pub wifi_scanning: bool,
+    pub bt_scanning: bool,
+    pub wifi_password_ssid: String,
+
+    pub fullscreen_active: bool,
+    pub fullscreen_is_browser: bool,
+    pub pending_cursor_peek: bool,
+    pub x11_peek_hits: u8,
+    pub kwin_cursor_active: bool,
+    pub cursor_peek: bool,
+    pub desktop_focused: bool,
+    pub search_forced: bool,
+    pub requested_cc_tab: String,
+    pub fs_cursor_x: f64,
+    pub fs_cursor_y: f64,
+    pub fs_cursor_visible: bool,
+    pub fs_cursor_fast: bool,
+    pub prev_x11_btn_mask: u32,
+    pub last_x11_pos: HashMap<String, (i32, i32)>,
+    pub active_x11_disp: String,
+
+    pub all_players: Vec<MprisPlayer>,
+    pub primary_player_idx: usize,
+    pub primary_task_key: String,
+    pub selected_service: String,
+    pub active_service: String,
+    pub task_queue: Vec<String>,
+    pub secondary_tasks: Vec<Value>,
+    pub expanded_show_clock: bool,
+    pub expanded_back_tasks: Vec<Value>,
+    pub secondary_icon_url: String,
+    pub secondary_is_clock: bool,
+
+    pub has_media: bool,
+    pub is_playing: bool,
+    pub track_title: String,
+    pub track_artist: String,
+    pub track_art: String,
+    pub raw_art_url: String,
+    pub player_icon_url: String,
+    pub cover_color1: String,
+    pub cover_color2: String,
+    pub track_pos_sec: i32,
+    pub track_len_sec: i32,
+    pub track_id: String,
+    pub ignoring_pos_poll: bool,
+
+    pub slider_icon: String,
+    pub slider_pct: i32,
+    pub slider_text: String,
+    pub osd_popup_active: bool,
+    pub dnd_glow_color1: String,
+    pub dnd_glow_color2: String,
+
+    pub audio_outputs: Vec<Value>,
+    pub audio_inputs: Vec<Value>,
+    pub mic_pct: i32,
+    pub mic_muted: bool,
+    pub audio_scanning: bool,
+    pub display_outputs: Vec<Value>,
+    pub display_scanning: bool,
+    pub display_revert_snap: Option<DisplayRevertSnapshot>,
+    pub display_confirm_sec: i32,
+    pub use_layer_shell: bool,
+
+    pub notif_title: String,
+    pub notif_body: String,
+    pub notif_icon_url: String,
+    pub notif_dbus_id: u32,
+    pub notif_actions: Vec<Value>,
+    pub notif_desktop_entry: String,
+    pub notif_app_name: String,
+    pub notif_has_default: bool,
+    pub notif_rules: BTreeMap<String, Value>,
+    pub notif_history: Vec<Value>,
+    pub notif_seq: i64,
+
+    pub cal_year: i32,
+    pub cal_month: u32,
+    pub cal_selected_date: String,
+    pub cal_events: Vec<CalendarEvent>,
+    pub cal_seq: i64,
+    pub cal_input_active: bool,
+
+    pub cc_edit_active: bool,
+    pub cc_edit_snapshot: Option<EditSnapshot>,
+    pub cc_layout: CcLayout,
+
+    pub vol_pct: i32,
+    pub vol_muted: bool,
+    pub bri_pct: i32,
+    pub bri_max: i32,
+    pub wifi_on: bool,
+    pub wifi_ssid: String,
+    pub wifi_signal_pct: i32,
+    pub bt_on: bool,
+    pub bt_connected_count: i32,
+    pub bt_connected_name: String,
+    pub bt_battery_pct: i32,
+    pub dark_theme: bool,
+    pub hotspot_on: bool,
+    pub nightlight_on: bool,
+    pub airplane_on: bool,
+    pub dnd_on: bool,
+    pub dnd_cookie: u32,
+    pub caffeine_on: bool,
+    pub caffeine_cookie: u32,
+    pub caffeine_proc: Option<std::process::Child>,
+    pub power_profile: String,
+    pub bat_pct: i32,
+    pub bat_charging: bool,
+    pub cpu_pct: i32,
+    pub ram_pct: i32,
+    pub prev_cpu: (u64, u64),
+    pub cc_opened_ts: Instant,
+    pub prev_outside_btn_mask: u32,
+
+    pub task_list: Vec<Value>,
+    pub task_sort: String,
+    pub tm_active: bool,
+    pub tm_busy: bool,
+    pub net_total_text: String,
+
+    pub ignoring_vol_watch: bool,
+    pub ignoring_bri_watch: bool,
+    pub sys_refresh_busy: bool,
+    pub mpris_busy: bool,
+    pub poll_tick: u32,
+    pub collapse_timer_running: bool,
+}
+
+pub struct DynaisEngine {
+    pub state: Mutex<DynaisState>,
+    pub tm_sampler: Mutex<TaskManagerSampler>,
+    pub mpris_tx: Mutex<Option<std::sync::mpsc::SyncSender<bool>>>,
+    pub x11_querier: X11PointerQuerier,
+    pub current_desktop: String,
+}
+
+impl DynaisEngine {
+    pub fn new() -> Arc<Self> {
+        let _ = fs::create_dir_all(config_dir());
+        let cfg = load_config();
+        let tr = get_translations(&cfg.language);
+        let shortcuts_raw = load_shortcuts_raw();
+        let cc_layout = load_cc_layout();
+        let (vol_pct, vol_muted) = get_system_volume();
+        let (bri_pct, bri_max) = read_sysfs_backlight().unwrap_or((75, 10000));
+
+        let notif_rules = load_notif_rules();
+        let notif_history = load_notif_history();
+        let notif_seq = notif_history
+            .iter()
+            .filter_map(|v| v.get("id").and_then(|x| x.as_i64()))
+            .max()
+            .unwrap_or(0);
+
+        let (cal_year, cal_month, _, _, _, _, _) = local_now_parts();
+        let cal_selected_date = today_ymd_string();
+        let cal_events = load_cal_events();
+        let cal_seq = cal_events.iter().map(|e| e.id).max().unwrap_or(0);
+
+        let init_mode = if cfg.idle_mode == "pill" {
+            "idle".to_string()
+        } else {
+            "hidden".to_string()
+        };
+        let accent = cfg.accent_color.clone();
+
+        let mut prev_cpu = (0u64, 0u64);
+        let (bat_pct, bat_charging, cpu_pct, ram_pct) = read_sys_metrics(&mut prev_cpu);
+
+        let mut st = DynaisState {
+            cfg,
+            tr,
+            clock_font_url: String::new(),
+            clock_font_family: String::new(),
+            shortcuts_raw,
+            shortcuts_val: Vec::new(),
+            desktop_apps: Vec::new(),
+            search_query: String::new(),
+            search_results: Vec::new(),
+            mode: init_mode,
+            cc_sub_menu: String::new(),
+            wifi_networks: Vec::new(),
+            bt_devices_raw: Vec::new(),
+            wifi_scanning: false,
+            bt_scanning: false,
+            wifi_password_ssid: String::new(),
+            fullscreen_active: false,
+            fullscreen_is_browser: false,
+            pending_cursor_peek: false,
+            x11_peek_hits: 0,
+            kwin_cursor_active: false,
+            cursor_peek: false,
+            desktop_focused: false,
+            search_forced: false,
+            requested_cc_tab: String::new(),
+            fs_cursor_x: 0.0,
+            fs_cursor_y: 0.0,
+            fs_cursor_visible: false,
+            fs_cursor_fast: false,
+            prev_x11_btn_mask: 0,
+            last_x11_pos: HashMap::new(),
+            active_x11_disp: String::new(),
+            all_players: Vec::new(),
+            primary_player_idx: 0,
+            primary_task_key: "clock".to_string(),
+            selected_service: String::new(),
+            active_service: String::new(),
+            task_queue: vec!["clock".to_string()],
+            secondary_tasks: Vec::new(),
+            expanded_show_clock: false,
+            expanded_back_tasks: Vec::new(),
+            secondary_icon_url: String::new(),
+            secondary_is_clock: false,
+            has_media: false,
+            is_playing: false,
+            track_title: String::new(),
+            track_artist: String::new(),
+            track_art: String::new(),
+            raw_art_url: String::new(),
+            player_icon_url: String::new(),
+            cover_color1: accent.clone(),
+            cover_color2: "#cba6f7".to_string(),
+            track_pos_sec: 0,
+            track_len_sec: 0,
+            track_id: String::new(),
+            ignoring_pos_poll: false,
+            slider_icon: "volume".to_string(),
+            slider_pct: vol_pct,
+            slider_text: format!("{}%", vol_pct),
+            osd_popup_active: false,
+            dnd_glow_color1: accent,
+            dnd_glow_color2: "#cba6f7".to_string(),
+            audio_outputs: Vec::new(),
+            audio_inputs: Vec::new(),
+            mic_pct: 75,
+            mic_muted: false,
+            audio_scanning: false,
+            display_outputs: Vec::new(),
+            display_scanning: false,
+            display_revert_snap: None,
+            display_confirm_sec: 0,
+            use_layer_shell: true,
+            notif_title: String::new(),
+            notif_body: String::new(),
+            notif_icon_url: String::new(),
+            notif_dbus_id: 0,
+            notif_actions: Vec::new(),
+            notif_desktop_entry: String::new(),
+            notif_app_name: String::new(),
+            notif_has_default: false,
+            notif_rules,
+            notif_history,
+            notif_seq,
+            cal_year,
+            cal_month,
+            cal_selected_date,
+            cal_events,
+            cal_seq,
+            cal_input_active: false,
+            cc_edit_active: false,
+            cc_edit_snapshot: None,
+            cc_layout,
+            vol_pct,
+            vol_muted,
+            bri_pct,
+            bri_max,
+            wifi_on: true,
+            wifi_ssid: String::new(),
+            wifi_signal_pct: 0,
+            bt_on: true,
+            bt_connected_count: 0,
+            bt_connected_name: String::new(),
+            bt_battery_pct: -1,
+            dark_theme: true,
+            hotspot_on: false,
+            nightlight_on: false,
+            airplane_on: false,
+            dnd_on: false,
+            dnd_cookie: 0,
+            caffeine_on: false,
+            caffeine_cookie: 0,
+            caffeine_proc: None,
+            power_profile: "balanced".to_string(),
+            bat_pct,
+            bat_charging,
+            cpu_pct,
+            ram_pct,
+            prev_cpu,
+            cc_opened_ts: Instant::now(),
+            prev_outside_btn_mask: 0,
+            task_list: Vec::new(),
+            task_sort: "cpu".to_string(),
+            tm_active: false,
+            tm_busy: false,
+            net_total_text: "0 B/s".to_string(),
+            ignoring_vol_watch: false,
+            ignoring_bri_watch: false,
+            sys_refresh_busy: false,
+            mpris_busy: false,
+            poll_tick: 0,
+            collapse_timer_running: false,
+        };
+        st.rebuild_shortcuts_val();
+
+        Arc::new(Self {
+            state: Mutex::new(st),
+            tm_sampler: Mutex::new(TaskManagerSampler::default()),
+            mpris_tx: Mutex::new(None),
+            x11_querier: X11PointerQuerier::new(),
+            current_desktop: env::var("XDG_CURRENT_DESKTOP")
+                .unwrap_or_default()
+                .to_lowercase(),
+        })
+    }
+
+    pub fn build_full_json(&self) -> String {
+        let st = self.state.lock().unwrap();
+        let patch = st.build_patch(SIG_ALL_INIT);
+        serde_json::to_string(&patch).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn emit_groups(&self, mask: u32, task_switch_dir: i32) {
+        let patch = {
+            let st = self.state.lock().unwrap();
+            st.build_patch(mask)
+        };
+        push_patch_to_qt(mask, task_switch_dir, &patch);
+    }
+
+    pub fn on_qt_ready(self: &Arc<Self>) {
+        arm_qt_timer(TIMER_PERIODIC, 1000, false);
+        arm_qt_timer(TIMER_INIT, 80, true);
+
+        // Setup KWin fullscreen, cursor-peek & optional KRunner suppression watcher if running on KDE Plasma
+        let kwin_ok = self.reload_kwin_watcher();
+        if kwin_ok {
+            self.state.lock().unwrap().kwin_cursor_active = true;
+        } else {
+            arm_qt_timer(TIMER_OTHER_DE_FS, 1200, false);
+        }
+        self.sync_krunner_takeover();
+    }
+
+    pub fn sync_krunner_takeover(&self) {
+        let de = self.current_desktop.clone();
+        if !(de.contains("kde") || de.contains("plasma")) {
+            return;
+        }
+        let takeover = {
+            let st = self.state.lock().unwrap();
+            st.cfg.desktop_type_search && st.cfg.suppress_de_search
+        };
+        if takeover {
+            thread::spawn(|| {
+                if let Some(sctl) = which_bin("systemctl") {
+                    let _ = Command::new(sctl)
+                        .args(["--user", "stop", "plasma-krunner.service"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                let _ = Command::new("pkill")
+                    .args(["-x", "krunner"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                unsafe {
+                    qt_set_krunner_service_takeover(true);
+                }
+            });
+        } else {
+            unsafe {
+                qt_set_krunner_service_takeover(false);
+            }
+        }
+    }
+
+    pub fn reload_kwin_watcher(&self) -> bool {
+        let suppress = {
+            let st = self.state.lock().unwrap();
+            st.cfg.desktop_type_search && st.cfg.suppress_de_search
+        };
+        let js_src = KWIN_WATCHER_JS.replace(
+            "{{SUPPRESS_DE_SEARCH}}",
+            if suppress { "true" } else { "false" },
+        );
+        let js_path = runtime_dir().join("dynais_fs_watcher.js");
+        let _ = fs::write(&js_path, js_src);
+        if let Ok(cs) = CString::new(js_path.to_string_lossy().as_bytes()) {
+            unsafe { qt_setup_kwin_watcher(cs.as_ptr()) }
+        } else {
+            false
+        }
+    }
+
+    pub fn suppress_builtin_de_search(&self) {
+        let enabled = {
+            let st = self.state.lock().unwrap();
+            st.cfg.suppress_de_search
+        };
+        if !enabled {
+            return;
+        }
+        let de = self.current_desktop.clone();
+        if de.contains("kde") || de.contains("plasma") {
+            unsafe {
+                qt_hide_krunner();
+            }
+        } else if de.contains("gnome") || de.contains("unity") || de.contains("budgie") {
+            if let Some(gdbus) = which_bin("gdbus") {
+                let _ = Command::new(gdbus)
+                    .args([
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.gnome.Shell",
+                        "--object-path",
+                        "/org/gnome/Shell",
+                        "--method",
+                        "org.freedesktop.DBus.Properties.Set",
+                        "org.gnome.Shell",
+                        "OverviewActive",
+                        "<false>",
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+        } else if de.contains("xfce") {
+            let _ = Command::new("pkill")
+                .args(["-x", "xfce4-appfinder"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+
+    pub fn handle_timer(self: &Arc<Self>, timer_id: i32) {
+        match timer_id {
+            TIMER_INIT => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    for &(k, v) in CMD_ICON_FALLBACKS {
+                        let _ = resolve_icon_to_url(v, k, k);
+                    }
+                    st.rebuild_shortcuts_val();
+                }
+                self.refresh_clock_font_async();
+                self.sync_global_hotkeys();
+                let eng_apps = Arc::clone(self);
+                thread::spawn(move || {
+                    let apps = scan_desktop_apps();
+                    let mut st = eng_apps.state.lock().unwrap();
+                    if st.desktop_apps.is_empty() {
+                        st.desktop_apps = apps;
+                    }
+                });
+                self.emit_groups(SIG_SHORTCUTS | SIG_CONFIG, 0);
+                trim_process_heap();
+                self.refresh_system_controls();
+                self.poll_mpris_async(true);
+                trim_process_heap();
+            }
+            TIMER_COLLAPSE => {
+                self.on_collapse_timeout();
+            }
+            TIMER_CC_LEAVE => {
+                let should_close = {
+                    let st = self.state.lock().unwrap();
+                    st.wifi_password_ssid.is_empty()
+                        && st.search_query.is_empty()
+                        && !st.cal_input_active
+                        && !st.cc_edit_active
+                        && st.display_confirm_sec == 0
+                };
+                if should_close {
+                    self.on_collapse_timeout();
+                }
+            }
+            TIMER_PERIODIC => {
+                let (mode, tick, tm_active) = {
+                    let mut st = self.state.lock().unwrap();
+                    st.poll_tick = (st.poll_tick + 1) % 3600;
+                    (st.mode.clone(), st.poll_tick, st.tm_active)
+                };
+                if mode == "media_expanded" || mode == "control_center" {
+                    self.poll_mpris_async(true);
+                } else if tick % 2 == 0 {
+                    self.poll_mpris_async(false);
+                }
+                if mode == "control_center" {
+                    let changed = {
+                        let mut st = self.state.lock().unwrap();
+                        let prev = (st.bat_pct, st.bat_charging, st.cpu_pct, st.ram_pct);
+                        let (b, bc, c, r) = read_sys_metrics(&mut st.prev_cpu);
+                        st.bat_pct = b;
+                        st.bat_charging = bc;
+                        st.cpu_pct = c;
+                        st.ram_pct = r;
+                        (b, bc, c, r) != prev
+                    };
+                    if changed {
+                        self.emit_groups(SIG_SYSTEM, 0);
+                    }
+                    if tm_active && tick % 3 == 0 {
+                        self.poll_task_manager_if_active();
+                    }
+                    if tick % 8 == 0 {
+                        self.refresh_system_controls();
+                    }
+                }
+            }
+            TIMER_X11_OUTSIDE => {
+                self.poll_x11_outside_click();
+            }
+            TIMER_DISPLAY_REVERT => {
+                let expired_snap = {
+                    let mut st = self.state.lock().unwrap();
+                    if st.display_confirm_sec > 1 {
+                        st.display_confirm_sec -= 1;
+                        None
+                    } else {
+                        st.display_confirm_sec = 0;
+                        st.display_revert_snap.take()
+                    }
+                };
+                if let Some(snap) = expired_snap {
+                    stop_qt_timer(TIMER_DISPLAY_REVERT);
+                    self.emit_groups(SIG_DISPLAY_LIST, 0);
+                    self.revert_display_with_snapshot(snap);
+                } else {
+                    self.emit_groups(SIG_DISPLAY_LIST, 0);
+                }
+            }
+            TIMER_MPRIS_QUICK => {
+                self.poll_mpris_async(true);
+            }
+            TIMER_OSD_HIDE => {
+                let changed = {
+                    let mut st = self.state.lock().unwrap();
+                    if st.osd_popup_active {
+                        st.osd_popup_active = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    self.emit_groups(SIG_STATE, 0);
+                }
+            }
+            TIMER_TM_DEBOUNCE | TIMER_TM_WARMUP | TIMER_TM_LIVE => {
+                self.poll_task_manager_if_active();
+            }
+            TIMER_IGNORE_VOL => {
+                self.state.lock().unwrap().ignoring_vol_watch = false;
+            }
+            TIMER_IGNORE_BRI => {
+                self.state.lock().unwrap().ignoring_bri_watch = false;
+            }
+            TIMER_IGNORE_POS => {
+                self.state.lock().unwrap().ignoring_pos_poll = false;
+            }
+            TIMER_FS_CURSOR => {
+                self.poll_fs_cursor();
+            }
+            TIMER_OTHER_DE_FS => {
+                let eng = Arc::clone(self);
+                thread::spawn(move || {
+                    let (is_fs, is_browser) = eng.detect_other_de_fullscreen();
+                    eng.set_fullscreen_info(is_fs, if is_browser { "firefox" } else { "" });
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle_slot(self: &Arc<Self>, method: &str, args: &[Value]) {
+        let s0 = || args.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let s1 = || args.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let s2 = || args.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let s3 = || args.get(3).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let s4 = || args.get(4).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let s5 = || args.get(5).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let b0 = || args.first().and_then(|v| v.as_bool()).unwrap_or(false);
+        let b1 = || args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+        let b2 = || args.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
+        let i0 = || args.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let i1 = || args.get(1).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let i2 = || args.get(2).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let d0 = || args.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let d3 = || args.get(3).and_then(|v| v.as_f64()).unwrap_or(60.0);
+
+        match method {
+            "setFullscreen" => self.set_fullscreen_info(b0(), ""),
+            "setFullscreenInfo" => self.set_fullscreen_info(b0(), &s1()),
+            "setCursorPeek" => self.set_cursor_peek(b0()),
+            "setDesktopFocused" => self.set_desktop_focused(b0()),
+            "onDesktopSearchTyped" => self.on_desktop_search_typed(&s0()),
+            "onGlobalHotkey" => self.on_global_hotkey(&s0()),
+            "onKdeBrightnessChanged" => self.show_bri_osd(i0(), true),
+            "setSearchQuery" => self.set_search_query(&s0()),
+            "clearSearch" => self.clear_search(),
+            "executeSearchResult" => self.execute_search_result(&s0()),
+            "swapActiveTask" => {
+                let first_key = {
+                    let st = self.state.lock().unwrap();
+                    st.secondary_tasks
+                        .first()
+                        .and_then(|v| v.get("key"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                };
+                if let Some(k) = first_key {
+                    self.select_task(&k);
+                }
+            }
+            "cycleTask" => self.cycle_task(i0()),
+            "selectTask" => self.select_task(&s0()),
+            "setHovered" => self.set_hovered(b0()),
+            "openMediaExpanded" => {
+                let changed = {
+                    let mut st = self.state.lock().unwrap();
+                    if st.has_media {
+                        stop_qt_timer(TIMER_COLLAPSE);
+                        st.collapse_timer_running = false;
+                        st.mode = "media_expanded".to_string();
+                        st.update_secondary_bubble_info();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    self.emit_groups(SIG_MEDIA | SIG_STATE, 0);
+                }
+            }
+            "onPillClicked" => {
+                stop_qt_timer(TIMER_COLLAPSE);
+                stop_qt_timer(TIMER_CC_LEAVE);
+                let is_cc = {
+                    let mut st = self.state.lock().unwrap();
+                    st.collapse_timer_running = false;
+                    st.mode == "control_center"
+                };
+                if is_cc {
+                    self.on_collapse_timeout();
+                } else {
+                    let need_x11_poll = {
+                        let mut st = self.state.lock().unwrap();
+                        st.cc_sub_menu.clear();
+                        st.wifi_password_ssid.clear();
+                        st.mode = "control_center".to_string();
+                        st.update_secondary_bubble_info();
+                        st.cc_opened_ts = Instant::now();
+                        st.prev_outside_btn_mask = 0x700;
+                        st.cfg.cc_close_on_outside_click
+                            && !st.kwin_cursor_active
+                            && !st.use_layer_shell
+                    };
+                    if need_x11_poll {
+                        arm_qt_timer(TIMER_X11_OUTSIDE, 60, false);
+                    }
+                    self.emit_groups(SIG_STATE | SIG_MEDIA, 0);
+                    self.refresh_system_controls();
+                }
+            }
+            "closeControlCenter" => {
+                stop_qt_timer(TIMER_CC_LEAVE);
+                self.on_collapse_timeout();
+            }
+            "dismissNotification" => {
+                stop_qt_timer(TIMER_COLLAPSE);
+                let is_notif = {
+                    let mut st = self.state.lock().unwrap();
+                    st.collapse_timer_running = false;
+                    st.mode == "notification"
+                };
+                if is_notif {
+                    self.on_collapse_timeout();
+                }
+            }
+            "setAppNotifRule" => self.set_app_notif_rule(&s0(), &s1(), &s2(), &s3()),
+            "invokeCurrentNotificationAction" => self.invoke_current_notif_action(&s0()),
+            "activateCurrentNotification" => self.activate_current_notif(),
+            "invokeHistoryNotificationAction" => self.invoke_history_notif_action(i0() as i64, &s1()),
+            "activateHistoryNotification" => self.activate_history_notif(i0() as i64),
+            "removeNotification" => {
+                let nid = i0() as i64;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.notif_history
+                        .retain(|n| n.get("id").and_then(|x| x.as_i64()) != Some(nid));
+                    save_notif_history(&st.notif_history);
+                }
+                self.emit_groups(SIG_NOTIF_HISTORY, 0);
+            }
+            "clearNotifications" => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.notif_history.clear();
+                    save_notif_history(&st.notif_history);
+                }
+                self.emit_groups(SIG_NOTIF_HISTORY, 0);
+            }
+            "calChangeMonth" => {
+                let delta = i0();
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if delta == 0 {
+                        let (y, m, _, _, _, _, _) = local_now_parts();
+                        st.cal_year = y;
+                        st.cal_month = m;
+                        st.cal_selected_date = today_ymd_string();
+                    } else {
+                        let mut m = st.cal_month as i32 + delta;
+                        let mut y = st.cal_year;
+                        while m < 1 {
+                            m += 12;
+                            y -= 1;
+                        }
+                        while m > 12 {
+                            m -= 12;
+                            y += 1;
+                        }
+                        st.cal_year = y;
+                        st.cal_month = m as u32;
+                    }
+                }
+                self.emit_groups(SIG_CALENDAR, 0);
+            }
+            "calSelectDate" => {
+                let ds = s0();
+                if !ds.is_empty() {
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        let parts: Vec<&str> = ds.split('-').collect();
+                        if parts.len() == 3 {
+                            if let (Ok(y), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<u32>()) {
+                                st.cal_year = y;
+                                st.cal_month = m.clamp(1, 12);
+                            }
+                        }
+                        st.cal_selected_date = ds;
+                    }
+                    self.emit_groups(SIG_CALENDAR, 0);
+                }
+            }
+            "calAddEvent" => {
+                let time_s = s0();
+                let title = s1().trim().to_string();
+                if !title.is_empty() {
+                    let clean_time = format_cal_time_input(&time_s);
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.cal_seq += 1;
+                        let ev = CalendarEvent {
+                            id: st.cal_seq,
+                            date: st.cal_selected_date.clone(),
+                            time: clean_time,
+                            title,
+                            done: false,
+                        };
+                        st.cal_events.push(ev);
+                        save_cal_events(&st.cal_events);
+                    }
+                    self.emit_groups(SIG_CALENDAR, 0);
+                }
+            }
+            "calToggleEventDone" => {
+                let eid = i0() as i64;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(ev) = st.cal_events.iter_mut().find(|e| e.id == eid) {
+                        ev.done = !ev.done;
+                        save_cal_events(&st.cal_events);
+                    }
+                }
+                self.emit_groups(SIG_CALENDAR, 0);
+            }
+            "calRemoveEvent" => {
+                let eid = i0() as i64;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.cal_events.retain(|e| e.id != eid);
+                    save_cal_events(&st.cal_events);
+                }
+                self.emit_groups(SIG_CALENDAR, 0);
+            }
+            "setCalInputActive" => {
+                self.state.lock().unwrap().cal_input_active = b0();
+            }
+            "setCcEditActive" => {
+                let act = b0();
+                if act {
+                    stop_qt_timer(TIMER_CC_LEAVE);
+                }
+                self.state.lock().unwrap().cc_edit_active = act;
+            }
+            "beginCcEdit" => {
+                stop_qt_timer(TIMER_CC_LEAVE);
+                let mut st = self.state.lock().unwrap();
+                if st.cc_edit_snapshot.is_none() {
+                    st.cc_edit_snapshot = Some(EditSnapshot {
+                        layout: st.cc_layout.clone(),
+                        shortcuts: st.shortcuts_raw.clone(),
+                        show_labels: st.cfg.show_shortcut_labels,
+                        show_tile_labels: st.cfg.show_cc_tile_labels,
+                    });
+                }
+                st.cc_edit_active = true;
+            }
+            "saveCcEdit" => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    save_cc_layout(&st.cc_layout);
+                    let _ = save_shortcuts_raw(&st.shortcuts_raw);
+                    let _ = save_config(&st.cfg);
+                    st.cc_edit_snapshot = None;
+                    st.cc_edit_active = false;
+                }
+                self.emit_groups(SIG_CC_LAYOUT | SIG_SHORTCUTS | SIG_CONFIG | SIG_STATE, 0);
+            }
+            "cancelCcEdit" => {
+                let restored = {
+                    let mut st = self.state.lock().unwrap();
+                    st.cc_edit_active = false;
+                    if let Some(snap) = st.cc_edit_snapshot.take() {
+                        st.cc_layout = snap.layout;
+                        st.shortcuts_raw = snap.shortcuts;
+                        st.cfg.show_shortcut_labels = snap.show_labels;
+                        st.cfg.show_cc_tile_labels = snap.show_tile_labels;
+                        st.rebuild_shortcuts_val();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if restored {
+                    self.emit_groups(SIG_CC_LAYOUT | SIG_SHORTCUTS | SIG_CONFIG | SIG_STATE, 0);
+                }
+            }
+            "moveCcTab" => {
+                let (idx, delta) = (i0(), i1());
+                let changed = {
+                    let mut st = self.state.lock().unwrap();
+                    let new_idx = idx + delta;
+                    let len = st.cc_layout.tab_order.len() as i32;
+                    if idx >= 0 && idx < len && new_idx >= 0 && new_idx < len {
+                        st.cc_layout.tab_order.swap(idx as usize, new_idx as usize);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    self.emit_groups(SIG_CC_LAYOUT | SIG_STATE, 0);
+                }
+            }
+            "setCcTileStyle" => {
+                let (page, style) = (s0(), s1());
+                if matches!(style.as_str(), "compact" | "normal" | "large") {
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        if page == "controls" {
+                            st.cc_layout.controls_tile_style = style;
+                        } else {
+                            st.cc_layout.apps_tile_style = style;
+                        }
+                    }
+                    self.emit_groups(SIG_CC_LAYOUT | SIG_STATE, 0);
+                }
+            }
+            "setCcShortcutSize" => {
+                let size = s0();
+                if matches!(size.as_str(), "compact" | "normal" | "large") {
+                    self.state.lock().unwrap().cc_layout.shortcut_size = size;
+                    self.emit_groups(SIG_CC_LAYOUT | SIG_STATE, 0);
+                }
+            }
+            "toggleShortcutLabels" => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.cfg.show_shortcut_labels = !st.cfg.show_shortcut_labels;
+                }
+                self.emit_groups(SIG_CONFIG | SIG_STATE, 0);
+            }
+            "toggleCcTileLabels" => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.cfg.show_cc_tile_labels = !st.cfg.show_cc_tile_labels;
+                }
+                self.emit_groups(SIG_CONFIG | SIG_STATE, 0);
+            }
+            "onOutsideWindowClicked" => {
+                self.on_outside_window_clicked();
+            }
+            "moveCcTile" => {
+                let (page, idx, delta) = (s0(), i1(), i2());
+                let changed = {
+                    let mut st = self.state.lock().unwrap();
+                    let arr = if page == "controls" {
+                        &mut st.cc_layout.controls_tiles
+                    } else {
+                        &mut st.cc_layout.apps_tiles
+                    };
+                    let new_idx = idx + delta;
+                    let len = arr.len() as i32;
+                    if idx >= 0 && idx < len && new_idx >= 0 && new_idx < len {
+                        arr.swap(idx as usize, new_idx as usize);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    self.emit_groups(SIG_CC_LAYOUT, 0);
+                }
+            }
+            "moveCcSection" => {
+                let (page, idx, delta) = (s0(), i1(), i2());
+                let changed = {
+                    let mut st = self.state.lock().unwrap();
+                    let arr = if page == "controls" {
+                        &mut st.cc_layout.controls_sections
+                    } else {
+                        &mut st.cc_layout.apps_sections
+                    };
+                    let new_idx = idx + delta;
+                    let len = arr.len() as i32;
+                    if idx >= 0 && idx < len && new_idx >= 0 && new_idx < len {
+                        arr.swap(idx as usize, new_idx as usize);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    self.emit_groups(SIG_CC_LAYOUT, 0);
+                }
+            }
+            "toggleCcSection" => {
+                let (page, sec_id) = (s0(), s1());
+                {
+                    let mut st = self.state.lock().unwrap();
+                    let arr = if page == "controls" {
+                        &mut st.cc_layout.controls_hidden
+                    } else {
+                        &mut st.cc_layout.apps_hidden
+                    };
+                    if let Some(pos) = arr.iter().position(|x| x == &sec_id) {
+                        arr.remove(pos);
+                    } else {
+                        arr.push(sec_id);
+                    }
+                }
+                self.emit_groups(SIG_CC_LAYOUT | SIG_STATE, 0);
+            }
+            "moveAppShortcut" => {
+                let (idx, delta) = (i0(), i1());
+                let changed = {
+                    let mut st = self.state.lock().unwrap();
+                    let new_idx = idx + delta;
+                    let len = st.shortcuts_raw.len() as i32;
+                    if idx >= 0 && idx < len && new_idx >= 0 && new_idx < len {
+                        st.shortcuts_raw.swap(idx as usize, new_idx as usize);
+                        st.rebuild_shortcuts_val();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    self.emit_groups(SIG_SHORTCUTS, 0);
+                }
+            }
+            "resetCcLayout" => {
+                self.state.lock().unwrap().cc_layout = CcLayout::default();
+                self.emit_groups(SIG_CC_LAYOUT | SIG_STATE, 0);
+            }
+            "openSubMenu" => {
+                let menu = s0();
+                stop_qt_timer(TIMER_CC_LEAVE);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.cc_sub_menu = menu.clone();
+                    st.wifi_password_ssid.clear();
+                }
+                self.emit_groups(SIG_STATE | SIG_WIFI_LIST, 0);
+                if menu == "wifi" {
+                    self.scan_wifi(true);
+                } else if menu == "bluetooth" {
+                    self.scan_bluetooth(true);
+                } else if menu == "audio" {
+                    self.refresh_audio_devices();
+                } else if menu == "display" {
+                    self.refresh_displays();
+                }
+            }
+            "closeSubMenu" => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.cc_sub_menu.clear();
+                    st.wifi_password_ssid.clear();
+                }
+                self.emit_groups(SIG_STATE | SIG_WIFI_LIST, 0);
+            }
+            "toggleBtHideUnnamed" => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.cfg.bt_hide_unnamed = !st.cfg.bt_hide_unnamed;
+                    let _ = save_config(&st.cfg);
+                }
+                self.emit_groups(SIG_CONFIG | SIG_BT_LIST | SIG_STATE, 0);
+            }
+            "setWifiPasswordSsid" => {
+                self.state.lock().unwrap().wifi_password_ssid = s0();
+                self.emit_groups(SIG_WIFI_LIST | SIG_STATE, 0);
+            }
+            "scanWifi" => self.scan_wifi(b0()),
+            "clickWifiNetwork" => self.click_wifi_network(&s0(), b1(), b2()),
+            "connectWifiWithPassword" => self.connect_wifi_with_password(&s0(), &s1()),
+            "scanBluetooth" => self.scan_bluetooth(b0()),
+            "toggleBtDevice" => self.toggle_bt_device(&s0(), b1()),
+            "refreshAudioDevices" => self.refresh_audio_devices(),
+            "setDefaultAudioOutput" => self.set_default_audio_output(&s0()),
+            "setDefaultAudioInput" => self.set_default_audio_input(&s0()),
+            "setMicVolume" => self.set_mic_volume(i0()),
+            "toggleMicMute" => self.toggle_mic_mute(),
+            "refreshDisplays" => self.refresh_displays(),
+            "applyDisplayConfig" => {
+                self.apply_display_config(&s0(), &s1(), &s2(), d3(), &s4(), &s5());
+            }
+            "confirmDisplayChange" => self.confirm_display_change(),
+            "revertDisplayChange" => self.revert_display_change(),
+            "toggleCaffeine" => self.toggle_caffeine(),
+            "cyclePowerProfile" => self.cycle_power_profile(),
+            "openGuiSettings" => {
+                let settings_bin = bin_dir().join("dynais-settings");
+                spawn_isolated_argv(&[settings_bin.to_string_lossy().into_owned()]);
+                stop_qt_timer(TIMER_CC_LEAVE);
+                self.on_collapse_timeout();
+            }
+            "launchShortcut" => {
+                let cmd = s0();
+                if !cmd.is_empty() {
+                    launch_command_detached(&cmd);
+                    stop_qt_timer(TIMER_CC_LEAVE);
+                    self.on_collapse_timeout();
+                }
+            }
+            "powerAction" => self.power_action(&s0()),
+            "scrollVolume" => {
+                let delta = i0();
+                let step = if delta > 0 { 5 } else { -5 };
+                let (new_vol, muted, in_cc) = {
+                    let st = self.state.lock().unwrap();
+                    (
+                        (st.vol_pct + step).clamp(0, 100),
+                        st.vol_muted,
+                        st.mode == "control_center",
+                    )
+                };
+                self.set_system_volume(new_vol);
+                if !in_cc {
+                    self.show_vol_osd(new_vol, muted, true);
+                }
+            }
+            "setSystemVolume" => self.set_system_volume(i0()),
+            "toggleMute" => self.toggle_mute(),
+            "setSystemBrightness" => self.set_system_brightness(i0()),
+            "toggleWifi" => self.toggle_wifi(),
+            "toggleBluetooth" => self.toggle_bluetooth(),
+            "toggleDarkTheme" => self.toggle_dark_theme(),
+            "toggleHotspot" => self.toggle_hotspot(),
+            "toggleNightLight" => self.toggle_nightlight(),
+            "toggleAirplaneMode" => self.toggle_airplane(),
+            "toggleDnd" => self.toggle_dnd(),
+            "setTaskManagerActive" => self.set_task_manager_active(b0()),
+            "setTaskSort" => {
+                let k = s0();
+                if matches!(k.as_str(), "cpu" | "mem" | "disk" | "net") {
+                    let changed = {
+                        let mut st = self.state.lock().unwrap();
+                        if st.task_sort != k {
+                            st.task_sort = k;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        self.emit_groups(SIG_TASK_LIST, 0);
+                        self.poll_task_manager_async();
+                    }
+                }
+            }
+            "refreshTaskManager" => self.poll_task_manager_async(),
+            "taskAction" => {
+                let (pids_csv, act) = (s0(), s1());
+                let sig = match act.as_str() {
+                    "term" => Some(libc::SIGTERM),
+                    "kill" => Some(libc::SIGKILL),
+                    "pause" => Some(libc::SIGSTOP),
+                    "resume" => Some(libc::SIGCONT),
+                    _ => None,
+                };
+                if let Some(s) = sig {
+                    for p in pids_csv.split(',') {
+                        if let Ok(pid) = p.trim().parse::<i32>() {
+                            if pid > 1 {
+                                unsafe {
+                                    libc::kill(pid, s);
+                                }
+                            }
+                        }
+                    }
+                    arm_qt_timer(TIMER_TM_DEBOUNCE, 250, true);
+                } else if act == "settings" {
+                    let settings_bin = bin_dir().join("dynais-settings");
+                    spawn_isolated_argv(&[settings_bin.to_string_lossy().into_owned()]);
+                }
+            }
+            "mediaPlayPause" => self.send_mpris_method("PlayPause"),
+            "mediaNext" => self.send_mpris_method("Next"),
+            "mediaPrev" => self.send_mpris_method("Previous"),
+            "seekMediaRatio" => self.seek_media_ratio(d0()),
+            _ => {}
+        }
+    }
+
+    pub fn reload_config_from_disk(self: &Arc<Self>) {
+        let new_cfg = load_config();
+        let new_tr = get_translations(&new_cfg.language);
+        let new_sc = load_shortcuts_raw();
+        let mut mask = SIG_CONFIG | SIG_SHORTCUTS | SIG_SYSTEM | SIG_BT_LIST | SIG_CALENDAR | SIG_STATE;
+        let kwin_needs_reload = {
+            let mut st = self.state.lock().unwrap();
+            let prev_sup = st.cfg.desktop_type_search && st.cfg.suppress_de_search;
+            let next_sup = new_cfg.desktop_type_search && new_cfg.suppress_de_search;
+            st.cfg = new_cfg;
+            st.tr = new_tr;
+            st.shortcuts_raw = new_sc;
+            st.rebuild_shortcuts_val();
+            if st.mode == "idle" || st.mode == "hidden" {
+                let target = st.resting_mode();
+                if st.mode != target {
+                    st.mode = target;
+                    mask |= SIG_STATE;
+                }
+            }
+            st.kwin_cursor_active && prev_sup != next_sup
+        };
+        if kwin_needs_reload {
+            self.reload_kwin_watcher();
+        }
+        self.sync_krunner_takeover();
+        self.refresh_clock_font_async();
+        self.sync_global_hotkeys();
+        self.emit_groups(mask, 0);
+    }
+
+fn qt_shortcut_to_gtk(sc: &str) -> Option<String> {
+    let trimmed = sc.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut mods = String::new();
+    let mut key = String::new();
+    for part in trimmed.split('+').map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods.push_str("<Ctrl>"),
+            "alt" => mods.push_str("<Alt>"),
+            "shift" => mods.push_str("<Shift>"),
+            "meta" | "super" | "win" => mods.push_str("<Super>"),
+            "space" => key = "space".to_string(),
+            "return" | "enter" => key = "Return".to_string(),
+            "esc" | "escape" => key = "Escape".to_string(),
+            "tab" => key = "Tab".to_string(),
+            "backspace" => key = "BackSpace".to_string(),
+            "del" | "delete" => key = "Delete".to_string(),
+            "up" | "down" | "left" | "right" => {
+                let mut c = part.chars();
+                if let Some(f) = c.next() {
+                    key = format!("{}{}", f.to_ascii_uppercase(), c.as_str().to_ascii_lowercase());
+                }
+            }
+            other if other.len() == 1 => {
+                key = other.to_string();
+            }
+            _ => {
+                key = part.to_string();
+            }
+        }
+    }
+    if key.is_empty() {
+        None
+    } else {
+        Some(format!("{mods}{key}"))
+    }
+}
+
+fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
+    let Some(gs) = which_bin("gsettings") else {
+        return;
+    };
+    let ctl_bin = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("dynais-ctl")))
+        .filter(|p| p.is_file())
+        .or_else(|| which_bin("dynais-ctl"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dynais-ctl".to_string());
+
+    let mut preserved: Vec<String> = Vec::new();
+    if let Ok(out) = Command::new(&gs)
+        .args(["get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings"])
+        .output()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout);
+        for seg in raw.split('\'') {
+            if seg.starts_with('/') && !seg.contains("/dynais-") {
+                preserved.push(seg.to_string());
+            }
+        }
+    }
+
+    let base_prefix = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/dynais-";
+    let mut active_paths: Vec<String> = preserved;
+    for (id, label, shortcut, ctl_args) in items {
+        let binding = match Self::qt_shortcut_to_gtk(shortcut) {
+            Some(b) => b,
+            None => continue,
+        };
+        let path = format!("{base_prefix}{id}/");
+        let schema_path = format!("org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{path}");
+        let name = format!("DynaIS: {label}");
+        let cmd = format!("{ctl_bin} {ctl_args}");
+        let _ = Command::new(&gs)
+            .args(["set", &schema_path, "name", &name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new(&gs)
+            .args(["set", &schema_path, "command", &cmd])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new(&gs)
+            .args(["set", &schema_path, "binding", &binding])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        active_paths.push(path);
+    }
+
+    let list_val = if active_paths.is_empty() {
+        "@as []".to_string()
+    } else {
+        let quoted: Vec<String> = active_paths.iter().map(|p| format!("'{p}'")).collect();
+        format!("[{}]", quoted.join(", "))
+    };
+    let _ = Command::new(&gs)
+        .args([
+            "set",
+            "org.gnome.settings-daemon.plugins.media-keys",
+            "custom-keybindings",
+            &list_val,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+    pub fn sync_global_hotkeys(&self) {
+        let (items, is_gnome) = {
+            let st = self.state.lock().unwrap();
+            let tr_or = |k: &str, def: &str| st.tr.get(k).cloned().unwrap_or_else(|| def.into());
+            let items = vec![
+                ("open_search", tr_or("hk_search", "Arama Kısmını Aç"), st.cfg.hotkey_search.clone(), "search"),
+                ("open_controls", tr_or("hk_controls", "Kontrol Merkezi"), st.cfg.hotkey_controls.clone(), "open controls"),
+                ("open_calendar", tr_or("hk_calendar", "Takvim & Planlar"), st.cfg.hotkey_calendar.clone(), "open calendar"),
+                ("open_tasks", tr_or("hk_tasks", "Görev Yöneticisi"), st.cfg.hotkey_tasks.clone(), "open tasks"),
+                ("open_apps", tr_or("hk_apps", "Uygulamalar & Ek Kontroller"), st.cfg.hotkey_apps.clone(), "open apps"),
+                ("open_notifications", tr_or("hk_notifications", "Bildirimler"), st.cfg.hotkey_notifications.clone(), "open notifications"),
+            ];
+            (items, self.current_desktop.contains("gnome"))
+        };
+
+        if is_gnome {
+            thread::spawn(move || {
+                Self::sync_gnome_custom_keybindings(&items);
+            });
+            return;
+        }
+
+        let payload: Vec<Value> = items
+            .into_iter()
+            .map(|(id, label, shortcut, _)| json!({"id": id, "label": label, "shortcut": shortcut}))
+            .collect();
+        if let Ok(s) = serde_json::to_string(&payload) {
+            if let Ok(cs) = CString::new(s) {
+                unsafe {
+                    qt_sync_kglobalaccel_shortcuts(cs.as_ptr());
+                }
+            }
+        }
+    }
+
+    fn set_desktop_focused(&self, focused: bool) {
+        let (changed, should_close_search) = {
+            let mut st = self.state.lock().unwrap();
+            let ch = st.desktop_focused != focused;
+            st.desktop_focused = focused;
+            let close_s = !focused && st.search_forced;
+            (ch, close_s)
+        };
+        if should_close_search {
+            self.clear_search();
+        } else if changed {
+            self.emit_groups(SIG_STATE, 0);
+        }
+    }
+
+    fn on_desktop_search_typed(&self, term: &str) {
+        let enabled = self.state.lock().unwrap().cfg.desktop_type_search;
+        if !enabled {
+            return;
+        }
+        if term.is_empty() {
+            self.open_search_popup("");
+            return;
+        }
+        stop_qt_timer(TIMER_COLLAPSE);
+        stop_qt_timer(TIMER_CC_LEAVE);
+        let next_q = {
+            let mut st = self.state.lock().unwrap();
+            st.collapse_timer_running = false;
+            if st.mode == "control_center" || st.mode == "hidden" {
+                st.cc_sub_menu.clear();
+                st.wifi_password_ssid.clear();
+                st.mode = st.resting_mode();
+            }
+            let combined = if st.search_forced && !st.search_query.is_empty() {
+                format!("{}{}", st.search_query, term)
+            } else {
+                term.to_string()
+            };
+            st.search_forced = true;
+            combined
+        };
+        self.set_search_query(&next_q);
+    }
+
+    pub fn open_search_popup(&self, initial_query: &str) {
+        stop_qt_timer(TIMER_COLLAPSE);
+        stop_qt_timer(TIMER_CC_LEAVE);
+        self.suppress_builtin_de_search();
+        let toggle_off = {
+            let st = self.state.lock().unwrap();
+            initial_query.is_empty() && st.search_forced && st.mode != "control_center"
+        };
+        if toggle_off {
+            self.clear_search();
+            return;
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            st.collapse_timer_running = false;
+            if st.mode == "control_center" || st.mode == "hidden" {
+                st.cc_sub_menu.clear();
+                st.wifi_password_ssid.clear();
+                st.mode = st.resting_mode();
+            }
+            st.search_forced = true;
+        }
+        if !initial_query.is_empty() {
+            self.set_search_query(initial_query);
+        } else {
+            self.emit_groups(SIG_STATE | SIG_SEARCH, 0);
+        }
+    }
+
+    fn open_cc_tab(self: &Arc<Self>, tab_id: &str) {
+        let valid_tab = match tab_id {
+            "controls" | "calendar" | "tasks" | "apps" | "notifications" => tab_id,
+            _ => "controls",
+        };
+        stop_qt_timer(TIMER_COLLAPSE);
+        stop_qt_timer(TIMER_CC_LEAVE);
+        let need_x11_poll = {
+            let mut st = self.state.lock().unwrap();
+            st.collapse_timer_running = false;
+            st.search_forced = false;
+            st.search_query.clear();
+            st.search_results.clear();
+            st.cc_sub_menu.clear();
+            st.wifi_password_ssid.clear();
+            st.mode = "control_center".to_string();
+            st.update_secondary_bubble_info();
+            st.cc_opened_ts = Instant::now();
+            st.prev_outside_btn_mask = 0x700;
+            st.requested_cc_tab = valid_tab.to_string();
+            st.cfg.cc_close_on_outside_click
+                && !st.kwin_cursor_active
+                && !st.use_layer_shell
+        };
+        if need_x11_poll {
+            arm_qt_timer(TIMER_X11_OUTSIDE, 60, false);
+        }
+        self.emit_groups(SIG_STATE | SIG_MEDIA | SIG_SEARCH | SIG_OPEN_TAB, 0);
+        self.refresh_system_controls();
+    }
+
+    fn on_global_hotkey(self: &Arc<Self>, action_id: &str) {
+        match action_id {
+            "open_search" => self.open_search_popup(""),
+            "open_controls" => self.open_cc_tab("controls"),
+            "open_calendar" => self.open_cc_tab("calendar"),
+            "open_tasks" => self.open_cc_tab("tasks"),
+            "open_apps" => self.open_cc_tab("apps"),
+            "open_notifications" => self.open_cc_tab("notifications"),
+            _ => {}
+        }
+    }
+
+    pub fn refresh_clock_font_async(self: &Arc<Self>) {
+        let fid = self.state.lock().unwrap().cfg.clock_font.trim().to_string();
+        if fid.is_empty() || fid == "original" {
+            let changed = {
+                let mut st = self.state.lock().unwrap();
+                if !st.clock_font_url.is_empty() || !st.clock_font_family.is_empty() {
+                    st.clock_font_url.clear();
+                    st.clock_font_family.clear();
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                self.emit_groups(SIG_CONFIG, 0);
+            }
+            return;
+        }
+        let (url_fast, fam_fast) = ensure_clock_font_cached(&fid, false);
+        if !url_fast.is_empty() {
+            let changed = {
+                let mut st = self.state.lock().unwrap();
+                if st.clock_font_url != url_fast || st.clock_font_family != fam_fast {
+                    st.clock_font_url = url_fast;
+                    st.clock_font_family = fam_fast;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                self.emit_groups(SIG_CONFIG, 0);
+            }
+            return;
+        }
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            let (u, f) = ensure_clock_font_cached(&fid, true);
+            {
+                let mut st = eng.state.lock().unwrap();
+                st.clock_font_url = u;
+                st.clock_font_family = f;
+            }
+            eng.emit_groups(SIG_CONFIG, 0);
+        });
+    }
+
+    pub fn on_collapse_timeout(&self) {
+        stop_qt_timer(TIMER_COLLAPSE);
+        stop_qt_timer(TIMER_X11_OUTSIDE);
+        let mut mask = 0u32;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.collapse_timer_running = false;
+            st.cc_sub_menu.clear();
+            st.wifi_password_ssid.clear();
+            if st.cc_edit_snapshot.is_some() || st.cc_edit_active {
+                if let Some(snap) = st.cc_edit_snapshot.take() {
+                    st.cc_layout = snap.layout;
+                    st.shortcuts_raw = snap.shortcuts;
+                    st.cfg.show_shortcut_labels = snap.show_labels;
+                    st.cfg.show_cc_tile_labels = snap.show_tile_labels;
+                    st.rebuild_shortcuts_val();
+                    mask |= SIG_CC_LAYOUT | SIG_SHORTCUTS | SIG_CONFIG;
+                }
+                st.cc_edit_active = false;
+            }
+            st.expanded_show_clock = false;
+            if !st.search_query.is_empty() || !st.search_results.is_empty() {
+                st.search_query.clear();
+                st.search_results.clear();
+                st.search_forced = false;
+                mask |= SIG_SEARCH;
+            }
+            let prev_mode = st.mode.clone();
+            let target = st.resting_mode();
+            if st.mode != target {
+                st.mode = target;
+                if matches!(prev_mode.as_str(), "notification" | "media_expanded" | "control_center" | "slider") {
+                    st.update_secondary_bubble_info();
+                    mask |= SIG_MEDIA;
+                }
+                mask |= SIG_STATE;
+            } else {
+                mask |= SIG_STATE;
+            }
+        }
+        self.emit_groups(mask, 0);
+    }
+
+    // --- Search ---
+    fn set_search_query(&self, q: &str) {
+        let q_clean = q.trim().to_string();
+        let q_low = q_clean.to_lowercase();
+
+        let mut st = self.state.lock().unwrap();
+        if st.search_query == q {
+            return;
+        }
+        st.search_query = q.to_string();
+
+        if q_clean.is_empty() {
+            st.search_results.clear();
+            let patch = st.build_patch(SIG_SEARCH | SIG_STATE);
+            drop(st);
+            push_patch_to_qt(SIG_SEARCH | SIG_STATE, 0, &patch);
+            return;
+        }
+
+        if st.desktop_apps.is_empty() {
+            st.desktop_apps = scan_desktop_apps();
+        }
+
+        let mut results: Vec<Value> = Vec::new();
+        if let Some(val) = safe_eval_math(&q_clean) {
+            let val_str = format_math_value(val);
+            let sub = st
+                .tr
+                .get("calc_sub")
+                .cloned()
+                .unwrap_or_else(|| "Hesaplama Sonucu • Kopyalamak için tıkla".into());
+            results.push(json!({
+                "name": format!("= {}", val_str),
+                "sub": sub,
+                "iconUrl": "",
+                "sysIcon": "search",
+                "cmd": format!("__copy__:{}", val_str),
+                "actions": [],
+            }));
+        }
+
+        let mut scored: Vec<(i32, &DesktopApp)> = Vec::new();
+        for app in &st.desktop_apps {
+            let n_low = &app.name_low;
+            let score = if n_low == &q_low {
+                120
+            } else if n_low.starts_with(&q_low) {
+                100
+            } else if n_low.contains(&format!(" {}", q_low)) {
+                85
+            } else if n_low.contains(&q_low) {
+                70
+            } else if app.cmd_low.contains(&q_low) {
+                55
+            } else if app.keywords.contains(&q_low) || app.generic.to_lowercase().contains(&q_low) {
+                40
+            } else {
+                0
+            };
+            if score > 0 {
+                scored.push((score, app));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name_low.cmp(&b.1.name_low)));
+
+        for (_, app) in scored.into_iter().take(5) {
+            if results.len() >= 5 {
+                break;
+            }
+            let icon_url = resolve_icon_to_url(&app.icon, &app.cmd, &app.name);
+            let actions = get_app_context_actions(&app.name, &app.cmd, &app.icon);
+            results.push(json!({
+                "name": app.name,
+                "sub": if app.generic.is_empty() { &app.cmd } else { &app.generic },
+                "iconUrl": icon_url,
+                "sysIcon": "search",
+                "cmd": app.cmd,
+                "actions": actions,
+            }));
+        }
+
+        if results.len() < 5 {
+            let explicit_cmd = q_clean
+                .strip_prefix('>')
+                .or_else(|| q_clean.strip_prefix('$'))
+                .map(|s| s.trim());
+            let run_cand = explicit_cmd.unwrap_or(&q_clean);
+            let first_tok = run_cand
+                .split_whitespace()
+                .find(|t| !(t.contains('=') && !t.starts_with('/') && !t.starts_with('.')))
+                .unwrap_or("");
+            let is_path_exec = first_tok.starts_with('/')
+                || first_tok.starts_with("./")
+                || first_tok.starts_with("~/");
+            let is_valid_cmd = explicit_cmd.is_some()
+                || is_path_exec
+                || (!first_tok.is_empty() && which_bin(first_tok).is_some())
+                || is_interactive_cli_cmd(run_cand);
+
+            if is_valid_cmd && !run_cand.is_empty() {
+                let run_lbl = st.tr.get("run_cmd").cloned().unwrap_or_else(|| "Komut Çalıştır".into());
+                let run_sub = st.tr.get("run_cmd_sub").cloned().unwrap_or_else(|| "Terminal / Sistem Komutu".into());
+                let item = json!({
+                    "name": format!("{}: {}", run_lbl, run_cand),
+                    "sub": run_sub,
+                    "iconUrl": resolve_icon_to_url("utilities-terminal", first_tok, "Terminal"),
+                    "sysIcon": "search",
+                    "cmd": format!("__run__:{}", run_cand),
+                    "actions": [],
+                });
+                if explicit_cmd.is_some() {
+                    results.insert(0, item);
+                } else {
+                    results.push(item);
+                }
+            } else {
+                let encoded: String = q_clean
+                    .bytes()
+                    .map(|b| {
+                        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                            (b as char).to_string()
+                        } else if b == b' ' {
+                            "+".to_string()
+                        } else {
+                            format!("%{:02X}", b)
+                        }
+                    })
+                    .collect();
+                let url = format!("https://www.google.com/search?q={}", encoded);
+                let web_lbl = st.tr.get("web_search").cloned().unwrap_or_else(|| "Web'de Ara".into());
+                let web_sub = st.tr.get("web_search_sub").cloned().unwrap_or_else(|| "Varsayılan Tarayıcıda Aç".into());
+                results.push(json!({
+                    "name": format!("{}: {}", web_lbl, q_clean),
+                    "sub": web_sub,
+                    "iconUrl": resolve_icon_to_url("web-browser", "xdg-open", "Browser"),
+                    "sysIcon": "search",
+                    "cmd": format!("__url__:{}", url),
+                    "actions": [],
+                }));
+            }
+        }
+
+        results.truncate(5);
+        st.search_results = results;
+        let patch = st.build_patch(SIG_SEARCH | SIG_STATE);
+        drop(st);
+        push_patch_to_qt(SIG_SEARCH | SIG_STATE, 0, &patch);
+    }
+
+    fn clear_search(&self) {
+        let changed = {
+            let mut st = self.state.lock().unwrap();
+            if !st.search_query.is_empty() || !st.search_results.is_empty() || st.search_forced {
+                st.search_query.clear();
+                st.search_results.clear();
+                st.search_forced = false;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.emit_groups(SIG_SEARCH | SIG_STATE, 0);
+        }
+    }
+
+    fn execute_search_result(&self, cmd: &str) {
+        self.clear_search();
+        if cmd.is_empty() {
+            return;
+        }
+        if let Some(txt) = cmd.strip_prefix("__copy__:") {
+            if let Ok(cs) = CString::new(txt) {
+                unsafe {
+                    qt_set_clipboard_text(cs.as_ptr());
+                }
+            }
+            return;
+        }
+        if let Some(url) = cmd.strip_prefix("__url__:") {
+            if url.starts_with("https://") || url.starts_with("http://") {
+                spawn_isolated_argv(&["xdg-open".to_string(), url.to_string()]);
+                stop_qt_timer(TIMER_CC_LEAVE);
+                self.on_collapse_timeout();
+            }
+            return;
+        }
+        if let Some(run_cmd) = cmd.strip_prefix("__run__:") {
+            let clean = run_cmd.trim();
+            if !clean.is_empty() {
+                if is_interactive_cli_cmd(clean) {
+                    launch_in_terminal(clean);
+                } else {
+                    launch_command_detached(clean);
+                }
+                stop_qt_timer(TIMER_CC_LEAVE);
+                self.on_collapse_timeout();
+            }
+            return;
+        }
+        launch_command_detached(cmd);
+        stop_qt_timer(TIMER_CC_LEAVE);
+        self.on_collapse_timeout();
+    }
+
+    // --- Multi-Task Dynamic Island Cycling & Selection ---
+    fn cycle_task(self: &Arc<Self>, delta: i32) {
+        let mut art_job: Option<(String, String, String)> = None;
+        let switched = {
+            let mut st = self.state.lock().unwrap();
+            if !st.has_media || st.all_players.len() <= 1 {
+                return;
+            }
+            st.update_secondary_bubble_info();
+            if st.task_queue.len() <= 1 {
+                return;
+            }
+            let mut q = if st.mode == "media_expanded" {
+                let cur_front = if st.expanded_show_clock {
+                    "clock".to_string()
+                } else if !st.selected_service.is_empty() {
+                    st.selected_service.clone()
+                } else if !st.active_service.is_empty() {
+                    st.active_service.clone()
+                } else {
+                    st.primary_task_key.clone()
+                };
+                let mut tmp: Vec<String> = st.task_queue.iter().filter(|&k| k != &cur_front).cloned().collect();
+                tmp.insert(0, cur_front);
+                tmp
+            } else {
+                st.task_queue.clone()
+            };
+            if q.len() <= 1 {
+                return;
+            }
+            if delta < 0 {
+                let first = q.remove(0);
+                q.push(first);
+            } else if let Some(last) = q.pop() {
+                q.insert(0, last);
+            }
+            let nxt = q[0].clone();
+            st.task_queue = q;
+            st.primary_task_key = nxt.clone();
+
+            if nxt == "clock" {
+                st.expanded_show_clock = st.mode == "media_expanded";
+            } else {
+                st.expanded_show_clock = false;
+                st.selected_service = nxt.clone();
+                if let Some(pos) = st.all_players.iter().position(|p| p.service == nxt) {
+                    st.primary_player_idx = pos;
+                }
+                art_job = st.apply_selected_player_inner();
+            }
+
+            if st.mode == "notification" {
+                stop_qt_timer(TIMER_COLLAPSE);
+                st.collapse_timer_running = false;
+                st.mode = "media_compact".to_string();
+            } else if st.mode == "media_expanded" && st.collapse_timer_running {
+                arm_qt_timer(TIMER_COLLAPSE, st.cfg.media_collapse_ms, true);
+            }
+            st.update_secondary_bubble_info();
+            true
+        };
+        if switched {
+            let anim_dir = if delta < 0 { 1 } else { -1 };
+            self.emit_groups(SIG_MEDIA | SIG_STATE | SIG_TASK_SWITCHED, anim_dir);
+            if let Some((art, icon, accent)) = art_job {
+                self.resolve_art_and_colors_async(art, icon, accent);
+            }
+        }
+    }
+
+    fn select_task(self: &Arc<Self>, key: &str) {
+        let mut art_job: Option<(String, String, String)> = None;
+        let switched = {
+            let mut st = self.state.lock().unwrap();
+            if !st.has_media || st.all_players.len() <= 1 {
+                return;
+            }
+            if key != "clock" && !st.all_players.iter().any(|p| p.service == key) {
+                return;
+            }
+            let old_primary = if st.mode == "media_expanded" && st.expanded_show_clock {
+                "clock".to_string()
+            } else {
+                st.primary_task_key.clone()
+            };
+            if key == old_primary {
+                return;
+            }
+            st.task_queue.retain(|x| x != key);
+            st.task_queue.insert(0, key.to_string());
+            if !old_primary.is_empty() && old_primary != key {
+                st.task_queue.retain(|x| x != &old_primary);
+                st.task_queue.push(old_primary);
+            }
+
+            if key == "clock" {
+                st.primary_task_key = "clock".to_string();
+                st.expanded_show_clock = st.mode == "media_expanded";
+            } else {
+                st.expanded_show_clock = false;
+                st.primary_task_key = key.to_string();
+                st.selected_service = key.to_string();
+                if let Some(pos) = st.all_players.iter().position(|p| p.service == key) {
+                    st.primary_player_idx = pos;
+                }
+                art_job = st.apply_selected_player_inner();
+            }
+            if st.mode == "notification" {
+                stop_qt_timer(TIMER_COLLAPSE);
+                st.collapse_timer_running = false;
+                st.mode = "media_compact".to_string();
+            }
+            st.update_secondary_bubble_info();
+            true
+        };
+        if switched {
+            self.emit_groups(SIG_MEDIA | SIG_STATE | SIG_TASK_SWITCHED, 1);
+            if let Some((art, icon, accent)) = art_job {
+                self.resolve_art_and_colors_async(art, icon, accent);
+            }
+        }
+    }
+
+    fn set_hovered(&self, hovered: bool) {
+        let mut mask = 0u32;
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.mode == "control_center" {
+                if hovered {
+                    stop_qt_timer(TIMER_CC_LEAVE);
+                } else if st.wifi_password_ssid.is_empty() {
+                    arm_qt_timer(TIMER_CC_LEAVE, 1100, true);
+                }
+                return;
+            }
+            if !st.cfg.hover_expand {
+                return;
+            }
+            if hovered {
+                if st.has_media
+                    && (st.mode == "idle" || st.mode == "media_compact" || st.mode == "media_expanded")
+                {
+                    stop_qt_timer(TIMER_COLLAPSE);
+                    st.collapse_timer_running = false;
+                    if st.mode != "media_expanded" {
+                        st.expanded_show_clock = false;
+                        st.mode = "media_expanded".to_string();
+                        st.update_secondary_bubble_info();
+                        mask |= SIG_MEDIA;
+                    }
+                    mask |= SIG_STATE;
+                }
+            } else if st.mode == "media_expanded" {
+                st.collapse_timer_running = true;
+                arm_qt_timer(TIMER_COLLAPSE, 350, true);
+            } else if (st.mode == "slider" || st.mode == "notification") && !st.collapse_timer_running {
+                st.collapse_timer_running = true;
+                arm_qt_timer(TIMER_COLLAPSE, 500, true);
+            }
+        }
+        if mask != 0 {
+            self.emit_groups(mask, 0);
+        }
+    }
+
+    // --- Fullscreen, Browser Fullscreen & Hidden-Cursor Game Protection ---
+    pub fn is_fullscreen_cursor_hidden(&self) -> bool {
+        let fs_hidden = self.state.lock().unwrap().is_effectively_fs_hidden();
+        if !fs_hidden {
+            return false;
+        }
+        !self.x11_querier.is_cursor_visible()
+    }
+
+    pub fn set_fullscreen_info(&self, is_fs: bool, win_class: &str) {
+        let is_browser = is_fs && is_browser_window_class(win_class);
+        let (changed, eff_hidden, kwin_active) = {
+            let mut st = self.state.lock().unwrap();
+            if st.fullscreen_active == is_fs && st.fullscreen_is_browser == is_browser {
+                return;
+            }
+            st.fullscreen_active = is_fs;
+            st.fullscreen_is_browser = is_browser;
+            st.pending_cursor_peek = false;
+            st.x11_peek_hits = 0;
+            st.fs_cursor_visible = false;
+            let eff = st.is_effectively_fs_hidden();
+            if !eff {
+                stop_qt_timer(TIMER_FS_CURSOR);
+                st.cursor_peek = false;
+            } else if !st.kwin_cursor_active {
+                arm_qt_timer(TIMER_FS_CURSOR, 180, false);
+            } else {
+                stop_qt_timer(TIMER_FS_CURSOR);
+                st.cursor_peek = false;
+            }
+            (true, eff, st.kwin_cursor_active)
+        };
+        let _ = kwin_active;
+        if changed {
+            let was_cc = self.state.lock().unwrap().mode == "control_center";
+            if eff_hidden && was_cc {
+                self.on_collapse_timeout();
+            }
+            self.emit_groups(SIG_STATE | SIG_FS_CURSOR, 0);
+        }
+    }
+
+    pub fn set_cursor_peek(&self, peek: bool) {
+        if !peek {
+            let changed = {
+                let mut st = self.state.lock().unwrap();
+                st.pending_cursor_peek = false;
+                st.fs_cursor_visible = false;
+                if st.cursor_peek {
+                    st.cursor_peek = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            stop_qt_timer(TIMER_FS_CURSOR);
+            if changed {
+                self.emit_groups(SIG_STATE | SIG_FS_CURSOR, 0);
+                self.set_hovered(false);
+            }
+            return;
+        }
+
+        // Never open Dynamic Island when cursor is hidden/locked in a fullscreen game (e.g. CS2)!
+        {
+            let st = self.state.lock().unwrap();
+            if !st.is_effectively_fs_hidden() {
+                return;
+            }
+        }
+        if !self.x11_querier.is_cursor_visible() {
+            return;
+        }
+
+        // Require a 160ms dwell at the top edge so 1-frame camera flicks / pointer warps never trigger peek
+        let need_arm = {
+            let mut st = self.state.lock().unwrap();
+            if st.cursor_peek || st.pending_cursor_peek {
+                false
+            } else {
+                st.pending_cursor_peek = true;
+                true
+            }
+        };
+        if need_arm {
+            arm_qt_timer(TIMER_FS_CURSOR, 160, true);
+        }
+    }
+
+    fn poll_fs_cursor(&self) {
+        let (eff_hidden, kwin_active, pending_peek, cur_peek) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.is_effectively_fs_hidden(),
+                st.kwin_cursor_active,
+                st.pending_cursor_peek,
+                st.cursor_peek,
+            )
+        };
+        if !eff_hidden {
+            stop_qt_timer(TIMER_FS_CURSOR);
+            return;
+        }
+
+        // KWin path: 160ms dwell verification + continuous XFixes cursor-visibility verification
+        if kwin_active {
+            if !self.x11_querier.is_cursor_visible() {
+                let was_peek = {
+                    let mut st = self.state.lock().unwrap();
+                    st.pending_cursor_peek = false;
+                    let wp = st.cursor_peek;
+                    st.cursor_peek = false;
+                    wp
+                };
+                stop_qt_timer(TIMER_FS_CURSOR);
+                if was_peek {
+                    let not_cc = self.state.lock().unwrap().mode != "control_center";
+                    if not_cc {
+                        self.on_collapse_timeout();
+                    } else {
+                        self.emit_groups(SIG_STATE, 0);
+                        self.set_hovered(false);
+                    }
+                }
+                return;
+            }
+            if pending_peek {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.pending_cursor_peek = false;
+                    st.cursor_peek = true;
+                }
+                // Keep polling every 250ms while peeking so if CS2 closes ESC menu & hides cursor, island hides immediately!
+                arm_qt_timer(TIMER_FS_CURSOR, 250, false);
+                self.emit_groups(SIG_STATE, 0);
+                self.set_hovered(true);
+            }
+            return;
+        }
+
+        // Non-KWin X11 / XWayland fullscreen path: check cursor visibility + top-edge dwell
+        if !self.x11_querier.is_cursor_visible() {
+            let changed = {
+                let mut st = self.state.lock().unwrap();
+                st.x11_peek_hits = 0;
+                if st.cursor_peek {
+                    st.cursor_peek = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                let not_cc = self.state.lock().unwrap().mode != "control_center";
+                if not_cc {
+                    self.on_collapse_timeout();
+                } else {
+                    self.emit_groups(SIG_STATE, 0);
+                    self.set_hovered(false);
+                }
+            }
+            return;
+        }
+
+        let disps = self.x11_querier.query_all_displays(0);
+        let Some(&(_, rx, ry, w, _h, _mask)) = disps.first() else {
+            return;
+        };
+        let cx = (w as f64) / 2.0;
+        let hit_w = if cur_peek { 185.0 } else { 120.0 };
+        let hit_h = if cur_peek { 88 } else { 8 };
+        let in_zone = ry >= 0 && ry <= hit_h && ((rx as f64) - cx).abs() <= hit_w;
+
+        let next_peek = {
+            let mut st = self.state.lock().unwrap();
+            if in_zone {
+                st.x11_peek_hits = st.x11_peek_hits.saturating_add(1);
+                if st.x11_peek_hits >= 2 {
+                    st.cursor_peek = true;
+                }
+            } else {
+                st.x11_peek_hits = 0;
+                st.cursor_peek = false;
+            }
+            st.cursor_peek
+        };
+        if next_peek != cur_peek {
+            self.emit_groups(SIG_STATE, 0);
+            self.set_hovered(next_peek);
+        }
+    }
+
+    fn detect_other_de_fullscreen(&self) -> (bool, bool) {
+        if self.current_desktop.contains("hyprland") {
+            if let Some(hyprctl) = which_bin("hyprctl") {
+                if let Ok(out) = Command::new(hyprctl)
+                    .args(["activewindow", "-j"])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+                        let fs = v.get("fullscreen").and_then(|x| x.as_i64()).unwrap_or(0) != 0
+                            || v.get("fullscreen").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let cls = format!(
+                            "{} {}",
+                            v.get("class").and_then(|x| x.as_str()).unwrap_or(""),
+                            v.get("initialClass").and_then(|x| x.as_str()).unwrap_or("")
+                        );
+                        return (fs, fs && is_browser_window_class(&cls));
+                    }
+                }
+            }
+        } else if self.current_desktop.contains("sway") {
+            if let Some(swaymsg) = which_bin("swaymsg") {
+                if let Ok(out) = Command::new(swaymsg)
+                    .args(["-t", "get_tree"])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    if let Ok(root) = serde_json::from_slice::<Value>(&out.stdout) {
+                        fn find_focused(node: &Value) -> Option<(bool, String)> {
+                            if node.get("focused").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                let fs = node.get("fullscreen_mode").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+                                let app_id = node.get("app_id").and_then(|v| v.as_str()).unwrap_or("");
+                                let wcls = node
+                                    .get("window_properties")
+                                    .and_then(|p| p.get("class"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                return Some((fs, format!("{} {}", app_id, wcls)));
+                            }
+                            for key in ["nodes", "floating_nodes"] {
+                                if let Some(arr) = node.get(key).and_then(|v| v.as_array()) {
+                                    for ch in arr {
+                                        if let Some(res) = find_focused(ch) {
+                                            return Some(res);
+                                        }
+                                    }
+                                }
+                            }
+                            None
+                        }
+                        if let Some((fs, cls)) = find_focused(&root) {
+                            return (fs, fs && is_browser_window_class(&cls));
+                        }
+                    }
+                }
+            }
+        } else if env::var_os("DISPLAY").is_some() {
+            if let Some(xprop) = which_bin("xprop") {
+                if let Ok(r_out) = Command::new(&xprop)
+                    .args(["-root", "_NET_ACTIVE_WINDOW"])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    let s = String::from_utf8_lossy(&r_out.stdout);
+                    if let Some(hex_idx) = s.find("0x") {
+                        let wid: String = s[hex_idx..]
+                            .chars()
+                            .take_while(|c| c.is_ascii_hexdigit() || *c == 'x')
+                            .collect();
+                        if !wid.is_empty() && wid != "0x0" {
+                            if let Ok(w_out) = Command::new(&xprop)
+                                .args(["-id", &wid, "_NET_WM_STATE", "WM_CLASS"])
+                                .stderr(Stdio::null())
+                                .output()
+                            {
+                                let out_s = String::from_utf8_lossy(&w_out.stdout);
+                                let fs = out_s.contains("_NET_WM_STATE_FULLSCREEN");
+                                return (fs, fs && is_browser_window_class(&out_s));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (false, false)
+    }
+
+    // --- MPRIS Media Polling & Controls ---
+    pub fn poll_mpris_async(self: &Arc<Self>, fetch_pos: bool) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.mpris_busy {
+                return;
+            }
+            st.mpris_busy = true;
+        }
+        let sender = {
+            let mut guard = self.mpris_tx.lock().unwrap();
+            if let Some(tx) = guard.as_ref() {
+                tx.clone()
+            } else {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+                let eng = Arc::clone(self);
+                thread::spawn(move || {
+                    let mut reusable_buf = vec![0u8; 65536];
+                    while let Ok(fp) = rx.recv() {
+                        eng.poll_mpris_inner(fp, &mut reusable_buf);
+                        eng.state.lock().unwrap().mpris_busy = false;
+                    }
+                });
+                *guard = Some(tx.clone());
+                tx
+            }
+        };
+        if sender.try_send(fetch_pos).is_err() {
+            self.state.lock().unwrap().mpris_busy = false;
+        }
+    }
+
+    fn poll_mpris_inner(self: &Arc<Self>, fetch_pos: bool, buf: &mut [u8]) {
+        let n = unsafe { qt_mpris_poll_json(fetch_pos, buf.as_mut_ptr() as *mut c_char, buf.len()) };
+        let raw_arr: Vec<Value> = if n > 0 {
+            serde_json::from_slice(&buf[..n]).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let norm_title = |t: &str| -> String {
+            let mut s = t.trim().to_string();
+            for suffix in [" - YouTube", " | YouTube", " – YouTube", " - Spotify", " - Twitch", " - Netflix"] {
+                if let Some(idx) = s.to_lowercase().find(&suffix.to_lowercase()) {
+                    s.truncate(idx);
+                }
+            }
+            s.trim().to_lowercase()
+        };
+
+        let mut active_list: Vec<MprisPlayer> = Vec::new();
+        for item in raw_arr {
+            let srv = item.get("service").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if srv.is_empty() {
+                continue;
+            }
+            let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            let playing = status == "Playing";
+            let de = item.get("de").and_then(|v| v.as_str()).unwrap_or("");
+            let ident = item.get("ident").and_then(|v| v.as_str()).unwrap_or("");
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("Medya").to_string();
+            let artist = item.get("artist").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let art_url = item.get("art_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let track_id = item.get("track_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let len_us = item.get("len_us").and_then(|v| v.as_i64()).unwrap_or(0);
+            let pos_us = item.get("pos_us").and_then(|v| v.as_i64()).unwrap_or(0);
+
+            let len_sec = ((len_us as f64) / 1_000_000.0).round().max(0.0) as i32;
+            let mut pos_sec = ((pos_us as f64) / 1_000_000.0).round().max(0.0) as i32;
+            if len_sec > 0 && pos_sec > len_sec {
+                pos_sec = len_sec;
+            }
+            let icon_url = resolve_icon_to_url(de, &srv, ident);
+
+            let nt = norm_title(&title);
+            let mut dup_idx = None;
+            for (ei, ex) in active_list.iter().enumerate() {
+                let ne = norm_title(&ex.title);
+                let same_len = len_sec > 0 && ex.len_sec == len_sec;
+                let similar = !nt.is_empty()
+                    && !ne.is_empty()
+                    && (nt == ne || nt.starts_with(&ne) || ne.starts_with(&nt));
+                let prefix_eq = same_len
+                    && nt.chars().take(12).collect::<String>()
+                        == ne.chars().take(12).collect::<String>();
+                if similar || prefix_eq {
+                    dup_idx = Some(ei);
+                    break;
+                }
+            }
+
+            if let Some(di) = dup_idx {
+                if !de.is_empty() && !active_list[di].has_de {
+                    active_list[di].service = srv;
+                    active_list[di].playing = playing || active_list[di].playing;
+                    active_list[di].icon_url = icon_url;
+                    active_list[di].has_de = true;
+                } else if playing {
+                    active_list[di].playing = true;
+                }
+                continue;
+            }
+
+            active_list.push(MprisPlayer {
+                service: srv,
+                playing,
+                title,
+                artist,
+                art_url,
+                icon_url,
+                track_id,
+                len_sec,
+                pos_sec,
+                pos_fetched: fetch_pos,
+                has_de: !de.is_empty(),
+            });
+        }
+
+        active_list.sort_by(|a, b| b.playing.cmp(&a.playing).then_with(|| a.service.cmp(&b.service)));
+
+        let game_cursor_hidden = self.is_fullscreen_cursor_hidden();
+        let mut mask = 0u32;
+        let mut art_job: Option<(String, String, String)> = None;
+        {
+            let mut st = self.state.lock().unwrap();
+            if !active_list.is_empty() {
+                let prev_title = st.track_title.clone();
+                let was_media = st.has_media;
+                let prev_player_count = st.all_players.len();
+                let prev_snap = st.media_snapshot_tuple();
+                let prev_sec = st.secondary_tasks.clone();
+                let prev_back = st.expanded_back_tasks.clone();
+
+                st.all_players = active_list;
+                if prev_player_count <= 1 && st.all_players.len() >= 2 && st.primary_task_key == "clock" {
+                    st.primary_task_key = st.all_players[0].service.clone();
+                }
+                st.primary_player_idx = st
+                    .all_players
+                    .iter()
+                    .position(|p| p.service == st.selected_service)
+                    .unwrap_or(0);
+                art_job = st.apply_selected_player_inner();
+                st.update_secondary_bubble_info();
+
+                if st.media_snapshot_tuple() != prev_snap
+                    || st.secondary_tasks != prev_sec
+                    || st.expanded_back_tasks != prev_back
+                {
+                    mask |= SIG_MEDIA;
+                }
+                if st.secondary_tasks != prev_sec || st.expanded_back_tasks != prev_back {
+                    mask |= SIG_STATE;
+                }
+
+                let track_changed = (st.track_title != prev_title) || !was_media;
+                if track_changed
+                    && st.is_playing
+                    && st.cfg.expand_on_track_change
+                    && !game_cursor_hidden
+                    && !matches!(st.mode.as_str(), "slider" | "notification" | "control_center")
+                {
+                    st.mode = "media_expanded".to_string();
+                    st.collapse_timer_running = true;
+                    arm_qt_timer(TIMER_COLLAPSE, st.cfg.media_collapse_ms, true);
+                    st.update_secondary_bubble_info();
+                    mask |= SIG_STATE | SIG_MEDIA;
+                } else if matches!(st.mode.as_str(), "idle" | "media_compact") {
+                    let target = st.resting_mode();
+                    if st.mode != target {
+                        st.mode = target;
+                        st.update_secondary_bubble_info();
+                        mask |= SIG_STATE | SIG_MEDIA;
+                    }
+                }
+            } else if st.has_media {
+                st.all_players.clear();
+                st.has_media = false;
+                st.is_playing = false;
+                st.active_service.clear();
+                st.raw_art_url.clear();
+                st.update_secondary_bubble_info();
+                mask |= SIG_MEDIA;
+                if st.mode == "media_compact" || st.mode == "media_expanded" {
+                    st.mode = st.resting_mode();
+                    mask |= SIG_STATE;
+                }
+            }
+        }
+
+        if mask != 0 {
+            self.emit_groups(mask, 0);
+        }
+        if let Some((art, icon, accent)) = art_job {
+            self.resolve_art_and_colors_async(art, icon, accent);
+        }
+    }
+
+    fn resolve_art_and_colors_async(self: &Arc<Self>, art_url: String, fallback_icon: String, accent_hex: String) {
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            let dir = art_cache_dir();
+            let _ = fs::create_dir_all(&dir);
+            let mut local_url = String::new();
+
+            if let Some(p) = art_url.strip_prefix("file://") {
+                if Path::new(p).is_file() {
+                    local_url = art_url.clone();
+                }
+            } else if art_url.starts_with("http://") || art_url.starts_with("https://") {
+                let h = short_hash(&art_url);
+                let dest = dir.join(format!("cover_{}.jpg", h));
+                if !dest.exists() && is_safe_public_http_url(&art_url) {
+                    let agent = ureq::AgentBuilder::new()
+                        .timeout(Duration::from_millis(2500))
+                        .build();
+                    if let Ok(resp) = agent.get(&art_url).set("User-Agent", &format!("DynaIS/{}", dynais_core::APP_VERSION)).call() {
+                        let mut data = Vec::new();
+                        if resp.into_reader().take(4 * 1024 * 1024).read_to_end(&mut data).is_ok()
+                            && !data.is_empty()
+                        {
+                            let _ = fs::write(&dest, &data);
+                        }
+                    }
+                }
+                if dest.exists() {
+                    local_url = format!("file://{}", dest.display());
+                }
+            } else if art_url.starts_with("data:image/") {
+                let h = short_hash(&art_url[..art_url.len().min(256)]);
+                let dest = dir.join(format!("cover_{}.png", h));
+                if !dest.exists() {
+                    if let Some((_, b64)) = art_url.split_once(',') {
+                        if let Some(bytes) = decode_base64(b64) {
+                            let _ = fs::write(&dest, &bytes);
+                        }
+                    }
+                }
+                if dest.exists() {
+                    local_url = format!("file://{}", dest.display());
+                }
+            }
+
+            let color_src = if !local_url.is_empty() {
+                &local_url
+            } else {
+                &fallback_icon
+            };
+            let (c1, c2) = extract_colors_cached(color_src, &accent_hex);
+            {
+                let mut st = eng.state.lock().unwrap();
+                st.track_art = local_url;
+                st.cover_color1 = c1;
+                st.cover_color2 = c2;
+            }
+            eng.emit_groups(SIG_MEDIA, 0);
+        });
+    }
+
+    fn send_mpris_method(&self, method: &str) {
+        let srv = {
+            let st = self.state.lock().unwrap();
+            if st.mode == "media_expanded" && st.collapse_timer_running {
+                arm_qt_timer(TIMER_COLLAPSE, st.cfg.media_collapse_ms, true);
+            }
+            st.active_service.clone()
+        };
+        if srv.is_empty() {
+            return;
+        }
+        if let Some(gdbus) = which_bin("gdbus") {
+            let _ = Command::new(gdbus)
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    &srv,
+                    "--object-path",
+                    "/org/mpris/MediaPlayer2",
+                    "--method",
+                    &format!("org.mpris.MediaPlayer2.Player.{}", method),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        } else if let Some(dbus_send) = which_bin("dbus-send") {
+            let _ = Command::new(dbus_send)
+                .args([
+                    "--session",
+                    &format!("--dest={}", srv),
+                    "--type=method_call",
+                    "/org/mpris/MediaPlayer2",
+                    &format!("org.mpris.MediaPlayer2.Player.{}", method),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        arm_qt_timer(TIMER_MPRIS_QUICK, 240, true);
+    }
+
+    fn seek_media_ratio(&self, ratio: f64) {
+        let r = ratio.clamp(0.0, 1.0);
+        let (srv, tid, target_us, delta_us) = {
+            let mut st = self.state.lock().unwrap();
+            if st.active_service.is_empty() || st.track_len_sec <= 0 {
+                return;
+            }
+            if st.mode == "media_expanded" && st.collapse_timer_running {
+                arm_qt_timer(TIMER_COLLAPSE, st.cfg.media_collapse_ms, true);
+            }
+            let target_sec = ((r * (st.track_len_sec as f64)).round() as i64).max(0);
+            let target_us = target_sec * 1_000_000;
+            let delta_us = (target_sec - (st.track_pos_sec as i64)) * 1_000_000;
+            st.track_pos_sec = target_sec as i32;
+            st.ignoring_pos_poll = true;
+            (
+                st.active_service.clone(),
+                st.track_id.clone(),
+                target_us,
+                delta_us,
+            )
+        };
+        self.emit_groups(SIG_MEDIA, 0);
+        arm_qt_timer(TIMER_IGNORE_POS, 700, true);
+        thread::spawn(move || {
+            if let (Ok(c_srv), Ok(c_tid)) = (CString::new(srv), CString::new(tid)) {
+                unsafe {
+                    qt_mpris_seek(c_srv.as_ptr(), c_tid.as_ptr(), target_us, delta_us);
+                }
+            }
+        });
+    }
+
+    // --- Notifications ---
+    pub fn handle_external_notification(
+        &self,
+        dbus_id: u32,
+        app_name: String,
+        app_icon: String,
+        title: String,
+        body: String,
+        actions: Vec<Value>,
+        desktop_entry: String,
+        has_default: bool,
+    ) {
+        let game_cursor_hidden = self.is_fullscreen_cursor_hidden();
+        let mut mask = 0u32;
+        let mut timeout_ms = 0i32;
+        {
+            let mut st = self.state.lock().unwrap();
+            let clean_title = if !title.trim().is_empty() {
+                title.trim().to_string()
+            } else if !app_name.trim().is_empty() {
+                app_name.trim().to_string()
+            } else {
+                st.tr.get("notif_default").cloned().unwrap_or_else(|| "Bildirim".into())
+            };
+            let rule = st.get_app_notif_rule(&desktop_entry, &app_name, &clean_title);
+            if rule == "blocked" {
+                return;
+            }
+            let mut clean_body = strip_html_tags(&body);
+            if clean_body.is_empty()
+                && !app_name.trim().is_empty()
+                && !app_name.trim().eq_ignore_ascii_case(&clean_title)
+            {
+                clean_body = app_name.trim().to_string();
+            }
+            let icon_hint = if !app_icon.is_empty() {
+                &app_icon
+            } else if !desktop_entry.is_empty() {
+                &desktop_entry
+            } else {
+                &app_name
+            };
+            let cmd_hint = if !desktop_entry.is_empty() {
+                &desktop_entry
+            } else {
+                &app_name
+            };
+            let raw_icon_url = resolve_icon_to_url(icon_hint, cmd_hint, &app_name);
+            let clean_icon = if raw_icon_url.contains("application-x-executable") {
+                String::new()
+            } else {
+                raw_icon_url
+            };
+            let clean_actions: Vec<Value> = actions.into_iter().take(3).collect();
+
+            st.record_notification(
+                &clean_title,
+                &clean_body,
+                &clean_icon,
+                dbus_id,
+                &clean_actions,
+                &desktop_entry,
+                &app_name,
+                has_default,
+            );
+            mask |= SIG_NOTIF_HISTORY;
+
+            if !game_cursor_hidden && st.cfg.dnd_glow_effect != "none" && rule != "silent" {
+                let local_icon = clean_icon.strip_prefix("file://").unwrap_or(&clean_icon);
+                let fallback = st.cfg.accent_color.clone();
+                let (c1, c2) = if !local_icon.is_empty() && Path::new(local_icon).is_file() {
+                    extract_colors_cached(local_icon, &fallback)
+                } else {
+                    (fallback, "#cba6f7".to_string())
+                };
+                st.dnd_glow_color1 = c1;
+                st.dnd_glow_color2 = c2;
+                mask |= SIG_STATE | SIG_DND_GLOW;
+            }
+
+            if !game_cursor_hidden && !st.dnd_on && st.mode != "control_center" && rule != "silent" {
+                st.notif_title = clean_title;
+                st.notif_body = clean_body;
+                st.notif_icon_url = clean_icon;
+                st.notif_dbus_id = dbus_id;
+                st.notif_actions = clean_actions;
+                st.notif_desktop_entry = desktop_entry;
+                st.notif_app_name = app_name;
+                st.notif_has_default = has_default;
+                st.mode = "notification".to_string();
+                st.update_secondary_bubble_info();
+                st.collapse_timer_running = true;
+                timeout_ms = st.cfg.notification_timeout_ms.max(1000);
+                mask |= SIG_MEDIA | SIG_STATE;
+            }
+        }
+        if timeout_ms > 0 {
+            arm_qt_timer(TIMER_COLLAPSE, timeout_ms, true);
+        }
+        if mask != 0 {
+            self.emit_groups(mask, 0);
+        }
+    }
+
+    fn set_app_notif_rule(&self, app_key: &str, app_label: &str, icon_url: &str, mode: &str) {
+        let k = notif_app_key(app_key, app_label, "");
+        if k.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            if matches!(mode, "normal" | "" | "unmute") {
+                st.notif_rules.remove(&k);
+            } else if matches!(mode, "silent" | "blocked") {
+                let lbl = if app_label.trim().is_empty() {
+                    k.clone()
+                } else {
+                    app_label.trim().to_string()
+                };
+                st.notif_rules.insert(
+                    k.clone(),
+                    json!({
+                        "name": lbl,
+                        "iconUrl": icon_url,
+                        "mode": mode,
+                    }),
+                );
+                if mode == "blocked" {
+                    st.notif_history.retain(|n| {
+                        let de = n.get("desktopEntry").and_then(|v| v.as_str()).unwrap_or("");
+                        let an = n.get("appName").and_then(|v| v.as_str()).unwrap_or("");
+                        let ti = n.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                        notif_app_key(de, an, ti) != k
+                    });
+                    save_notif_history(&st.notif_history);
+                }
+            }
+            save_notif_rules(&st.notif_rules);
+        }
+        self.emit_groups(SIG_NOTIF_HISTORY, 0);
+    }
+
+    fn invoke_or_focus_app(
+        &self,
+        dbus_id: u32,
+        action_key: &str,
+        desktop_entry: &str,
+        app_name: &str,
+        has_default: bool,
+    ) {
+        if dbus_id > 0 && (action_key != "default" || has_default) {
+            if let Ok(cs) = CString::new(action_key) {
+                unsafe {
+                    qt_kde_invoke_notif_action(dbus_id, cs.as_ptr());
+                }
+            }
+        }
+        let target_cmd = {
+            let mut st = self.state.lock().unwrap();
+            if st.desktop_apps.is_empty() {
+                st.desktop_apps = scan_desktop_apps();
+            }
+            let de_low = desktop_entry
+                .trim()
+                .to_lowercase()
+                .trim_end_matches(".desktop")
+                .to_string();
+            let an_low = app_name.trim().to_lowercase();
+
+            // Window focus hint via kdotool / wmctrl
+            let win_hint = if !de_low.is_empty() {
+                de_low.clone()
+            } else {
+                an_low.clone()
+            };
+            if !win_hint.is_empty() {
+                let safe_hint: String = win_hint
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+                    .collect();
+                if !safe_hint.is_empty() {
+                    if which_bin("kdotool").is_some() {
+                        let script = format!(
+                            "wid=$(kdotool search --name \"{}\" | head -n 1); [ -n \"$wid\" ] && kdotool windowactivate \"$wid\"",
+                            safe_hint
+                        );
+                        let _ = Command::new("sh")
+                            .args(["-c", &script])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn();
+                    } else if let Some(wmctrl) = which_bin("wmctrl") {
+                        let _ = Command::new(wmctrl)
+                            .args(["-x", "-a", &safe_hint])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn();
+                    }
+                }
+            }
+
+            let mut found_cmd = String::new();
+            for app in &st.desktop_apps {
+                let aid = app.id.to_lowercase().trim_end_matches(".desktop").to_string();
+                let acmd_bin = app
+                    .cmd_low
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| Path::new(s).file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let de_match = !de_low.is_empty()
+                    && (aid == de_low
+                        || aid.contains(&de_low)
+                        || acmd_bin == de_low
+                        || acmd_bin.contains(&de_low));
+                let an_match = !an_low.is_empty()
+                    && (app.name_low == an_low
+                        || aid == an_low
+                        || app.name_low.contains(&an_low)
+                        || acmd_bin == an_low);
+                if de_match || an_match {
+                    found_cmd = app.cmd.clone();
+                    break;
+                }
+            }
+            if found_cmd.is_empty() {
+                if !de_low.is_empty() && which_bin(&de_low).is_some() {
+                    found_cmd = de_low;
+                } else if !an_low.is_empty() && which_bin(&an_low).is_some() {
+                    found_cmd = an_low;
+                }
+            }
+            found_cmd
+        };
+        if !target_cmd.is_empty() {
+            launch_command_detached(&target_cmd);
+        }
+    }
+
+    fn invoke_current_notif_action(&self, action_key: &str) {
+        let (id, de, an, hd) = {
+            let st = self.state.lock().unwrap();
+            let app = if st.notif_app_name.is_empty() {
+                st.notif_title.clone()
+            } else {
+                st.notif_app_name.clone()
+            };
+            (st.notif_dbus_id, st.notif_desktop_entry.clone(), app, st.notif_has_default)
+        };
+        self.invoke_or_focus_app(id, action_key, &de, &an, hd);
+        stop_qt_timer(TIMER_COLLAPSE);
+        self.on_collapse_timeout();
+    }
+
+    fn activate_current_notif(&self) {
+        let click_act = self.state.lock().unwrap().cfg.notif_click_activate;
+        if !click_act {
+            return;
+        }
+        self.invoke_current_notif_action("default");
+    }
+
+    fn invoke_history_notif_action(&self, hist_id: i64, action_key: &str) {
+        let found = {
+            let st = self.state.lock().unwrap();
+            st.notif_history
+                .iter()
+                .find(|n| n.get("id").and_then(|x| x.as_i64()) == Some(hist_id))
+                .cloned()
+        };
+        if let Some(n) = found {
+            let dbus_id = n.get("dbusId").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let de = n.get("desktopEntry").and_then(|v| v.as_str()).unwrap_or("");
+            let an = n
+                .get("appName")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| n.get("title").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            let hd = n.get("hasDefault").and_then(|v| v.as_bool()).unwrap_or(false);
+            self.invoke_or_focus_app(dbus_id, action_key, de, an, hd);
+            stop_qt_timer(TIMER_CC_LEAVE);
+            self.on_collapse_timeout();
+        }
+    }
+
+    fn activate_history_notif(&self, hist_id: i64) {
+        if !self.state.lock().unwrap().cfg.notif_click_activate {
+            return;
+        }
+        self.invoke_history_notif_action(hist_id, "default");
+    }
+
+    // --- Wi-Fi & Bluetooth Submenus ---
+    fn scan_wifi(self: &Arc<Self>, force_rescan: bool) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.wifi_scanning {
+                return;
+            }
+            st.wifi_scanning = true;
+        }
+        self.emit_groups(SIG_WIFI_LIST, 0);
+
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            let mut nets: Vec<Value> = Vec::new();
+            if let Some(nmcli) = which_bin("nmcli") {
+                let mut saved_names = HashSet::new();
+                if let Ok(s_out) = Command::new(&nmcli)
+                    .args(["-t", "-f", "NAME", "connection", "show"])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    for ln in String::from_utf8_lossy(&s_out.stdout).lines() {
+                        let t = ln.trim();
+                        if !t.is_empty() {
+                            saved_names.insert(t.to_string());
+                        }
+                    }
+                }
+                let rescan_arg = if force_rescan { "yes" } else { "no" };
+                if let Ok(out) = Command::new(&nmcli)
+                    .args([
+                        "-t",
+                        "-f",
+                        "IN-USE,SSID,SIGNAL,SECURITY",
+                        "device",
+                        "wifi",
+                        "list",
+                        "--rescan",
+                        rescan_arg,
+                    ])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    let mut by_ssid: HashMap<String, (bool, i32, bool, bool, String)> = HashMap::new();
+                    for ln in String::from_utf8_lossy(&out.stdout).lines() {
+                        if ln.trim().is_empty() {
+                            continue;
+                        }
+                        let parts: Vec<&str> = ln.split(':').collect();
+                        if parts.len() < 4 {
+                            continue;
+                        }
+                        let in_use = parts[0].trim() == "*";
+                        let ssid = parts[1].trim().to_string();
+                        if ssid.is_empty() {
+                            continue;
+                        }
+                        let sig = parts[2].trim().parse::<i32>().unwrap_or(50);
+                        let sec = parts[3..].join(":").trim().to_string();
+                        let secured = !sec.is_empty() && sec != "--";
+                        let is_saved = saved_names.contains(&ssid);
+                        let sec_lbl = if secured { sec } else { "Açık".to_string() };
+                        let replace = match by_ssid.get(&ssid) {
+                            None => true,
+                            Some(prev) => in_use || sig > prev.1,
+                        };
+                        if replace {
+                            by_ssid.insert(ssid, (in_use, sig, secured, is_saved, sec_lbl));
+                        }
+                    }
+                    let mut items: Vec<(String, bool, i32, bool, bool, String)> = by_ssid
+                        .into_iter()
+                        .map(|(k, v)| (k, v.0, v.1, v.2, v.3, v.4))
+                        .collect();
+                    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+                    for (ssid, conn, sig, secured, saved, sec_lbl) in items.into_iter().take(12) {
+                        nets.push(json!({
+                            "ssid": ssid,
+                            "signal": sig,
+                            "connected": conn,
+                            "secured": secured,
+                            "saved": saved,
+                            "security": sec_lbl,
+                        }));
+                    }
+                }
+            }
+            {
+                let mut conn_ssid = String::new();
+                let mut conn_sig = 0i32;
+                for n in &nets {
+                    if n.get("connected").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        conn_ssid = n.get("ssid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        conn_sig = n.get("signal").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                        break;
+                    }
+                }
+                let mut st = eng.state.lock().unwrap();
+                st.wifi_scanning = false;
+                if st.wifi_on {
+                    st.wifi_ssid = conn_ssid;
+                    st.wifi_signal_pct = conn_sig;
+                } else {
+                    st.wifi_ssid.clear();
+                    st.wifi_signal_pct = 0;
+                }
+                st.wifi_networks = nets;
+            }
+            eng.emit_groups(SIG_WIFI_LIST | SIG_SYSTEM | SIG_STATE, 0);
+        });
+    }
+
+    fn click_wifi_network(self: &Arc<Self>, ssid: &str, connected: bool, needs_password: bool) {
+        if connected {
+            let ssid_s = ssid.to_string();
+            let eng = Arc::clone(self);
+            thread::spawn(move || {
+                if let Some(nmcli) = which_bin("nmcli") {
+                    let _ = Command::new(nmcli)
+                        .args(["connection", "down", &ssid_s])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                eng.scan_wifi(false);
+            });
+        } else if needs_password {
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.wifi_password_ssid == ssid {
+                    st.wifi_password_ssid.clear();
+                } else {
+                    st.wifi_password_ssid = ssid.to_string();
+                }
+            }
+            self.emit_groups(SIG_WIFI_LIST | SIG_STATE, 0);
+        } else {
+            self.connect_wifi_with_password(ssid, "");
+        }
+    }
+
+    fn connect_wifi_with_password(self: &Arc<Self>, ssid: &str, password: &str) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.wifi_password_ssid.clear();
+            st.wifi_scanning = true;
+        }
+        self.emit_groups(SIG_WIFI_LIST | SIG_STATE, 0);
+
+        let ssid_s = ssid.to_string();
+        let pass_s = password.to_string();
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            if let Some(nmcli) = which_bin("nmcli") {
+                if !pass_s.is_empty() {
+                    let pw_file = runtime_dir().join(format!(".dynais_wp_{}", std::process::id()));
+                    if fs::write(
+                        &pw_file,
+                        format!("802-11-wireless-security.psk:{}\n", pass_s),
+                    )
+                    .is_ok()
+                    {
+                        let _ = fs::set_permissions(&pw_file, fs::Permissions::from_mode(0o600));
+                        let _ = Command::new(&nmcli)
+                            .args([
+                                "device",
+                                "wifi",
+                                "connect",
+                                &ssid_s,
+                                "passwd-file",
+                                &pw_file.to_string_lossy(),
+                            ])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                        let _ = fs::remove_file(&pw_file);
+                    }
+                } else {
+                    let _ = Command::new(&nmcli)
+                        .args(["device", "wifi", "connect", &ssid_s])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+            eng.scan_wifi(false);
+        });
+    }
+
+    fn collect_bluez_devices() -> Vec<Value> {
+        let mut by_mac: HashMap<String, Value> = HashMap::new();
+        let mut buf = vec![0u8; 65536];
+        let n = unsafe { qt_bluez_collect_json(buf.as_mut_ptr() as *mut c_char, buf.len()) };
+        if n > 0 {
+            if let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&buf[..n]) {
+                for item in arr {
+                    let mac = item.get("mac").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    if mac.is_empty() {
+                        continue;
+                    }
+                    let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let alias = item.get("alias").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let name = if !raw_name.is_empty() && !is_unnamed_bt_device(raw_name, &mac) {
+                        raw_name.to_string()
+                    } else if !alias.is_empty() && !is_unnamed_bt_device(alias, &mac) {
+                        alias.to_string()
+                    } else if !raw_name.is_empty() {
+                        raw_name.to_string()
+                    } else if !alias.is_empty() {
+                        alias.to_string()
+                    } else {
+                        mac.clone()
+                    };
+                    let connected = item.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let paired = item.get("paired").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let rssi = item.get("rssi").and_then(|v| v.as_i64()).unwrap_or(-100) as i32;
+                    let battery = item.get("battery").and_then(|v| v.as_i64()).unwrap_or(-1) as i32;
+                    let unnamed = is_unnamed_bt_device(&name, &mac);
+                    by_mac.insert(
+                        mac.clone(),
+                        json!({
+                            "mac": mac,
+                            "name": name,
+                            "connected": connected,
+                            "paired": paired,
+                            "rssi": rssi,
+                            "battery": battery,
+                            "unnamed": unnamed,
+                        }),
+                    );
+                }
+            }
+        }
+
+        if by_mac.is_empty() {
+            if let Some(btctl) = which_bin("bluetoothctl") {
+                let mut conn_macs = HashSet::new();
+                if let Ok(c_out) = Command::new(&btctl)
+                    .args(["devices", "Connected"])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    for ln in String::from_utf8_lossy(&c_out.stdout).lines() {
+                        if let Some(rest) = ln.trim().strip_prefix("Device ") {
+                            if let Some(mac) = rest.split_whitespace().next() {
+                                conn_macs.insert(mac.to_string());
+                            }
+                        }
+                    }
+                }
+                if let Ok(out) = Command::new(&btctl)
+                    .arg("devices")
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    for ln in String::from_utf8_lossy(&out.stdout).lines() {
+                        if let Some(rest) = ln.trim().strip_prefix("Device ") {
+                            if let Some((mac, name)) = rest.split_once(' ') {
+                                let m = mac.trim().to_string();
+                                let nm = name.trim().to_string();
+                                let unnamed = is_unnamed_bt_device(&nm, &m);
+                                let conn = conn_macs.contains(&m);
+                                by_mac.insert(
+                                    m.clone(),
+                                    json!({
+                                        "mac": m,
+                                        "name": nm,
+                                        "connected": conn,
+                                        "paired": false,
+                                        "rssi": -100,
+                                        "unnamed": unnamed,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut devs: Vec<Value> = by_mac.into_values().collect();
+        devs.sort_by(|a, b| {
+            let ac = a.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+            let bc = b.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+            let au = a.get("unnamed").and_then(|v| v.as_bool()).unwrap_or(false);
+            let bu = b.get("unnamed").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ap = a.get("paired").and_then(|v| v.as_bool()).unwrap_or(false);
+            let bp = b.get("paired").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ar = a.get("rssi").and_then(|v| v.as_i64()).unwrap_or(-100);
+            let br = b.get("rssi").and_then(|v| v.as_i64()).unwrap_or(-100);
+            let an = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            let bn = b.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            bc.cmp(&ac)
+                .then_with(|| au.cmp(&bu))
+                .then_with(|| bp.cmp(&ap))
+                .then_with(|| br.cmp(&ar))
+                .then_with(|| an.cmp(&bn))
+        });
+        devs.truncate(30);
+        devs
+    }
+
+    fn scan_bluetooth(self: &Arc<Self>, force_rescan: bool) {
+        let bt_on = {
+            let mut st = self.state.lock().unwrap();
+            if st.bt_scanning {
+                return;
+            }
+            st.bt_scanning = true;
+            st.bt_on
+        };
+        self.emit_groups(SIG_BT_LIST, 0);
+
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            let initial = Self::collect_bluez_devices();
+            let init_len = initial.len();
+            if !initial.is_empty() {
+                eng.state.lock().unwrap().bt_devices_raw = initial;
+                eng.emit_groups(SIG_BT_LIST, 0);
+            }
+            if (force_rescan || init_len <= 1) && bt_on {
+                let started = unsafe { qt_bluez_set_discovery(true) };
+                if started {
+                    for _ in 0..4 {
+                        thread::sleep(Duration::from_secs(1));
+                        let mid = Self::collect_bluez_devices();
+                        if !mid.is_empty() {
+                            eng.state.lock().unwrap().bt_devices_raw = mid;
+                            eng.emit_groups(SIG_BT_LIST, 0);
+                        }
+                    }
+                    unsafe {
+                        qt_bluez_set_discovery(false);
+                    }
+                } else if let Some(btctl) = which_bin("bluetoothctl") {
+                    let _ = Command::new(btctl)
+                        .args(["--timeout", "4", "scan", "on"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+            let devs = Self::collect_bluez_devices();
+            let (bt_cnt, bt_name, bt_bat) = summarize_bt_connected(&devs);
+            {
+                let mut st = eng.state.lock().unwrap();
+                st.bt_scanning = false;
+                if st.bt_on {
+                    st.bt_connected_count = bt_cnt;
+                    st.bt_connected_name = bt_name;
+                    st.bt_battery_pct = bt_bat;
+                } else {
+                    st.bt_connected_count = 0;
+                    st.bt_connected_name.clear();
+                    st.bt_battery_pct = -1;
+                }
+                st.bt_devices_raw = devs;
+            }
+            eng.emit_groups(SIG_BT_LIST | SIG_SYSTEM | SIG_STATE, 0);
+        });
+    }
+
+    fn toggle_bt_device(self: &Arc<Self>, mac: &str, connected: bool) {
+        self.state.lock().unwrap().bt_scanning = true;
+        self.emit_groups(SIG_BT_LIST, 0);
+        let mac_s = mac.to_string();
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            if let Some(btctl) = which_bin("bluetoothctl") {
+                let act = if connected { "disconnect" } else { "connect" };
+                let _ = Command::new(btctl)
+                    .args([act, &mac_s])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            eng.state.lock().unwrap().bt_scanning = false;
+            eng.scan_bluetooth(false);
+        });
+    }
+
+    // --- System Hardware Controls & Power Actions ---
+    fn power_action(&self, action: &str) {
+        stop_qt_timer(TIMER_CC_LEAVE);
+        self.on_collapse_timeout();
+        match action {
+            "lock" => {
+                let _ = Command::new("loginctl")
+                    .arg("lock-session")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+            "suspend" => {
+                let _ = Command::new("systemctl")
+                    .arg("suspend")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+            "logout" => {
+                let de = &self.current_desktop;
+                if de.contains("kde") || de.contains("plasma") {
+                    let _ = Command::new("gdbus")
+                        .args([
+                            "call",
+                            "--session",
+                            "--dest",
+                            "org.kde.Shutdown",
+                            "--object-path",
+                            "/Shutdown",
+                            "--method",
+                            "org.kde.Shutdown.logout",
+                        ])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                } else if de.contains("gnome") {
+                    let _ = Command::new("gnome-session-quit")
+                        .args(["--logout", "--no-prompt"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                } else if de.contains("hyprland") || which_bin("hyprctl").is_some() {
+                    let _ = Command::new("hyprctl")
+                        .args(["dispatch", "exit"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                } else if de.contains("sway") || which_bin("swaymsg").is_some() {
+                    let _ = Command::new("swaymsg")
+                        .arg("exit")
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                } else if de.contains("niri") || which_bin("niri").is_some() {
+                    let _ = Command::new("niri")
+                        .args(["msg", "action", "quit", "--skip-confirmation"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                } else if de.contains("xfce") {
+                    let _ = Command::new("xfce4-session-logout")
+                        .arg("--logout")
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                } else if let Ok(user) = env::var("USER") {
+                    let _ = Command::new("loginctl")
+                        .args(["terminate-user", &user])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                }
+            }
+            "reboot" => {
+                let _ = Command::new("systemctl")
+                    .arg("reboot")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+            "poweroff" => {
+                let _ = Command::new("systemctl")
+                    .arg("poweroff")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+            _ => {}
+        }
+    }
+
+    fn set_system_volume(&self, pct: i32) {
+        let p = pct.clamp(0, 100);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.vol_pct = p;
+            st.ignoring_vol_watch = true;
+        }
+        self.emit_groups(SIG_SYSTEM, 0);
+        arm_qt_timer(TIMER_IGNORE_VOL, 400, true);
+
+        if let Some(wpctl) = which_bin("wpctl") {
+            let _ = Command::new(wpctl)
+                .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{}%", p)])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        } else if let Some(pactl) = which_bin("pactl") {
+            let _ = Command::new(pactl)
+                .args(["set-sink-volume", "@DEFAULT_SINK@", &format!("{}%", p)])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        } else if let Some(amixer) = which_bin("amixer") {
+            let _ = Command::new(amixer)
+                .args(["set", "Master", &format!("{}%", p)])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+
+    fn toggle_mute(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.ignoring_vol_watch = true;
+            st.vol_muted = !st.vol_muted;
+        }
+        self.emit_groups(SIG_SYSTEM, 0);
+        arm_qt_timer(TIMER_IGNORE_VOL, 400, true);
+
+        if let Some(wpctl) = which_bin("wpctl") {
+            let _ = Command::new(wpctl)
+                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        } else if let Some(pactl) = which_bin("pactl") {
+            let _ = Command::new(pactl)
+                .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        } else if let Some(amixer) = which_bin("amixer") {
+            let _ = Command::new(amixer)
+                .args(["set", "Master", "toggle"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+
+    fn set_system_brightness(&self, pct: i32) {
+        let p = pct.clamp(5, 100);
+        let raw_val = {
+            let mut st = self.state.lock().unwrap();
+            st.bri_pct = p;
+            st.ignoring_bri_watch = true;
+            (((p as f64) / 100.0) * (st.bri_max as f64)).round() as i32
+        };
+        self.emit_groups(SIG_SYSTEM, 0);
+        arm_qt_timer(TIMER_IGNORE_BRI, 400, true);
+
+        if self.current_desktop.contains("kde") || self.current_desktop.contains("plasma") {
+            if let Some(gdbus) = which_bin("gdbus") {
+                let _ = Command::new(gdbus)
+                    .args([
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.kde.Solid.PowerManagement",
+                        "--object-path",
+                        "/org/kde/Solid/PowerManagement/Actions/BrightnessControl",
+                        "--method",
+                        "org.kde.Solid.PowerManagement.Actions.BrightnessControl.setBrightnessSilent",
+                        &raw_val.to_string(),
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                return;
+            }
+        }
+        if self.current_desktop.contains("gnome")
+            || self.current_desktop.contains("ubuntu")
+            || self.current_desktop.contains("budgie")
+        {
+            if let Some(gdbus) = which_bin("gdbus") {
+                let _ = Command::new(gdbus)
+                    .args([
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.gnome.SettingsDaemon.Power",
+                        "--object-path",
+                        "/org/gnome/SettingsDaemon/Power",
+                        "--method",
+                        "org.freedesktop.DBus.Properties.Set",
+                        "org.gnome.SettingsDaemon.Power.Screen",
+                        "Brightness",
+                        &format!("<int32 {}>", p),
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                return;
+            }
+        }
+        if let Some(bctl) = which_bin("brightnessctl") {
+            let _ = Command::new(bctl)
+                .args(["set", &format!("{}%", p)])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        } else if let Some(light) = which_bin("light") {
+            let _ = Command::new(light)
+                .args(["-S", &p.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+
+    pub fn show_vol_osd(&self, pct: i32, muted: bool, force_even_if_ignoring: bool) {
+        let game_cursor_hidden = self.is_fullscreen_cursor_hidden();
+        let mut timeout_ms = 0i32;
+        let mut use_popup = false;
+        let mut mask = SIG_SYSTEM;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.vol_pct = pct;
+            st.vol_muted = muted;
+            if (!st.ignoring_vol_watch || force_even_if_ignoring)
+                && !game_cursor_hidden
+                && st.mode != "control_center"
+                && st.cfg.show_osd
+            {
+                st.slider_icon = if muted || pct == 0 {
+                    "mute".into()
+                } else if pct < 50 {
+                    "volume-low".into()
+                } else {
+                    "volume".into()
+                };
+                st.slider_pct = if muted { 0 } else { pct.clamp(0, 100) };
+                st.slider_text = if muted {
+                    st.tr.get("silent").cloned().unwrap_or_else(|| "Sessiz".into())
+                } else {
+                    format!("{}%", pct)
+                };
+                timeout_ms = st.cfg.slider_timeout_ms.max(600);
+                if matches!(st.mode.as_str(), "notification" | "media_expanded") {
+                    st.osd_popup_active = true;
+                    use_popup = true;
+                } else {
+                    st.osd_popup_active = false;
+                    st.mode = "slider".to_string();
+                    st.collapse_timer_running = true;
+                }
+                mask |= SIG_STATE;
+            }
+        }
+        if timeout_ms > 0 {
+            if use_popup {
+                arm_qt_timer(TIMER_OSD_HIDE, timeout_ms, true);
+            } else {
+                arm_qt_timer(TIMER_COLLAPSE, timeout_ms, true);
+            }
+        }
+        self.emit_groups(mask, 0);
+    }
+
+    pub fn show_bri_osd(&self, raw_or_pct: i32, is_raw_kde: bool) {
+        let game_cursor_hidden = self.is_fullscreen_cursor_hidden();
+        let mut timeout_ms = 0i32;
+        let mut use_popup = false;
+        let mut mask = SIG_SYSTEM;
+        {
+            let mut st = self.state.lock().unwrap();
+            let pct = if is_raw_kde {
+                let mx = st.bri_max.max(1) as f64;
+                (((raw_or_pct as f64) / mx) * 100.0).round() as i32
+            } else {
+                raw_or_pct
+            }
+            .clamp(0, 100);
+            st.bri_pct = pct;
+            if !st.ignoring_bri_watch && !game_cursor_hidden && st.mode != "control_center" && st.cfg.show_osd {
+                st.slider_icon = "brightness".to_string();
+                st.slider_pct = pct;
+                st.slider_text = format!("{}%", pct);
+                timeout_ms = st.cfg.slider_timeout_ms.max(600);
+                if matches!(st.mode.as_str(), "notification" | "media_expanded") {
+                    st.osd_popup_active = true;
+                    use_popup = true;
+                } else {
+                    st.osd_popup_active = false;
+                    st.mode = "slider".to_string();
+                    st.collapse_timer_running = true;
+                }
+                mask |= SIG_STATE;
+            }
+        }
+        if timeout_ms > 0 {
+            if use_popup {
+                arm_qt_timer(TIMER_OSD_HIDE, timeout_ms, true);
+            } else {
+                arm_qt_timer(TIMER_COLLAPSE, timeout_ms, true);
+            }
+        }
+        self.emit_groups(mask, 0);
+    }
+
+    pub fn handle_ipc_command(&self, kind: &str, arg1: &str, arg2: &str) {
+        match kind {
+            "toggle" => {
+                stop_qt_timer(TIMER_COLLAPSE);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.collapse_timer_running = false;
+                    st.osd_popup_active = false;
+                    st.mode = if st.mode == "hidden" {
+                        "idle".to_string()
+                    } else {
+                        "hidden".to_string()
+                    };
+                }
+                self.emit_groups(SIG_STATE, 0);
+            }
+            "volume" => {
+                let pct = arg1.parse::<i32>().unwrap_or(75).clamp(0, 100);
+                let (timeout_ms, use_popup) = {
+                    let mut st = self.state.lock().unwrap();
+                    st.slider_icon = if pct == 0 {
+                        "mute".into()
+                    } else if pct < 50 {
+                        "volume-low".into()
+                    } else {
+                        "volume".into()
+                    };
+                    st.slider_pct = pct;
+                    st.slider_text = format!("{}%", pct);
+                    let to = st.cfg.slider_timeout_ms.max(600);
+                    if matches!(st.mode.as_str(), "notification" | "media_expanded") {
+                        st.osd_popup_active = true;
+                        (to, true)
+                    } else {
+                        st.osd_popup_active = false;
+                        st.mode = "slider".to_string();
+                        st.collapse_timer_running = true;
+                        (to, false)
+                    }
+                };
+                if use_popup {
+                    arm_qt_timer(TIMER_OSD_HIDE, timeout_ms, true);
+                } else {
+                    arm_qt_timer(TIMER_COLLAPSE, timeout_ms, true);
+                }
+                self.emit_groups(SIG_STATE, 0);
+            }
+            "brightness" => {
+                let pct = arg1.parse::<i32>().unwrap_or(80).clamp(0, 100);
+                let (timeout_ms, use_popup) = {
+                    let mut st = self.state.lock().unwrap();
+                    st.slider_icon = "brightness".to_string();
+                    st.slider_pct = pct;
+                    st.slider_text = format!("{}%", pct);
+                    let to = st.cfg.slider_timeout_ms.max(600);
+                    if matches!(st.mode.as_str(), "notification" | "media_expanded") {
+                        st.osd_popup_active = true;
+                        (to, true)
+                    } else {
+                        st.osd_popup_active = false;
+                        st.mode = "slider".to_string();
+                        st.collapse_timer_running = true;
+                        (to, false)
+                    }
+                };
+                if use_popup {
+                    arm_qt_timer(TIMER_OSD_HIDE, timeout_ms, true);
+                } else {
+                    arm_qt_timer(TIMER_COLLAPSE, timeout_ms, true);
+                }
+                self.emit_groups(SIG_STATE, 0);
+            }
+            "battery" => {
+                let pct = arg1.parse::<i32>().unwrap_or(90).clamp(0, 100);
+                let charging = arg2.eq_ignore_ascii_case("charging");
+                let (timeout_ms, use_popup) = {
+                    let mut st = self.state.lock().unwrap();
+                    st.slider_icon = if charging { "charging".into() } else { "battery".into() };
+                    st.slider_pct = pct;
+                    st.slider_text = format!("{}%", pct);
+                    let to = st.cfg.slider_timeout_ms.max(600);
+                    if matches!(st.mode.as_str(), "notification" | "media_expanded") {
+                        st.osd_popup_active = true;
+                        (to, true)
+                    } else {
+                        st.osd_popup_active = false;
+                        st.mode = "slider".to_string();
+                        st.collapse_timer_running = true;
+                        (to, false)
+                    }
+                };
+                if use_popup {
+                    arm_qt_timer(TIMER_OSD_HIDE, timeout_ms, true);
+                } else {
+                    arm_qt_timer(TIMER_COLLAPSE, timeout_ms, true);
+                }
+                self.emit_groups(SIG_STATE, 0);
+            }
+            "dnd_glow" => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    let c1 = if arg1.starts_with('#') && arg1.len() >= 4 {
+                        arg1.to_string()
+                    } else {
+                        st.cfg.accent_color.clone()
+                    };
+                    let c2 = if arg2.starts_with('#') && arg2.len() >= 4 {
+                        arg2.to_string()
+                    } else {
+                        "#f38ba8".to_string()
+                    };
+                    st.dnd_glow_color1 = c1;
+                    st.dnd_glow_color2 = c2;
+                }
+                self.emit_groups(SIG_STATE | SIG_DND_GLOW, 0);
+            }
+            "search" => {
+                self.open_search_popup(arg1);
+            }
+            "open_tab" => {
+                let valid_tab = match arg1 {
+                    "controls" | "calendar" | "tasks" | "apps" | "notifications" => arg1,
+                    _ => "controls",
+                };
+                stop_qt_timer(TIMER_COLLAPSE);
+                stop_qt_timer(TIMER_CC_LEAVE);
+                let need_x11_poll = {
+                    let mut st = self.state.lock().unwrap();
+                    st.collapse_timer_running = false;
+                    st.search_forced = false;
+                    st.search_query.clear();
+                    st.search_results.clear();
+                    st.cc_sub_menu.clear();
+                    st.wifi_password_ssid.clear();
+                    st.mode = "control_center".to_string();
+                    st.cc_opened_ts = Instant::now();
+                    st.prev_outside_btn_mask = 0x700;
+                    st.requested_cc_tab = valid_tab.to_string();
+                    st.cfg.cc_close_on_outside_click
+                        && !st.kwin_cursor_active
+                        && env::var_os("WAYLAND_DISPLAY").is_none()
+                };
+                if need_x11_poll {
+                    arm_qt_timer(TIMER_X11_OUTSIDE, 60, false);
+                }
+                self.emit_groups(SIG_STATE | SIG_SEARCH | SIG_OPEN_TAB, 0);
+            }
+            "notify" => {
+                let (timeout_ms, emit_glow) = {
+                    let mut st = self.state.lock().unwrap();
+                    st.record_notification(arg1, arg2, "", 0, &[], "", arg1, false);
+                    let glow = st.cfg.dnd_glow_effect != "none";
+                    if glow {
+                        st.dnd_glow_color1 = st.cfg.accent_color.clone();
+                        st.dnd_glow_color2 = "#cba6f7".to_string();
+                    }
+                    if st.dnd_on {
+                        (0, glow)
+                    } else {
+                        st.notif_title = arg1.to_string();
+                        st.notif_body = arg2.to_string();
+                        st.notif_icon_url.clear();
+                        st.notif_dbus_id = 0;
+                        st.notif_actions.clear();
+                        st.notif_desktop_entry.clear();
+                        st.notif_app_name = arg1.to_string();
+                        st.notif_has_default = false;
+                        st.mode = "notification".to_string();
+                        st.collapse_timer_running = true;
+                        (st.cfg.notification_timeout_ms.max(1000), glow)
+                    }
+                };
+                if timeout_ms > 0 {
+                    arm_qt_timer(TIMER_COLLAPSE, timeout_ms, true);
+                }
+                let mut mask = SIG_NOTIF_HISTORY | SIG_STATE;
+                if emit_glow {
+                    mask |= SIG_DND_GLOW;
+                }
+                self.emit_groups(mask, 0);
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_wifi(self: &Arc<Self>) {
+        let (on, sub) = {
+            let mut st = self.state.lock().unwrap();
+            st.wifi_on = !st.wifi_on;
+            if !st.wifi_on {
+                st.wifi_ssid.clear();
+                st.wifi_signal_pct = 0;
+            }
+            (st.wifi_on, st.cc_sub_menu.clone())
+        };
+        self.emit_groups(SIG_SYSTEM, 0);
+        if let Some(nmcli) = which_bin("nmcli") {
+            let _ = Command::new(nmcli)
+                .args(["radio", "wifi", if on { "on" } else { "off" }])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        } else if let Some(rfkill) = which_bin("rfkill") {
+            let _ = Command::new(rfkill)
+                .args([if on { "unblock" } else { "block" }, "wifi"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        if on {
+            let eng = Arc::clone(self);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1800));
+                if sub == "wifi" {
+                    eng.scan_wifi(false);
+                } else {
+                    eng.refresh_system_controls();
+                }
+            });
+        }
+    }
+
+    fn toggle_bluetooth(self: &Arc<Self>) {
+        let (on, sub) = {
+            let mut st = self.state.lock().unwrap();
+            st.bt_on = !st.bt_on;
+            if !st.bt_on {
+                st.bt_connected_count = 0;
+                st.bt_connected_name.clear();
+                st.bt_battery_pct = -1;
+            }
+            (st.bt_on, st.cc_sub_menu.clone())
+        };
+        self.emit_groups(SIG_SYSTEM, 0);
+        if let Some(rfkill) = which_bin("rfkill") {
+            let _ = Command::new(rfkill)
+                .args([if on { "unblock" } else { "block" }, "bluetooth"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        } else if let Some(btctl) = which_bin("bluetoothctl") {
+            let _ = Command::new(btctl)
+                .args(["power", if on { "on" } else { "off" }])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        if on {
+            let eng = Arc::clone(self);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1200));
+                if sub == "bluetooth" {
+                    eng.scan_bluetooth(false);
+                } else {
+                    eng.refresh_system_controls();
+                }
+            });
+        }
+    }
+
+    fn toggle_dark_theme(&self) {
+        let dark = {
+            let mut st = self.state.lock().unwrap();
+            st.dark_theme = !st.dark_theme;
+            st.dark_theme
+        };
+        self.emit_groups(SIG_SYSTEM, 0);
+        if let Some(p_bin) = which_bin("plasma-apply-colorscheme") {
+            let _ = Command::new(p_bin)
+                .arg(if dark { "BreezeDark" } else { "BreezeLight" })
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        } else if let Some(gs) = which_bin("gsettings") {
+            let _ = Command::new(gs)
+                .args([
+                    "set",
+                    "org.gnome.desktop.interface",
+                    "color-scheme",
+                    if dark { "prefer-dark" } else { "default" },
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+
+    fn toggle_hotspot(&self) {
+        let on = {
+            let mut st = self.state.lock().unwrap();
+            st.hotspot_on = !st.hotspot_on;
+            st.hotspot_on
+        };
+        self.emit_groups(SIG_SYSTEM, 0);
+        thread::spawn(move || {
+            if let Some(nmcli) = which_bin("nmcli") {
+                if on {
+                    let _ = Command::new(nmcli)
+                        .args(["device", "wifi", "hotspot"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                } else {
+                    let _ = Command::new(nmcli)
+                        .args(["connection", "down", "Hotspot"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        });
+    }
+
+    fn toggle_nightlight(&self) {
+        let on = {
+            let mut st = self.state.lock().unwrap();
+            st.nightlight_on = !st.nightlight_on;
+            st.nightlight_on
+        };
+        self.emit_groups(SIG_SYSTEM, 0);
+        let de = self.current_desktop.clone();
+        thread::spawn(move || {
+            if de.contains("kde") || de.contains("plasma") {
+                if unsafe { qt_kde_nightlight_preview(on) } {
+                    return;
+                }
+            }
+            if de.contains("gnome") || de.contains("cosmic") || de.contains("budgie") || de.contains("unity") {
+                if let Some(gs) = which_bin("gsettings") {
+                    let _ = Command::new(gs)
+                        .args([
+                            "set",
+                            "org.gnome.settings-daemon.plugins.color",
+                            "night-light-enabled",
+                            if on { "true" } else { "false" },
+                        ])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    return;
+                }
+            }
+            if de.contains("cinnamon") {
+                if let Some(gs) = which_bin("gsettings") {
+                    let _ = Command::new(gs)
+                        .args([
+                            "set",
+                            "org.cinnamon.settings-daemon.plugins.color",
+                            "night-light-enabled",
+                            if on { "true" } else { "false" },
+                        ])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    return;
+                }
+            }
+            if let Some(wls) = which_bin("wlsunset") {
+                if on {
+                    let _ = Command::new(wls)
+                        .args(["-t", "4000", "-T", "4001"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                } else {
+                    let _ = Command::new("pkill").args(["-x", "wlsunset"]).status();
+                }
+            } else if let Some(gstep) = which_bin("gammastep") {
+                let _ = Command::new(gstep)
+                    .args(if on { &["-O", "4000"][..] } else { &["-x"][..] })
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            } else if let Some(rshift) = which_bin("redshift") {
+                let _ = Command::new(rshift)
+                    .args(if on { &["-O", "4000"][..] } else { &["-x"][..] })
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            } else if let Some(hs) = which_bin("hyprsunset") {
+                if on {
+                    let _ = Command::new(hs)
+                        .args(["-t", "4000"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                } else {
+                    let _ = Command::new("pkill").args(["-x", "hyprsunset"]).status();
+                }
+            }
+        });
+    }
+
+    fn toggle_airplane(&self) {
+        let on = {
+            let mut st = self.state.lock().unwrap();
+            st.airplane_on = !st.airplane_on;
+            st.wifi_on = !st.airplane_on;
+            st.bt_on = !st.airplane_on;
+            st.airplane_on
+        };
+        self.emit_groups(SIG_SYSTEM, 0);
+        thread::spawn(move || {
+            if on {
+                if let Some(nmcli) = which_bin("nmcli") {
+                    let _ = Command::new(nmcli).args(["radio", "all", "off"]).status();
+                }
+                if let Some(rfkill) = which_bin("rfkill") {
+                    let _ = Command::new(rfkill).args(["block", "all"]).status();
+                }
+            } else {
+                if let Some(rfkill) = which_bin("rfkill") {
+                    let _ = Command::new(rfkill).args(["unblock", "all"]).status();
+                }
+                if let Some(nmcli) = which_bin("nmcli") {
+                    let _ = Command::new(nmcli).args(["radio", "all", "on"]).status();
+                }
+            }
+        });
+    }
+
+    fn toggle_dnd(self: &Arc<Self>) {
+        let (on, prev_cookie) = {
+            let mut st = self.state.lock().unwrap();
+            st.dnd_on = !st.dnd_on;
+            (st.dnd_on, st.dnd_cookie)
+        };
+        self.emit_groups(SIG_SYSTEM, 0);
+        let de = self.current_desktop.clone();
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            if de.contains("gnome") || de.contains("unity") || de.contains("budgie") || de.contains("cosmic") {
+                if let Some(gs) = which_bin("gsettings") {
+                    let _ = Command::new(gs)
+                        .args([
+                            "set",
+                            "org.gnome.desktop.notifications",
+                            "show-banners",
+                            if on { "false" } else { "true" },
+                        ])
+                        .status();
+                    return;
+                }
+            }
+            if de.contains("cinnamon") {
+                if let Some(gs) = which_bin("gsettings") {
+                    let _ = Command::new(gs)
+                        .args([
+                            "set",
+                            "org.cinnamon.desktop.notifications",
+                            "display-notifications",
+                            if on { "false" } else { "true" },
+                        ])
+                        .status();
+                    return;
+                }
+            }
+            if !(de.contains("kde") || de.contains("plasma")) {
+                if let Some(dunst) = which_bin("dunstctl") {
+                    let _ = Command::new(dunst)
+                        .args(["set-paused", if on { "true" } else { "false" }])
+                        .status();
+                    return;
+                }
+                if let Some(mako) = which_bin("makoctl") {
+                    let _ = Command::new(mako)
+                        .args(["mode", if on { "-a" } else { "-r" }, "do-not-disturb"])
+                        .status();
+                    return;
+                }
+            }
+            let reason = CString::new("Rahatsız Etme Modu").unwrap();
+            let cookie = unsafe { qt_notif_inhibit(on, prev_cookie, reason.as_ptr()) };
+            eng.state.lock().unwrap().dnd_cookie = cookie;
+            if cookie == 0 && on {
+                if let Some(swaync) = which_bin("swaync-client") {
+                    let _ = Command::new(swaync).arg("-d").status();
+                }
+            } else if !on {
+                if let Some(swaync) = which_bin("swaync-client") {
+                    let _ = Command::new(swaync).arg("-df").status();
+                }
+            }
+        });
+    }
+
+    pub fn refresh_audio_devices(self: &Arc<Self>) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.audio_scanning = true;
+        }
+        self.emit_groups(SIG_AUDIO_DEVICES, 0);
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            let (outputs, inputs, mic_pct, mic_muted) = collect_audio_devices();
+            let (vol_pct, vol_muted) = get_system_volume();
+            {
+                let mut st = eng.state.lock().unwrap();
+                st.audio_outputs = outputs;
+                st.audio_inputs = inputs;
+                st.mic_pct = mic_pct;
+                st.mic_muted = mic_muted;
+                st.vol_pct = vol_pct;
+                st.vol_muted = vol_muted;
+                st.audio_scanning = false;
+            }
+            eng.emit_groups(SIG_AUDIO_DEVICES | SIG_SYSTEM, 0);
+        });
+    }
+
+    fn set_default_audio_output(self: &Arc<Self>, name: &str) {
+        let sink = name.trim().to_string();
+        if sink.is_empty() {
+            return;
+        }
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            if let Some(pactl) = which_bin("pactl") {
+                let _ = cmd_c(&pactl)
+                    .args(["set-default-sink", &sink])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                // Move all active playback streams to the newly selected output
+                if let Ok(out) = cmd_c(&pactl)
+                    .args(["list", "short", "sink-inputs"])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    for line in txt.lines() {
+                        if let Some(id) = line.split_whitespace().next() {
+                            if id.chars().all(|c| c.is_ascii_digit()) {
+                                let _ = cmd_c(&pactl)
+                                    .args(["move-sink-input", id, &sink])
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status();
+                            }
+                        }
+                    }
+                }
+            }
+            eng.refresh_audio_devices();
+        });
+    }
+
+    fn set_default_audio_input(self: &Arc<Self>, name: &str) {
+        let source = name.trim().to_string();
+        if source.is_empty() {
+            return;
+        }
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            if let Some(pactl) = which_bin("pactl") {
+                let _ = cmd_c(&pactl)
+                    .args(["set-default-source", &source])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                // Move all active recording streams to the newly selected input
+                if let Ok(out) = cmd_c(&pactl)
+                    .args(["list", "short", "source-outputs"])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    for line in txt.lines() {
+                        if let Some(id) = line.split_whitespace().next() {
+                            if id.chars().all(|c| c.is_ascii_digit()) {
+                                let _ = cmd_c(&pactl)
+                                    .args(["move-source-output", id, &source])
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status();
+                            }
+                        }
+                    }
+                }
+            }
+            eng.refresh_audio_devices();
+        });
+    }
+
+    fn set_mic_volume(&self, pct: i32) {
+        let p = pct.clamp(0, 100);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.mic_pct = p;
+            if p > 0 {
+                st.mic_muted = false;
+            }
+        }
+        self.emit_groups(SIG_AUDIO_DEVICES, 0);
+        thread::spawn(move || {
+            if let Some(wpctl) = which_bin("wpctl") {
+                let _ = cmd_c(&wpctl)
+                    .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"])
+                    .status();
+                let _ = cmd_c(&wpctl)
+                    .args(["set-volume", "@DEFAULT_AUDIO_SOURCE@", &format!("{}%", p)])
+                    .status();
+            } else if let Some(pactl) = which_bin("pactl") {
+                let _ = cmd_c(&pactl)
+                    .args(["set-source-mute", "@DEFAULT_SOURCE@", "0"])
+                    .status();
+                let _ = cmd_c(&pactl)
+                    .args(["set-source-volume", "@DEFAULT_SOURCE@", &format!("{}%", p)])
+                    .status();
+            }
+        });
+    }
+
+    fn toggle_mic_mute(&self) {
+        let muted = {
+            let mut st = self.state.lock().unwrap();
+            st.mic_muted = !st.mic_muted;
+            st.mic_muted
+        };
+        self.emit_groups(SIG_AUDIO_DEVICES, 0);
+        thread::spawn(move || {
+            if let Some(wpctl) = which_bin("wpctl") {
+                let _ = cmd_c(&wpctl)
+                    .args([
+                        "set-mute",
+                        "@DEFAULT_AUDIO_SOURCE@",
+                        if muted { "1" } else { "0" },
+                    ])
+                    .status();
+            } else if let Some(pactl) = which_bin("pactl") {
+                let _ = cmd_c(&pactl)
+                    .args([
+                        "set-source-mute",
+                        "@DEFAULT_SOURCE@",
+                        if muted { "1" } else { "0" },
+                    ])
+                    .status();
+            }
+        });
+    }
+
+    pub fn refresh_system_controls(self: &Arc<Self>) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.sys_refresh_busy {
+                return;
+            }
+            st.sys_refresh_busy = true;
+        }
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            let (vol, muted) = get_system_volume();
+
+            let mut cur_b = 0i32;
+            let mut max_b = 0i32;
+            let mut bri_opt = None;
+            if unsafe { qt_kde_get_brightness(&mut cur_b, &mut max_b) } && max_b > 0 {
+                let pct = (((cur_b as f64) / (max_b as f64)) * 100.0).round() as i32;
+                bri_opt = Some((pct.clamp(5, 100), max_b));
+            } else if let Some((pct, mx)) = read_sysfs_backlight() {
+                bri_opt = Some((pct, mx));
+            } else if let Some(bctl) = which_bin("brightnessctl") {
+                if let (Ok(g_out), Ok(m_out)) = (
+                    Command::new(&bctl).arg("g").stderr(Stdio::null()).output(),
+                    Command::new(&bctl).arg("m").stderr(Stdio::null()).output(),
+                ) {
+                    if let (Ok(c), Ok(m)) = (
+                        String::from_utf8_lossy(&g_out.stdout).trim().parse::<i32>(),
+                        String::from_utf8_lossy(&m_out.stdout).trim().parse::<i32>(),
+                    ) {
+                        if m > 0 {
+                            bri_opt = Some(((((c as f64) / (m as f64)) * 100.0).round() as i32, m));
+                        }
+                    }
+                }
+            }
+
+            let (wifi_on, wifi_ssid, wifi_sig) = query_wifi_status();
+
+            let mut bt_on = true;
+            if let Some(rfkill) = which_bin("rfkill") {
+                if let Ok(out) = cmd_c(rfkill)
+                    .args(["list", "bluetooth"])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    if s.contains("Soft blocked:") {
+                        bt_on = s.contains("Soft blocked: no");
+                    }
+                }
+            }
+            let (bt_cnt, bt_name, bt_bat) = if bt_on {
+                let devs = Self::collect_bluez_devices();
+                summarize_bt_connected(&devs)
+            } else {
+                (0, String::new(), -1)
+            };
+
+            let mut hotspot_on = false;
+            if let Some(nmcli) = which_bin("nmcli") {
+                if let Ok(out) = cmd_c(nmcli)
+                    .args(["-t", "-f", "NAME", "connection", "show", "--active"])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    hotspot_on = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .any(|l| l.trim().eq_ignore_ascii_case("hotspot"));
+                }
+            }
+
+            let pwr_prof = query_power_profile();
+
+            {
+                let mut st = eng.state.lock().unwrap();
+                st.vol_pct = vol;
+                st.vol_muted = muted;
+                if let Some((bp, bm)) = bri_opt {
+                    st.bri_pct = bp;
+                    st.bri_max = bm;
+                }
+                st.wifi_on = wifi_on;
+                st.wifi_ssid = wifi_ssid;
+                st.wifi_signal_pct = wifi_sig;
+                st.bt_on = bt_on;
+                st.bt_connected_count = bt_cnt;
+                st.bt_connected_name = bt_name;
+                st.bt_battery_pct = bt_bat;
+                st.airplane_on = !wifi_on && !bt_on;
+                st.hotspot_on = hotspot_on;
+                st.power_profile = pwr_prof;
+                let (b, bc, c, r) = read_sys_metrics(&mut st.prev_cpu);
+                st.bat_pct = b;
+                st.bat_charging = bc;
+                st.cpu_pct = c;
+                st.ram_pct = r;
+                st.sys_refresh_busy = false;
+            }
+            eng.emit_groups(SIG_SYSTEM, 0);
+        });
+    }
+
+    fn toggle_caffeine(self: &Arc<Self>) {
+        let (on, prev_cookie) = {
+            let mut st = self.state.lock().unwrap();
+            st.caffeine_on = !st.caffeine_on;
+            if !st.caffeine_on {
+                if let Some(mut child) = st.caffeine_proc.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            (st.caffeine_on, st.caffeine_cookie)
+        };
+        self.emit_groups(SIG_SYSTEM, 0);
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            let cookie = unsafe { qt_screensaver_inhibit(on, prev_cookie) };
+            let mut fallback_child = None;
+            if on && cookie == 0 {
+                if let Some(sd_inh) = which_bin("systemd-inhibit") {
+                    let mut c = Command::new(sd_inh);
+                    c.args([
+                        "--what=idle:sleep",
+                        "--who=DynaIS",
+                        "--why=DynaIS Keep Awake",
+                        "sleep",
+                        "infinity",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                    unsafe {
+                        use std::os::unix::process::CommandExt;
+                        c.pre_exec(|| {
+                            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                            Ok(())
+                        });
+                    }
+                    fallback_child = c.spawn().ok();
+                }
+                if env::var_os("WAYLAND_DISPLAY").is_none() {
+                    if let Some(xset) = which_bin("xset") {
+                        let _ = Command::new(xset)
+                            .args(["s", "off", "-dpms"])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
+            } else if !on && env::var_os("WAYLAND_DISPLAY").is_none() {
+                if let Some(xset) = which_bin("xset") {
+                    let _ = Command::new(xset)
+                        .args(["s", "on", "+dpms"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+            let mut st = eng.state.lock().unwrap();
+            if st.caffeine_on == on {
+                st.caffeine_cookie = cookie;
+                if let Some(ch) = fallback_child {
+                    st.caffeine_proc = Some(ch);
+                }
+            } else if let Some(mut ch) = fallback_child {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        });
+    }
+
+    fn cycle_power_profile(self: &Arc<Self>) {
+        let next = {
+            let mut st = self.state.lock().unwrap();
+            let n = match st.power_profile.as_str() {
+                "power-saver" => "balanced",
+                "balanced" => "performance",
+                "performance" => "power-saver",
+                _ => "balanced",
+            }
+            .to_string();
+            st.power_profile = n.clone();
+            n
+        };
+        self.emit_groups(SIG_SYSTEM, 0);
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            apply_power_profile(&next);
+            let actual = query_power_profile();
+            let changed = {
+                let mut st = eng.state.lock().unwrap();
+                if st.power_profile != actual {
+                    st.power_profile = actual;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                eng.emit_groups(SIG_SYSTEM, 0);
+            }
+        });
+    }
+
+    pub fn refresh_displays(self: &Arc<Self>) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.display_scanning {
+                return;
+            }
+            st.display_scanning = true;
+        }
+        self.emit_groups(SIG_DISPLAY_LIST, 0);
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            let outs = crate::display::collect_displays_json();
+            {
+                let mut st = eng.state.lock().unwrap();
+                st.display_outputs = outs;
+                st.display_scanning = false;
+            }
+            eng.emit_groups(SIG_DISPLAY_LIST, 0);
+        });
+    }
+
+    fn apply_display_config(
+        self: &Arc<Self>,
+        backend: &str,
+        output_name: &str,
+        res_wh: &str,
+        hz: f64,
+        mode_id: &str,
+        rotation: &str,
+    ) {
+        let should_apply = {
+            let mut st = self.state.lock().unwrap();
+            let cur_out = st
+                .display_outputs
+                .iter()
+                .find(|o| o.get("name").and_then(|v| v.as_str()) == Some(output_name))
+                .cloned();
+
+            if let Some(co) = &cur_out {
+                let c_res = co.get("curRes").and_then(|v| v.as_str()).unwrap_or("");
+                let c_rot = co.get("curRot").and_then(|v| v.as_str()).unwrap_or("normal");
+                let c_hz = co.get("curHzNum").and_then(|v| v.as_f64()).unwrap_or(60.0);
+                let c_mid = co.get("curModeId").and_then(|v| v.as_str()).unwrap_or("");
+
+                if st.display_confirm_sec == 0
+                    && c_res == res_wh
+                    && c_rot == rotation
+                    && (c_hz - hz).abs() < 0.6
+                {
+                    false
+                } else {
+                    if st.display_revert_snap.is_none() {
+                        st.display_revert_snap = Some(DisplayRevertSnapshot {
+                            backend: backend.to_string(),
+                            output_name: output_name.to_string(),
+                            res_wh: c_res.to_string(),
+                            hz: c_hz,
+                            mode_id: c_mid.to_string(),
+                            rotation: c_rot.to_string(),
+                        });
+                    }
+                    st.display_confirm_sec = 10;
+                    true
+                }
+            } else {
+                st.display_confirm_sec = 10;
+                true
+            }
+        };
+
+        if !should_apply {
+            return;
+        }
+
+        arm_qt_timer(TIMER_DISPLAY_REVERT, 1000, false);
+        self.emit_groups(SIG_DISPLAY_LIST, 0);
+
+        let b = backend.to_string();
+        let o = output_name.to_string();
+        let r = res_wh.to_string();
+        let m = mode_id.to_string();
+        let rot = rotation.to_string();
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            let ok = crate::display::apply_display_config(&b, &o, &r, hz, &m, &rot);
+            if !ok {
+                stop_qt_timer(TIMER_DISPLAY_REVERT);
+                {
+                    let mut st = eng.state.lock().unwrap();
+                    st.display_confirm_sec = 0;
+                    st.display_revert_snap = None;
+                }
+                eng.emit_groups(SIG_DISPLAY_LIST, 0);
+            }
+            thread::sleep(Duration::from_millis(260));
+            eng.refresh_displays();
+        });
+    }
+
+    fn confirm_display_change(&self) {
+        stop_qt_timer(TIMER_DISPLAY_REVERT);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.display_confirm_sec = 0;
+            st.display_revert_snap = None;
+        }
+        self.emit_groups(SIG_DISPLAY_LIST, 0);
+    }
+
+    fn revert_display_change(self: &Arc<Self>) {
+        stop_qt_timer(TIMER_DISPLAY_REVERT);
+        let snap = {
+            let mut st = self.state.lock().unwrap();
+            st.display_confirm_sec = 0;
+            st.display_revert_snap.take()
+        };
+        self.emit_groups(SIG_DISPLAY_LIST, 0);
+        if let Some(s) = snap {
+            self.revert_display_with_snapshot(s);
+        }
+    }
+
+    fn revert_display_with_snapshot(self: &Arc<Self>, snap: DisplayRevertSnapshot) {
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            let _ = crate::display::apply_display_config(
+                &snap.backend,
+                &snap.output_name,
+                &snap.res_wh,
+                snap.hz,
+                &snap.mode_id,
+                &snap.rotation,
+            );
+            thread::sleep(Duration::from_millis(260));
+            eng.refresh_displays();
+        });
+    }
+
+    fn on_outside_window_clicked(&self) {
+        let should_close = {
+            let st = self.state.lock().unwrap();
+            st.mode == "control_center"
+                && st.cfg.cc_close_on_outside_click
+                && !st.cc_edit_active
+                && st.wifi_password_ssid.is_empty()
+                && !st.cal_input_active
+                && st.display_confirm_sec == 0
+                && st.cc_opened_ts.elapsed() >= Duration::from_millis(280)
+        };
+        if should_close {
+            stop_qt_timer(TIMER_CC_LEAVE);
+            self.on_collapse_timeout();
+        }
+    }
+
+    fn poll_x11_outside_click(&self) {
+        let (active, scale) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.mode == "control_center" && st.cfg.cc_close_on_outside_click,
+                (st.cfg.scale_pct as f64) / 100.0,
+            )
+        };
+        if !active {
+            stop_qt_timer(TIMER_X11_OUTSIDE);
+            return;
+        }
+        let displays = self.x11_querier.query_all_displays(0);
+        let Some((_dn, rx, ry, sw, _sh, mask)) = displays.first() else {
+            return;
+        };
+        let btn_pressed = (mask & 0x700) != 0;
+        let was_pressed = {
+            let mut st = self.state.lock().unwrap();
+            let prev = (st.prev_outside_btn_mask & 0x700) != 0;
+            st.prev_outside_btn_mask = *mask;
+            prev
+        };
+        if btn_pressed && !was_pressed {
+            let half_w = (210.0 * scale).ceil() as i32;
+            let max_h = (470.0 * scale).ceil() as i32;
+            let cx = sw / 2;
+            let outside = (*rx < cx - half_w) || (*rx > cx + half_w) || (*ry > max_h);
+            if outside {
+                self.on_outside_window_clicked();
+            }
+        }
+    }
+
+    // --- Task Manager ---
+    fn set_task_manager_active(self: &Arc<Self>, active: bool) {
+        let should_clear = {
+            let mut st = self.state.lock().unwrap();
+            if st.tm_active == active {
+                if active {
+                    arm_qt_timer(TIMER_TM_LIVE, 1200, false);
+                }
+                return;
+            }
+            st.tm_active = active;
+            if active {
+                arm_qt_timer(TIMER_TM_DEBOUNCE, 40, true);
+                arm_qt_timer(TIMER_TM_WARMUP, 480, true);
+                arm_qt_timer(TIMER_TM_LIVE, 1200, false);
+                false
+            } else {
+                stop_qt_timer(TIMER_TM_DEBOUNCE);
+                stop_qt_timer(TIMER_TM_WARMUP);
+                stop_qt_timer(TIMER_TM_LIVE);
+                if !st.task_list.is_empty() {
+                    st.task_list.clear();
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if should_clear {
+            self.emit_groups(SIG_TASK_LIST, 0);
+        }
+    }
+
+    fn poll_task_manager_if_active(self: &Arc<Self>) {
+        let active = {
+            let st = self.state.lock().unwrap();
+            st.tm_active && st.mode == "control_center"
+        };
+        if active {
+            self.poll_task_manager_async();
+        }
+    }
+
+    fn poll_task_manager_async(self: &Arc<Self>) {
+        let (sort_key, prev_net) = {
+            let mut st = self.state.lock().unwrap();
+            if st.tm_busy {
+                return;
+            }
+            st.tm_busy = true;
+            (st.task_sort.clone(), st.net_total_text.clone())
+        };
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            let (mut rows, net_str) = eng.tm_sampler.lock().unwrap().sample(&sort_key, &prev_net);
+            for r in &mut rows {
+                let ak = r.get("app_key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let cmd = r.get("cmd").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let nm = r.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let ic = resolve_icon_to_url(&ak, &cmd, &nm);
+                if let Some(obj) = r.as_object_mut() {
+                    obj.insert("iconUrl".to_string(), Value::String(ic));
+                }
+            }
+            {
+                let mut st = eng.state.lock().unwrap();
+                st.tm_busy = false;
+                st.task_list = rows;
+                st.net_total_text = net_str;
+            }
+            eng.emit_groups(SIG_TASK_LIST, 0);
+        });
+    }
+}
+
+impl DynaisState {
+    pub fn is_effectively_fs_hidden(&self) -> bool {
+        if !self.fullscreen_active || !self.cfg.hide_in_fullscreen {
+            return false;
+        }
+        if self.fullscreen_is_browser && self.cfg.show_in_browser_fullscreen {
+            return false;
+        }
+        true
+    }
+
+    fn resting_mode(&self) -> String {
+        if self.all_players.len() >= 2 {
+            "media_compact".to_string()
+        } else if self.has_media || self.cfg.idle_mode == "pill" {
+            "idle".to_string()
+        } else {
+            "hidden".to_string()
+        }
+    }
+
+    fn rebuild_shortcuts_val(&mut self) {
+        let mut out = Vec::with_capacity(self.shortcuts_raw.len());
+        for s in &mut self.shortcuts_raw {
+            if s.icon.is_empty() || !s.icon.is_ascii() {
+                let low = format!("{} {}", s.cmd, s.name).to_lowercase();
+                let mut found = None;
+                for &(k, v) in CMD_ICON_FALLBACKS {
+                    if low.contains(k) {
+                        found = Some(v.to_string());
+                        break;
+                    }
+                }
+                s.icon = found.unwrap_or_else(|| {
+                    s.cmd
+                        .split_whitespace()
+                        .next()
+                        .and_then(|tok| Path::new(tok).file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("application-x-executable")
+                        .to_string()
+                });
+            }
+            let icon_url = resolve_icon_to_url(&s.icon, &s.cmd, &s.name);
+            let actions = get_app_context_actions(&s.name, &s.cmd, &s.icon);
+            out.push(json!({
+                "name": s.name,
+                "icon": s.icon,
+                "iconUrl": icon_url,
+                "cmd": s.cmd,
+                "actions": actions,
+            }));
+        }
+        self.shortcuts_val = out;
+    }
+
+    fn media_snapshot_tuple(&self) -> (String, bool, bool, String, String, String, String, i32, i32, String) {
+        (
+            self.active_service.clone(),
+            self.has_media,
+            self.is_playing,
+            self.track_title.clone(),
+            self.track_artist.clone(),
+            self.player_icon_url.clone(),
+            self.track_id.clone(),
+            self.track_len_sec,
+            self.track_pos_sec,
+            self.primary_task_key.clone(),
+        )
+    }
+
+    fn apply_selected_player_inner(&mut self) -> Option<(String, String, String)> {
+        if self.all_players.is_empty() {
+            return None;
+        }
+        self.primary_player_idx %= self.all_players.len();
+        let sel = self.all_players[self.primary_player_idx].clone();
+        let art_changed = sel.art_url != self.raw_art_url || sel.title != self.track_title;
+
+        self.active_service = sel.service.clone();
+        self.selected_service = sel.service;
+        self.has_media = true;
+        self.is_playing = sel.playing;
+        self.track_title = sel.title;
+        self.track_artist = sel.artist;
+        self.player_icon_url = sel.icon_url.clone();
+        self.track_id = sel.track_id;
+        if !self.ignoring_pos_poll && sel.pos_fetched {
+            self.track_len_sec = sel.len_sec;
+            self.track_pos_sec = sel.pos_sec;
+        } else if !self.ignoring_pos_poll {
+            self.track_len_sec = sel.len_sec;
+        }
+
+        if art_changed {
+            self.raw_art_url = sel.art_url.clone();
+            Some((sel.art_url, sel.icon_url, self.cfg.accent_color.clone()))
+        } else {
+            None
+        }
+    }
+
+    fn update_secondary_bubble_info(&mut self) {
+        if !self.has_media || self.all_players.len() <= 1 {
+            self.task_queue = vec!["clock".to_string()];
+            if let Some(p) = self.all_players.first() {
+                self.task_queue.push(p.service.clone());
+            }
+            self.primary_task_key = "clock".to_string();
+            self.secondary_tasks.clear();
+            self.expanded_back_tasks.clear();
+            self.secondary_icon_url.clear();
+            self.secondary_is_clock = false;
+            return;
+        }
+
+        let mut valid_keys = vec!["clock".to_string()];
+        for p in &self.all_players {
+            valid_keys.push(p.service.clone());
+        }
+
+        let mut cleaned_q: Vec<String> = self
+            .task_queue
+            .iter()
+            .filter(|k| valid_keys.contains(k))
+            .cloned()
+            .collect();
+        for vk in &valid_keys {
+            if !cleaned_q.contains(vk) {
+                cleaned_q.push(vk.clone());
+            }
+        }
+        if !valid_keys.contains(&self.primary_task_key) {
+            self.primary_task_key = cleaned_q.first().cloned().unwrap_or_else(|| "clock".into());
+        }
+        cleaned_q.retain(|k| k != &self.primary_task_key);
+        cleaned_q.insert(0, self.primary_task_key.clone());
+        self.task_queue = cleaned_q.clone();
+
+        let clock_label = if self.cfg.language.eq_ignore_ascii_case("tr") {
+            "Saat"
+        } else {
+            "Clock"
+        };
+
+        let task_item = |k: &str| -> Option<Value> {
+            if k == "clock" {
+                Some(json!({
+                    "key": "clock",
+                    "iconUrl": "",
+                    "isClock": true,
+                    "label": clock_label,
+                }))
+            } else {
+                self.all_players.iter().find(|p| p.service == k).map(|p| {
+                    json!({
+                        "key": k,
+                        "iconUrl": p.icon_url,
+                        "isClock": false,
+                        "label": p.title,
+                    })
+                })
+            }
+        };
+
+        // Hide right-side task bubbles whenever the Media Player or Control Center is open;
+        // queued tasks stay exclusively in the stacked cards / mouse wheel inside the media player.
+        let tasks: Vec<Value> = if matches!(self.mode.as_str(), "media_expanded" | "control_center" | "slider") {
+            Vec::new()
+        } else {
+            let visible_slice = if self.mode == "notification" {
+                &cleaned_q[..]
+            } else if cleaned_q.len() > 1 {
+                &cleaned_q[1..]
+            } else {
+                &[]
+            };
+            visible_slice.iter().filter_map(|k| task_item(k)).collect()
+        };
+        self.secondary_icon_url = tasks
+            .first()
+            .and_then(|t| t.get("iconUrl"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        self.secondary_is_clock = tasks
+            .first()
+            .and_then(|t| t.get("isClock"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        self.secondary_tasks = tasks;
+
+        let front_exp_key = if self.expanded_show_clock {
+            "clock".to_string()
+        } else if !self.selected_service.is_empty() {
+            self.selected_service.clone()
+        } else if !self.active_service.is_empty() {
+            self.active_service.clone()
+        } else {
+            cleaned_q[0].clone()
+        };
+        self.expanded_back_tasks = cleaned_q
+            .iter()
+            .filter(|&k| k != &front_exp_key)
+            .filter_map(|k| task_item(k))
+            .collect();
+    }
+
+    fn get_app_notif_rule(&self, desktop_entry: &str, app_name: &str, title: &str) -> String {
+        for cand in [desktop_entry, app_name, title] {
+            let k = notif_app_key(cand, "", "");
+            if !k.is_empty() {
+                if let Some(info) = self.notif_rules.get(&k) {
+                    return info
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("normal")
+                        .to_string();
+                }
+            }
+        }
+        "normal".to_string()
+    }
+
+    fn record_notification(
+        &mut self,
+        title: &str,
+        body: &str,
+        icon_url: &str,
+        dbus_id: u32,
+        actions: &[Value],
+        desktop_entry: &str,
+        app_name: &str,
+        has_default: bool,
+    ) {
+        self.notif_seq += 1;
+        let app_key = notif_app_key(desktop_entry, app_name, title);
+        let disp_app = if app_name.is_empty() { title } else { app_name };
+        self.notif_history.insert(
+            0,
+            json!({
+                "id": self.notif_seq,
+                "dbusId": dbus_id,
+                "title": title,
+                "body": body,
+                "iconUrl": icon_url,
+                "time": now_hm_string(),
+                "actions": actions,
+                "desktopEntry": desktop_entry,
+                "appName": disp_app,
+                "appKey": app_key,
+                "hasDefault": has_default,
+            }),
+        );
+        self.notif_history.truncate(30);
+        save_notif_history(&self.notif_history);
+    }
+
+    fn build_header_status_text(&self) -> String {
+        let mut parts = Vec::new();
+        if self.cfg.show_battery {
+            parts.push(format!("{}%", self.bat_pct));
+        }
+        if self.cfg.show_cpu {
+            parts.push(format!("CPU {}%", self.cpu_pct));
+        }
+        if self.cfg.show_ram {
+            parts.push(format!("RAM {}%", self.ram_pct));
+        }
+        if parts.is_empty() {
+            "DynaIS".to_string()
+        } else {
+            parts.join("   •   ")
+        }
+    }
+
+    fn build_patch(&self, mask: u32) -> Value {
+        let mut m = Map::new();
+
+        if mask & SIG_STATE != 0 {
+            m.insert("mode".into(), json!(self.mode));
+            m.insert("ccSubMenu".into(), json!(self.cc_sub_menu));
+            m.insert(
+                "fullscreenHidden".into(),
+                json!(self.is_effectively_fs_hidden()),
+            );
+            m.insert("cursorPeek".into(), json!(self.cursor_peek));
+            m.insert("desktopFocused".into(), json!(self.desktop_focused));
+            m.insert("searchForced".into(), json!(self.search_forced));
+            m.insert("requestedCcTab".into(), json!(self.requested_cc_tab));
+            m.insert("sliderIcon".into(), json!(self.slider_icon));
+            m.insert("sliderPct".into(), json!(self.slider_pct));
+            m.insert("sliderText".into(), json!(self.slider_text));
+            m.insert("osdPopupActive".into(), json!(self.osd_popup_active));
+            m.insert("dndGlowColor1".into(), json!(self.dnd_glow_color1));
+            m.insert("dndGlowColor2".into(), json!(self.dnd_glow_color2));
+            m.insert("notifTitle".into(), json!(self.notif_title));
+            m.insert("notifBody".into(), json!(self.notif_body));
+            m.insert("notifIconUrl".into(), json!(self.notif_icon_url));
+            m.insert("notifDbusId".into(), json!(self.notif_dbus_id));
+            m.insert("notifActions".into(), json!(self.notif_actions));
+        }
+
+        if mask & SIG_CONFIG != 0 {
+            m.insert("btHideUnnamed".into(), json!(self.cfg.bt_hide_unnamed));
+            m.insert("searchWidth".into(), json!(self.cfg.search_width.max(140)));
+            m.insert("notifClickActivate".into(), json!(self.cfg.notif_click_activate));
+            m.insert("showBattery".into(), json!(self.cfg.show_battery));
+            m.insert(
+                "hasSystemStats".into(),
+                json!(self.cfg.show_battery || self.cfg.show_cpu || self.cfg.show_ram),
+            );
+            let mut pbtns = Vec::new();
+            let tr_or = |k: &str, def: &str| self.tr.get(k).cloned().unwrap_or_else(|| def.into());
+            if self.cfg.power_lock {
+                pbtns.push(json!({"action": "lock", "label": tr_or("lock", "Kilitle"), "icon": "lock", "tone": "neutral"}));
+            }
+            if self.cfg.power_suspend {
+                pbtns.push(json!({"action": "suspend", "label": tr_or("suspend", "Uyku"), "icon": "moon", "tone": "neutral"}));
+            }
+            if self.cfg.power_logout {
+                pbtns.push(json!({"action": "logout", "label": tr_or("logout", "Çıkış"), "icon": "back", "tone": "neutral"}));
+            }
+            if self.cfg.power_reboot {
+                pbtns.push(json!({"action": "reboot", "label": tr_or("reboot", "Yeniden"), "icon": "reboot", "tone": "warn"}));
+            }
+            if self.cfg.power_poweroff {
+                pbtns.push(json!({"action": "poweroff", "label": tr_or("poweroff", "Kapat"), "icon": "power", "tone": "danger"}));
+            }
+            m.insert("powerButtons".into(), json!(pbtns));
+            m.insert("powerCompact".into(), json!(self.cfg.power_compact));
+            m.insert("calWeekdayHeaders".into(), json!(weekday_headers(&self.cfg.language)));
+            m.insert("defaultCcTab".into(), json!(self.cfg.default_cc_tab));
+            m.insert("showShortcutLabels".into(), json!(self.cfg.show_shortcut_labels));
+            m.insert("showCcTileLabels".into(), json!(self.cfg.show_cc_tile_labels));
+            m.insert("ccCloseOnOutsideClick".into(), json!(self.cfg.cc_close_on_outside_click));
+            m.insert("ccBtnAnim".into(), json!(self.cfg.cc_btn_anim));
+            m.insert("ccBtnAnimSpeedMs".into(), json!(self.cfg.cc_btn_anim_speed_ms));
+            m.insert("clock24h".into(), json!(self.cfg.clock_24h));
+            m.insert("clockFontUrl".into(), json!(self.clock_font_url));
+            m.insert("clockFontFamily".into(), json!(self.clock_font_family));
+            m.insert("tr".into(), translations_to_json(&self.tr));
+            m.insert("marginTop".into(), json!(self.cfg.margin_top));
+            m.insert("idleWidth".into(), json!(self.cfg.idle_width));
+            m.insert("idleHeight".into(), json!(self.cfg.idle_height));
+            m.insert("scaleFactor".into(), json!((self.cfg.scale_pct as f64) / 100.0));
+            m.insert("animDuration".into(), json!(self.cfg.anim_duration_ms.max(60)));
+            m.insert("mediaEffect".into(), json!(self.cfg.media_effect));
+            m.insert("dndGlowEffect".into(), json!(self.cfg.dnd_glow_effect));
+            m.insert("dndGlowThickness".into(), json!(self.cfg.dnd_glow_thickness));
+            m.insert("dndGlowSpeedMs".into(), json!(self.cfg.dnd_glow_speed_ms));
+            m.insert("hoverExpand".into(), json!(self.cfg.hover_expand));
+            m.insert("desktopTypeSearch".into(), json!(self.cfg.desktop_type_search));
+            m.insert("mediaCcClickMode".into(), json!(self.cfg.media_cc_click_mode));
+            m.insert("bgColor".into(), json!(self.cfg.bg_color));
+            m.insert("bgOpacity".into(), json!(self.cfg.bg_opacity));
+            m.insert("accentColor".into(), json!(self.cfg.accent_color));
+            m.insert("textColor".into(), json!(self.cfg.text_color));
+            m.insert("fontSize".into(), json!(self.cfg.font_size));
+            m.insert("reduceMotion".into(), json!(self.cfg.reduce_motion));
+        }
+
+        if mask & SIG_MEDIA != 0 {
+            m.insert("hasMedia".into(), json!(self.has_media));
+            m.insert("isPlaying".into(), json!(self.is_playing));
+            m.insert("trackTitle".into(), json!(self.track_title));
+            m.insert("trackArtist".into(), json!(self.track_artist));
+            m.insert("trackArt".into(), json!(self.track_art));
+            m.insert("playerIconUrl".into(), json!(self.player_icon_url));
+            m.insert("coverColor1".into(), json!(self.coverColor1_or_accent()));
+            m.insert("coverColor2".into(), json!(self.cover_color2));
+            m.insert("trackPosSec".into(), json!(self.track_pos_sec));
+            m.insert("trackLenSec".into(), json!(self.track_len_sec));
+            m.insert(
+                "trackPosText".into(),
+                json!(format!("{:02}:{:02}", self.track_pos_sec / 60, self.track_pos_sec % 60)),
+            );
+            m.insert(
+                "trackLenText".into(),
+                json!(format!("{:02}:{:02}", self.track_len_sec / 60, self.track_len_sec % 60)),
+            );
+            let ratio = if self.track_len_sec > 0 {
+                (self.track_pos_sec as f64) / (self.track_len_sec as f64)
+            } else {
+                0.0
+            };
+            m.insert("trackProgressRatio".into(), json!(ratio));
+            m.insert(
+                "primaryTaskKind".into(),
+                json!(if self.primary_task_key == "clock" { "clock" } else { "media" }),
+            );
+            m.insert("secondaryTasks".into(), json!(self.secondary_tasks));
+            m.insert("expandedShowClock".into(), json!(self.expanded_show_clock));
+            m.insert("expandedBackTasks".into(), json!(self.expanded_back_tasks));
+            m.insert("secondaryIconUrl".into(), json!(self.secondary_icon_url));
+            m.insert("secondaryIsClock".into(), json!(self.secondary_is_clock));
+        }
+
+        if mask & SIG_SYSTEM != 0 {
+            let hdr = self.build_header_status_text();
+            let cmp = hdr.replace("   •   ", "  ·  ");
+            m.insert("todayDateStr".into(), json!(build_today_date_str(&self.cfg.language)));
+            m.insert("volPct".into(), json!(self.vol_pct));
+            m.insert("volMuted".into(), json!(self.vol_muted));
+            m.insert("briPct".into(), json!(self.bri_pct));
+            m.insert("wifiOn".into(), json!(self.wifi_on));
+            m.insert("wifiSsid".into(), json!(self.wifi_ssid));
+            m.insert("wifiSignalPct".into(), json!(self.wifi_signal_pct));
+            m.insert("btOn".into(), json!(self.bt_on));
+            m.insert("btConnectedCount".into(), json!(self.bt_connected_count));
+            m.insert("btConnectedName".into(), json!(self.bt_connected_name));
+            m.insert("btBatteryPct".into(), json!(self.bt_battery_pct));
+            m.insert("darkTheme".into(), json!(self.dark_theme));
+            m.insert("hotspotOn".into(), json!(self.hotspot_on));
+            m.insert("nightLightOn".into(), json!(self.nightlight_on));
+            m.insert("airplaneOn".into(), json!(self.airplane_on));
+            m.insert("dndOn".into(), json!(self.dnd_on));
+            m.insert("caffeineOn".into(), json!(self.caffeine_on));
+            m.insert("powerProfile".into(), json!(self.power_profile));
+            m.insert("batPct".into(), json!(self.bat_pct));
+            m.insert("batCharging".into(), json!(self.bat_charging));
+            m.insert("cpuPct".into(), json!(self.cpu_pct));
+            m.insert("ramPct".into(), json!(self.ram_pct));
+            m.insert("headerStatusText".into(), json!(hdr));
+            m.insert("compactStatusText".into(), json!(cmp));
+        }
+
+        if mask & SIG_SHORTCUTS != 0 {
+            m.insert("shortcuts".into(), json!(self.shortcuts_val));
+        }
+
+        if mask & SIG_WIFI_LIST != 0 {
+            m.insert("wifiPasswordSsid".into(), json!(self.wifi_password_ssid));
+            m.insert("wifiNetworks".into(), json!(self.wifi_networks));
+            m.insert("wifiScanning".into(), json!(self.wifi_scanning));
+        }
+
+        if mask & (SIG_BT_LIST | SIG_CONFIG) != 0 {
+            let filtered: Vec<Value> = if !self.cfg.bt_hide_unnamed {
+                self.bt_devices_raw.clone()
+            } else {
+                self.bt_devices_raw
+                    .iter()
+                    .filter(|d| {
+                        !d.get("unnamed").and_then(|v| v.as_bool()).unwrap_or(false)
+                            || d.get("connected").and_then(|v| v.as_bool()).unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect()
+            };
+            m.insert("btDevices".into(), json!(filtered));
+            m.insert("btScanning".into(), json!(self.bt_scanning));
+        }
+
+        if mask & SIG_SEARCH != 0 {
+            m.insert("searchQuery".into(), json!(self.search_query));
+            m.insert("searchResults".into(), json!(self.search_results));
+        }
+
+        if mask & SIG_FS_CURSOR != 0 {
+            m.insert("fsCursorX".into(), json!(self.fs_cursor_x));
+            m.insert("fsCursorY".into(), json!(self.fs_cursor_y));
+            m.insert("fsCursorVisible".into(), json!(self.fs_cursor_visible));
+        }
+
+        if mask & SIG_TASK_LIST != 0 {
+            m.insert("taskList".into(), json!(self.task_list));
+            m.insert("taskSort".into(), json!(self.task_sort));
+            m.insert("netTotalText".into(), json!(self.net_total_text));
+        }
+
+        if mask & SIG_AUDIO_DEVICES != 0 {
+            m.insert("audioOutputs".into(), json!(self.audio_outputs));
+            m.insert("audioInputs".into(), json!(self.audio_inputs));
+            m.insert("micPct".into(), json!(self.mic_pct));
+            m.insert("micMuted".into(), json!(self.mic_muted));
+            m.insert("audioScanning".into(), json!(self.audio_scanning));
+        }
+
+        if mask & SIG_DISPLAY_LIST != 0 {
+            m.insert("displayOutputs".into(), json!(self.display_outputs));
+            m.insert("displayScanning".into(), json!(self.display_scanning));
+            m.insert("displayConfirmSec".into(), json!(self.display_confirm_sec));
+        }
+
+        if mask & SIG_NOTIF_HISTORY != 0 {
+            m.insert("notifHistory".into(), json!(self.notif_history));
+            let mut muted = Vec::new();
+            for (k, info) in &self.notif_rules {
+                let md = info.get("mode").and_then(|v| v.as_str()).unwrap_or("normal");
+                if md == "silent" || md == "blocked" {
+                    let nm = info.get("name").and_then(|v| v.as_str()).unwrap_or(k);
+                    let ic = info.get("iconUrl").and_then(|v| v.as_str()).unwrap_or("");
+                    muted.push(json!({
+                        "key": k,
+                        "name": nm,
+                        "iconUrl": ic,
+                        "mode": md,
+                    }));
+                }
+            }
+            muted.sort_by(|a, b| {
+                let an = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                let bn = b.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                an.cmp(&bn)
+            });
+            m.insert("mutedNotifApps".into(), json!(muted));
+        }
+
+        if mask & (SIG_CALENDAR | SIG_CONFIG) != 0 {
+            m.insert(
+                "calMonthTitle".into(),
+                json!(build_cal_month_title(self.cal_year, self.cal_month, &self.cfg.language)),
+            );
+            m.insert(
+                "calDays".into(),
+                json!(build_cal_days(
+                    self.cal_year,
+                    self.cal_month,
+                    &self.cal_selected_date,
+                    &self.cal_events
+                )),
+            );
+            m.insert(
+                "calSelectedDateText".into(),
+                json!(build_cal_selected_date_text(&self.cal_selected_date, &self.cfg.language)),
+            );
+            let mut sel_evs: Vec<&CalendarEvent> = self
+                .cal_events
+                .iter()
+                .filter(|e| e.date == self.cal_selected_date)
+                .collect();
+            sel_evs.sort_by(|a, b| {
+                let ta = if a.time.is_empty() { "99:99" } else { &a.time };
+                let tb = if b.time.is_empty() { "99:99" } else { &b.time };
+                ta.cmp(tb).then_with(|| a.id.cmp(&b.id))
+            });
+            m.insert("calSelectedEvents".into(), json!(sel_evs));
+        }
+
+        if mask & (SIG_CC_LAYOUT | SIG_CONFIG) != 0 {
+            let tr_or = |k: &str, def: &str| self.tr.get(k).cloned().unwrap_or_else(|| def.into());
+            let ctrl_secs: Vec<Value> = self
+                .cc_layout
+                .controls_sections
+                .iter()
+                .map(|s| {
+                    let lbl = match s.as_str() {
+                        "tiles" => tr_or("sec_tiles", "Hızlı Butonlar"),
+                        "volume" => tr_or("sec_volume", "Ses Çubuğu"),
+                        "brightness" => tr_or("sec_brightness", "Parlaklık Çubuğu"),
+                        "media" => tr_or("sec_media", "Medya Oynatıcı"),
+                        _ => s.clone(),
+                    };
+                    json!({
+                        "id": s,
+                        "visible": !self.cc_layout.controls_hidden.contains(s),
+                        "label": lbl,
+                    })
+                })
+                .collect();
+            let apps_secs: Vec<Value> = self
+                .cc_layout
+                .apps_sections
+                .iter()
+                .map(|s| {
+                    let lbl = match s.as_str() {
+                        "tiles" => tr_or("sec_extra_tiles", "Ek Kontroller"),
+                        "shortcuts" => tr_or("sec_shortcuts", "Uygulama Kısayolları"),
+                        _ => s.clone(),
+                    };
+                    json!({
+                        "id": s,
+                        "visible": !self.cc_layout.apps_hidden.contains(s),
+                        "label": lbl,
+                    })
+                })
+                .collect();
+            m.insert("ccTabOrder".into(), json!(self.cc_layout.tab_order));
+            m.insert("ccControlsTiles".into(), json!(self.cc_layout.controls_tiles));
+            m.insert("ccAppsTiles".into(), json!(self.cc_layout.apps_tiles));
+            m.insert("ccControlsTileStyle".into(), json!(self.cc_layout.controls_tile_style));
+            m.insert("ccAppsTileStyle".into(), json!(self.cc_layout.apps_tile_style));
+            m.insert("ccControlsSections".into(), json!(ctrl_secs));
+            m.insert("ccAppsSections".into(), json!(apps_secs));
+            m.insert("ccShortcutSize".into(), json!(self.cc_layout.shortcut_size));
+        }
+
+        Value::Object(m)
+    }
+
+    #[allow(non_snake_case)]
+    fn coverColor1_or_accent(&self) -> &str {
+        if self.cover_color1.is_empty() {
+            &self.cfg.accent_color
+        } else {
+            &self.cover_color1
+        }
+    }
+}
+
+fn notif_app_key(de: &str, app_name: &str, title: &str) -> String {
+    let raw = if !de.trim().is_empty() {
+        de.trim()
+    } else if !app_name.trim().is_empty() {
+        app_name.trim()
+    } else {
+        title.trim()
+    };
+    raw.to_lowercase().trim_end_matches(".desktop").to_string()
+}
+
+fn load_notif_rules() -> BTreeMap<String, Value> {
+    let p = config_dir().join("notif_rules.json");
+    let Ok(txt) = fs::read_to_string(p) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str(&txt).unwrap_or_default()
+}
+
+fn save_notif_rules(rules: &BTreeMap<String, Value>) {
+    let dir = config_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(txt) = serde_json::to_string_pretty(rules) {
+        let _ = fs::write(dir.join("notif_rules.json"), txt);
+    }
+}
+
+fn load_notif_history() -> Vec<Value> {
+    let p = config_dir().join("notifications.json");
+    let Ok(txt) = fs::read_to_string(p) else {
+        return Vec::new();
+    };
+    let mut v: Vec<Value> = serde_json::from_str(&txt).unwrap_or_default();
+    v.truncate(30);
+    v
+}
+
+fn save_notif_history(hist: &[Value]) {
+    let dir = config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let slice = &hist[..hist.len().min(30)];
+    if let Ok(txt) = serde_json::to_string_pretty(slice) {
+        let _ = fs::write(dir.join("notifications.json"), txt);
+    }
+}
+
+const KWIN_WATCHER_JS: &str = r#"
+var isCurrentFs = false;
+var lastKwinPeek = false;
+var lastDesktopFocused = false;
+var suppressDeSearch = {{SUPPRESS_DE_SEARCH}};
+
+function isKRunnerWindow(w) {
+    if (!w) return false;
+    var rc = String(w.resourceClass || "").toLowerCase();
+    var rn = String(w.resourceName || "").toLowerCase();
+    return rc === "krunner" || rn === "krunner" || rc === "org.kde.krunner";
+}
+
+function isDynaisWindow(w) {
+    if (!w) return false;
+    var rc = String(w.resourceClass || "").toLowerCase();
+    var rn = String(w.resourceName || "").toLowerCase();
+    return rc === "dynais" || rn === "dynais" || rc.indexOf("dev.dynais") !== -1;
+}
+
+function evaluateWindow(w) {
+    if (isDynaisWindow(w)) {
+        return;
+    }
+    if (suppressDeSearch && isKRunnerWindow(w)) {
+        try { w.closeWindow(); } catch (e) {}
+        return;
+    }
+    var isDesktop = Boolean((w && w.desktopWindow) || workspace.showingDesktop);
+    if (isDesktop !== lastDesktopFocused) {
+        lastDesktopFocused = isDesktop;
+        callDBus("org.dynais.Daemon", "/Dynais", "", "setDesktopFocused", isDesktop);
+    }
+    if (!w || w.desktopWindow || w.dock || w.specialWindow || w.popupWindow || workspace.showingDesktop) {
+        isCurrentFs = false;
+        if (lastKwinPeek) {
+            lastKwinPeek = false;
+            callDBus("org.dynais.Daemon", "/Dynais", "", "setCursorPeek", false);
+        }
+        callDBus("org.dynais.Daemon", "/Dynais", "", "setFullscreenInfo", false, "");
+        return;
+    }
+    var fs = Boolean(w.fullScreen);
+    var sg = workspace.activeScreen ? workspace.activeScreen.geometry : {x: 0, y: 0, width: 1920, height: 1080};
+    var rcl = String(w.resourceClass || "").toLowerCase();
+    var rnm = String(w.resourceName || "").toLowerCase();
+    if (rcl === "plasmashell" || rcl === "org.kde.plasmashell") {
+        fs = false;
+    } else if (!fs && w.normalWindow !== false && w.noBorder && w.frameGeometry) {
+        var fg = w.frameGeometry;
+        if (Math.abs(fg.width - sg.width) <= 2 && Math.abs(fg.height - sg.height) <= 2) {
+            fs = true;
+        }
+    }
+    isCurrentFs = fs;
+    if (!fs && lastKwinPeek) {
+        lastKwinPeek = false;
+        callDBus("org.dynais.Daemon", "/Dynais", "", "setCursorPeek", false);
+    }
+    callDBus("org.dynais.Daemon", "/Dynais", "", "setFullscreenInfo", fs, rcl + " " + rnm);
+}
+
+if (workspace.cursorPosChanged) {
+    workspace.cursorPosChanged.connect(function() {
+        if (!isCurrentFs) {
+            if (lastKwinPeek) {
+                lastKwinPeek = false;
+                callDBus("org.dynais.Daemon", "/Dynais", "", "setCursorPeek", false);
+            }
+            return;
+        }
+        var sg = workspace.activeScreen ? workspace.activeScreen.geometry : {x: 0, y: 0, width: 1920, height: 1080};
+        var p = workspace.cursorPos;
+        var cx = sg.x + sg.width / 2;
+        var hitW = lastKwinPeek ? 185 : 120;
+        var hitH = lastKwinPeek ? 88 : 8;
+        var peek = (p.y >= sg.y && p.y <= sg.y + hitH) && (Math.abs(p.x - cx) <= hitW);
+        if (peek !== lastKwinPeek) {
+            lastKwinPeek = peek;
+            callDBus("org.dynais.Daemon", "/Dynais", "", "setCursorPeek", peek);
+        }
+    });
+}
+
+function hookWindow(w) {
+    if (!w) return;
+    if (!w._dynaisHooked) {
+        w._dynaisHooked = true;
+        try {
+            w.fullScreenChanged.connect(function() {
+                if (workspace.activeWindow === w) evaluateWindow(w);
+            });
+        } catch (e) {}
+        try {
+            w.frameGeometryChanged.connect(function() {
+                if (workspace.activeWindow === w) evaluateWindow(w);
+            });
+        } catch (e) {}
+    }
+    evaluateWindow(w);
+}
+
+workspace.windowActivated.connect(function(w) {
+    hookWindow(w);
+    if (!isDynaisWindow(w)) {
+        callDBus("org.dynais.Daemon", "/Dynais", "", "onOutsideWindowClicked");
+    }
+});
+if (workspace.windowAdded) {
+    workspace.windowAdded.connect(function(w) {
+        if (suppressDeSearch && isKRunnerWindow(w)) {
+            try { w.closeWindow(); } catch (e) {}
+        }
+    });
+}
+try {
+    workspace.showingDesktopChanged.connect(function() {
+        evaluateWindow(workspace.activeWindow);
+        if (workspace.showingDesktop) {
+            callDBus("org.dynais.Daemon", "/Dynais", "", "onOutsideWindowClicked");
+        }
+    });
+} catch (e) {}
+try {
+    var wins = workspace.windowList();
+    for (var i = 0; i < wins.length; i++) {
+        hookWindow(wins[i]);
+    }
+} catch (e) {}
+if (workspace.activeWindow) {
+    hookWindow(workspace.activeWindow);
+}
+"#;

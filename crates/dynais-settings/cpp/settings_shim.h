@@ -1,0 +1,81 @@
+#pragma once
+
+#include <QObject>
+#include <QString>
+#include <QVariantList>
+#include <QVariantMap>
+#include <cstdint>
+
+extern "C" {
+void rust_settings_on_slot(void *rust_ctx, const char *method_utf8, const char *args_json_utf8);
+}
+
+class SettingsQtBridge : public QObject {
+    Q_OBJECT
+
+    Q_PROPERTY(QVariantMap cfg READ cfg NOTIFY stateChanged)
+    Q_PROPERTY(QVariantMap tr READ tr NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList shortcuts READ shortcuts NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList installedApps READ installedApps NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList clockFonts READ clockFonts NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList languages READ languages NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList themes READ themes NOTIFY stateChanged)
+    Q_PROPERTY(int selectedThemeIdx READ selectedThemeIdx NOTIFY stateChanged)
+    Q_PROPERTY(QString appVersion READ appVersion NOTIFY stateChanged)
+    Q_PROPERTY(QString backupStatus READ backupStatus NOTIFY stateChanged)
+    Q_PROPERTY(QString updateStatus READ updateStatus NOTIFY stateChanged)
+    Q_PROPERTY(bool updateBusy READ updateBusy NOTIFY stateChanged)
+    Q_PROPERTY(bool updateAvailable READ updateAvailable NOTIFY stateChanged)
+
+public:
+    explicit SettingsQtBridge(void *rustCtx, QObject *parent = nullptr);
+    void applyPatch(const QByteArray &jsonBytes);
+
+    QVariantMap cfg() const { return m_props.value(QStringLiteral("cfg")).toMap(); }
+    QVariantMap tr() const { return m_props.value(QStringLiteral("tr")).toMap(); }
+    QVariantList shortcuts() const { return m_props.value(QStringLiteral("shortcuts")).toList(); }
+    QVariantList installedApps() const { return m_props.value(QStringLiteral("installedApps")).toList(); }
+    QVariantList clockFonts() const { return m_props.value(QStringLiteral("clockFonts")).toList(); }
+    QVariantList languages() const { return m_props.value(QStringLiteral("languages")).toList(); }
+    QVariantList themes() const { return m_props.value(QStringLiteral("themes")).toList(); }
+    int selectedThemeIdx() const { return m_props.value(QStringLiteral("selectedThemeIdx"), -1).toInt(); }
+    QString appVersion() const { return m_props.value(QStringLiteral("appVersion"), QStringLiteral("3.0.0")).toString(); }
+    QString backupStatus() const { return m_props.value(QStringLiteral("backupStatus")).toString(); }
+    QString updateStatus() const { return m_props.value(QStringLiteral("updateStatus")).toString(); }
+    bool updateBusy() const { return m_props.value(QStringLiteral("updateBusy")).toBool(); }
+    bool updateAvailable() const { return m_props.value(QStringLiteral("updateAvailable")).toBool(); }
+
+    Q_INVOKABLE void setIntKey(const QString &key, int val);
+    Q_INVOKABLE void setBoolKey(const QString &key, bool val);
+    Q_INVOKABLE void setStrKey(const QString &key, const QString &val);
+    Q_INVOKABLE void setOpacityPct(int pct);
+    Q_INVOKABLE void selectClockFont(const QString &fontId);
+    Q_INVOKABLE void selectLanguage(const QString &langCode);
+    Q_INVOKABLE void selectTheme(int idx);
+    Q_INVOKABLE void pickColor(const QString &key, const QString &dialogTitle);
+    Q_INVOKABLE void createCustomTheme();
+
+    Q_INVOKABLE void addShortcut(const QString &name, const QString &icon, const QString &cmd);
+    Q_INVOKABLE void updateShortcut(int row, const QString &name, const QString &icon, const QString &cmd);
+    Q_INVOKABLE void deleteShortcut(int row);
+    Q_INVOKABLE void moveShortcut(int row, int delta);
+    Q_INVOKABLE void resetShortcuts();
+
+    Q_INVOKABLE void exportBackupDialog();
+    Q_INVOKABLE void importBackupDialog();
+    Q_INVOKABLE void createQuickSnapshot();
+    Q_INVOKABLE void restoreLatestSnapshot();
+
+    Q_INVOKABLE void checkUpdate();
+    Q_INVOKABLE void installUpdate();
+    Q_INVOKABLE void sendPreviewCmd(const QString &cmd, const QString &a1 = QString(), const QString &a2 = QString());
+
+signals:
+    void stateChanged();
+
+private:
+    void callRust(const char *method, const QVariantList &args = QVariantList());
+
+    void *m_rust = nullptr;
+    QVariantMap m_props;
+};
