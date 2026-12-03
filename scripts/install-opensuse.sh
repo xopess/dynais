@@ -2,10 +2,12 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-echo "[DynaIS] Installing dependencies for openSUSE Tumbleweed / Leap..."
+echo "[DynaIS] Installing Rust & Qt6 dependencies for openSUSE Tumbleweed / Leap..."
 
 sudo zypper --non-interactive install \
-    python3 python3-pyside6 python3-dbus-python layer-shell-qt6 \
-    NetworkManager bluez wireplumber pulseaudio-utils brightnessctl iproute2 dbus-1
+    cargo rust gcc-c++ pkg-config \
+    qt6-base-devel qt6-declarative-devel qt6-declarative-imports qt6-wayland layer-shell-qt6 \
+    libX11-devel libXfixes-devel \
+    NetworkManager bluez wireplumber pulseaudio-utils brightnessctl iproute2 dbus-1 glib2-tools
 
 bash "${ROOT_DIR}/scripts/install-files.sh"
