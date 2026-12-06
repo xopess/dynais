@@ -1,77 +1,77 @@
-# DynaIS — Universal Native Rust Dynamic Island & Control Center for Linux
+# DynaIS — Dynamic Island and Control Center for Linux
 
-**DynaIS (`v3.0.2`)** is a **100% Native Rust + Qt6/QML** Dynamic Island & Control Center for Linux desktops (**Wayland & X11**). Built as a modular Cargo workspace (`dynais-core`, `dynais-daemon`, `dynais-settings`, `dynais-ctl`) with GPU-accelerated QtQuick/QML and `layer-shell-qt`, it delivers ultra-low memory & CPU usage, VSync-locked animations, live media controls, unified desktop notifications, a real-time `/proc` Task Manager, display resolution & refresh-rate controls, a Calendar & Planner, and a Material 3 Customization Center.
+DynaIS is an open-source Dynamic Island for Wayland and X11 desktops. The floating overlay puts media controls, notifications, app search, and quick settings at the top of your screen. It's built with Rust and Qt 6.
 
----
+[Install DynaIS](#installation) · [Troubleshooting](#troubleshooting) · [Release notes](https://github.com/xopess/dynais/releases)
 
-## Desktop Environment Compatibility
+## Features
 
-| Desktop Environment | Status |
-| :--- | :--- |
-| **KDE Plasma** (Wayland & X11) | **Tested** |
-| **GNOME** (Wayland & X11) | **Tested** |
-| **Other DEs / Compositors** (Hyprland, Sway, XFCE, Cinnamon, MATE, Niri, COSMIC, River, Wayfire, i3, bspwm, LXQt) | **Untested** |
+- **Media controls** for MPRIS-compatible players, with track switching and seeking.
+- **Notification center** with notification actions and per-app mute and block rules.
+- **Control center** with Wi-Fi, Bluetooth, volume, brightness, display settings, a calendar, and a live task manager.
+- **App launcher** with search for installed apps, quick calculations, and web search.
+- **DynaIS Settings** for themes, layouts, global shortcuts, and backups.
 
----
+## Linux compatibility
 
-## Key Features
+DynaIS has been tested on **KDE Plasma** and **GNOME** with both Wayland and X11. Support for other desktop environments and compositors is unverified.
 
-- **Dynamic Island Pill & Apple-Style 3D Stacked Tasks**
-  - Clean floating pill at the top center of your screen with resting clock, compact media view, expanded media player with integrated seek bar, volume/brightness OSD, and marquee auto-scrolling for long titles.
-  - **3D Stacked Multi-Task Queue:** Active media players and tasks queue cleanly behind the Dynamic Island; switch tasks with mouse wheel, Wayland touchpad, or by clicking a card/bubble.
-  - **In-Island & Desktop Type-to-Search:** Hover over the island or start typing on the empty desktop (KWin script on KDE, `dynais-bridge@dynais.dev` extension on GNOME) to launch `.desktop` / Flatpak / Snap / NixOS apps, evaluate arithmetic expressions, run commands, or search the web.
-  - **Fullscreen Game Guard & Browser Fullscreen Option:** Automatically disables interaction and hides when a fullscreen game hides the cursor (CS2 / Steam / Gamescope), plus an optional setting to stay visible during fullscreen browser videos.
-
-- **5-Page Customizable Control Center**
-  - **Calendar & Planner:** Monthly 42-day grid, daily agenda, `HH:MM` auto-formatted plans, completion checkmarks, and persistent event storage.
-  - **Live Task Manager:** Native Rust `/proc` process monitor showing **CPU %**, **Memory**, **Disk I/O**, and **Network throughput** with live auto-refresh and process actions (`End`, `Force`, `Pause`, `Resume`).
-  - **Main Controls:** Wi-Fi (with in-island network scanner & `0600` secure password prompt), Bluetooth (BlueZ D-Bus `ObjectManager` scanner), Display Resolution & Refresh Rate switcher with **10-second confirmation & auto-revert** (KDE `kscreen-doctor` & GNOME Mutter `DisplayConfig`), Audio Mute, Dark/Light theme toggle, Volume & Brightness sliders, and Media Player with 7 VSync-locked `FrameAnimation` album-art effects (`Prism`, `Ripple`, `Starfield`, `Pulse`, `Wave`, `Particles`, `Neon`).
-  - **Extra Toggles & App Shortcuts:** `Hotspot`, `Night Light`, `Airplane Mode`, `Do Not Disturb`, and customizable app launchers.
-  - **Unified Notifications Center:** Suppresses built-in DE notification popups while DynaIS is running (KDE, GNOME, Cinnamon, MATE, XFCE, `dunst`, `mako`, `swaync`), shows notifications directly in the Dynamic Island with action buttons, click-to-focus/launch, and per-app **Silent / Block** rules.
-  - **Android-Style Edit Mode:** Reorder menu tabs, tiles, sections, and button sizes with transactional **Save / Cancel**.
-
-- **Material 3 Customization Center (`dynais-settings`)**
-  - Single-instance native Wayland/X11 window with automatic focus-raise (`XDG_ACTIVATION_TOKEN`) and custom Dynamic Island app icon.
-  - **40 License-Free Clock Fonts** (SIL Open Font License 1.1) + Original default font.
-  - **40 Interface Languages** with instant live UI switching.
-  - **Global Keyboard Shortcuts:** Native sync via `kglobalaccel` on KDE and `gsettings` custom keybindings on GNOME.
-  - **Theme Presets & Custom Theme Creator:** 9 built-in themes + custom color & opacity themes.
-  - **Backup, Restore & GitHub Auto-Updater:** Export/import JSON backups, quick snapshots, and SHA256-verified GitHub updates.
-
----
-
-## Requirements
-
-- **Build:** `rustc` & `cargo` (Rust 1.75+), `g++` (C++17), `pkg-config`, Qt6 development headers (`Qt6Core`, `Qt6Gui`, `Qt6Widgets`, `Qt6Qml`, `Qt6Quick`, `Qt6DBus`), `libX11`, `libXfixes`.
-- **Runtime:** Qt6 QML/Quick + Qt6 Wayland (`qt6-wayland`), `layer-shell-qt` (recommended for Wayland compositors like KDE/Hyprland/Sway), `dbus`, `wireplumber` / `pulseaudio-utils` (`pactl`), `NetworkManager`, `bluez`, `brightnessctl`, `iproute2`, `glib2` (`gsettings` / `gdbus`).
-
----
-
-## Supported Linux Distributions
-
-Arch / CachyOS / Manjaro / EndeavourOS, Debian / Ubuntu / Linux Mint / Pop!_OS, Fedora / Nobara / RHEL, openSUSE Tumbleweed / Leap, Void Linux, Alpine Linux (`musl`), NixOS, and generic Linux.
-
----
+The installer handles dependencies for Arch, Debian and Ubuntu, Fedora, openSUSE, Void Linux, and Alpine Linux. On NixOS and other distributions, install the build dependencies first.
 
 ## Installation
 
-### Universal Auto-Installer (Recommended)
+Run the installer from a terminal in your graphical session.
+
 ```bash
 git clone https://github.com/xopess/dynais.git
 cd dynais
-chmod +x install.sh
 ./install.sh
 ```
 
-`install.sh` detects your Linux distribution, installs the required Rust & Qt6 system packages, compiles the LTO-optimized native Rust binaries (`~/.local/bin/dynais`, `dynais-settings`, `dynais-ctl`), installs desktop entries & app icon, and enables the `systemd --user` service (`dynais.service`).
+The installer builds DynaIS, installs it under `~/.local/bin`, and starts `dynais.service` when a systemd user session is available. On systems without one, run `~/.local/bin/dynais` from your desktop session or add it to your desktop's autostart.
 
-### Manual Cargo Build
+For a manual install, first install Rust and Cargo, a C++17 compiler, `pkg-config`, Qt 6 development and QML packages, and the X11 and Xfixes development libraries. Then run `bash ./scripts/install-files.sh` from the repository root to build and install.
+
+## Usage
+
+Open **DynaIS Settings** from your app menu to customize the overlay. Use `dynais-ctl open controls` to open the control center or `dynais-ctl search` to open app search.
+
+## Troubleshooting
+
+### The Dynamic Island is missing or the service won't start
+
+Check whether DynaIS responds. If you use systemd, check the service and its logs.
+
 ```bash
-cargo build --release
-bash ./scripts/install-files.sh
+~/.local/bin/dynais-ctl ping
+systemctl --user status dynais.service
+journalctl --user -u dynais.service -b -n 50 --no-pager
 ```
 
-### Uninstall
-```bash
-./uninstall.sh
-```
+A running daemon replies with `PONG`. If it responds but the island is missing, exit fullscreen and check the fullscreen visibility options in **DynaIS Settings**. If you use a desktop without systemd, run `~/.local/bin/dynais` in a graphical terminal to see startup errors directly.
+
+### Qt or QML errors
+
+For a build error from `pkg-config`, check that your distribution's Qt 6 development packages are installed. For a QML import error at startup, install the Qt 6 module named in the log. On KDE Plasma Wayland, check the Qt 6 Wayland and LayerShellQt packages if the error mentions the Wayland platform plugin or `org.kde.layershell`.
+
+### A command is missing
+
+If you see `command not found` after installing, use the full path (for example, `~/.local/bin/dynais-settings`) or add `~/.local/bin` to your shell's `PATH`.
+
+### Typing on the GNOME desktop doesn't open search
+
+DynaIS installs its GNOME Shell extension on first launch. Log out and back in if GNOME hasn't loaded it, then check its status with `gnome-extensions info dynais-bridge@dynais.dev`.
+
+### Media or quick settings don't work
+
+Start playback in an MPRIS-compatible player. For Wi-Fi and Bluetooth, check that NetworkManager (`nmcli`) and BlueZ are running, respectively. For volume, check that `wpctl status` or `pactl info` can connect to your audio service.
+
+If the issue persists, include your DynaIS version (`dynais-ctl version`), Linux distribution, desktop environment, session type (Wayland or X11), and relevant errors. [Open a GitHub issue](https://github.com/xopess/dynais/issues).
+
+## Uninstall
+
+Run `./uninstall.sh` from the repository root.
+
+## License
+
+[MIT](LICENSE)
