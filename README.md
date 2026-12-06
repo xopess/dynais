@@ -1,6 +1,6 @@
 # DynaIS — Universal Native Rust Dynamic Island & Control Center for Linux
 
-**DynaIS (`v3.0.1`)** is a **100% Native Rust + Qt6/QML** Dynamic Island & Control Center for Linux desktops (**Wayland & X11**). Built as a modular Cargo workspace (`dynais-core`, `dynais-daemon`, `dynais-settings`, `dynais-ctl`) with GPU-accelerated QtQuick/QML and `layer-shell-qt`, it delivers ultra-low memory & CPU usage, VSync-locked animations, live media controls, unified desktop notifications, a real-time `/proc` Task Manager, display resolution & refresh-rate controls, a Calendar & Planner, and a Material 3 Customization Center.
+**DynaIS (`v3.0.2`)** is a **100% Native Rust + Qt6/QML** Dynamic Island & Control Center for Linux desktops (**Wayland & X11**). Built as a modular Cargo workspace (`dynais-core`, `dynais-daemon`, `dynais-settings`, `dynais-ctl`) with GPU-accelerated QtQuick/QML and `layer-shell-qt`, it delivers ultra-low memory & CPU usage, VSync-locked animations, live media controls, unified desktop notifications, a real-time `/proc` Task Manager, display resolution & refresh-rate controls, a Calendar & Planner, and a Material 3 Customization Center.
 
 ---
 

@@ -330,6 +330,7 @@ pub const BASE_EN: &[(&str, &str)] = &[
     ("upd_status_downloading", "Backing up settings & downloading update..."),
     ("upd_status_done", "Update installed! Service restarted with your settings preserved."),
     ("upd_status_error", "Update check failed:"),
+    ("upd_install_error", "Update installation failed:"),
     ("display_confirm_q", "Save display changes?"),
     ("display_keep", "Keep Changes"),
     ("display_revert", "Revert"),
@@ -626,6 +627,7 @@ pub const BASE_TR: &[(&str, &str)] = &[
     ("upd_status_downloading", "Ayarlar yedekleniyor ve güncelleme indiriliyor..."),
     ("upd_status_done", "Güncelleme kuruldu! Ayarlarınız korunarak servis yeniden başlatıldı."),
     ("upd_status_error", "Güncelleme denetimi başarısız:"),
+    ("upd_install_error", "Güncelleme kurulamadı:"),
 ];
 
 const PACK_KEYS: &[&str] = &[

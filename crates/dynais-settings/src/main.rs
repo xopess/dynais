@@ -616,7 +616,7 @@ impl SettingsApp {
                             }
                             Err(e) => {
                                 st.update_available = true;
-                                let er = st.tr.get("upd_status_error").cloned().unwrap_or_else(|| "Hata:".into());
+                                let er = st.tr.get("upd_install_error").cloned().unwrap_or_else(|| "Hata:".into());
                                 st.update_status = format!("{} {}", er, e);
                             }
                         }

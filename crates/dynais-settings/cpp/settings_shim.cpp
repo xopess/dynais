@@ -211,7 +211,7 @@ int qt_run_settings_app(
 ) {
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("dynais-settings"));
-    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "3.0.1"));
+    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "3.0.2"));
     app.setDesktopFileName(QStringLiteral("dynais-settings"));
     app.setStyle(QStringLiteral("Fusion"));
 

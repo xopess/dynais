@@ -39,7 +39,7 @@ public:
     QVariantList languages() const { return m_props.value(QStringLiteral("languages")).toList(); }
     QVariantList themes() const { return m_props.value(QStringLiteral("themes")).toList(); }
     int selectedThemeIdx() const { return m_props.value(QStringLiteral("selectedThemeIdx"), -1).toInt(); }
-    QString appVersion() const { return m_props.value(QStringLiteral("appVersion"), QStringLiteral("3.0.1")).toString(); }
+    QString appVersion() const { return m_props.value(QStringLiteral("appVersion"), QStringLiteral("3.0.2")).toString(); }
     QString backupStatus() const { return m_props.value(QStringLiteral("backupStatus")).toString(); }
     QString updateStatus() const { return m_props.value(QStringLiteral("updateStatus")).toString(); }
     bool updateBusy() const { return m_props.value(QStringLiteral("updateBusy")).toBool(); }

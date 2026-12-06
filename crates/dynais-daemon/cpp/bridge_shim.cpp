@@ -1908,7 +1908,7 @@ int qt_run_daemon_app(
     QGuiApplication app(argc, argv);
     QPixmapCache::setCacheLimit(4096);
     app.setApplicationName(QStringLiteral("dynais"));
-    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "3.0.1"));
+    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "3.0.2"));
     app.setDesktopFileName(QStringLiteral("dev.dynais.Overlay"));
 
     DynaisQtBridge bridge(rust_ctx, use_layer_shell);
