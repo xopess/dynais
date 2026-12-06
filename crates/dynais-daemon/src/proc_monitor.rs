@@ -2,9 +2,12 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString};
 use std::fs;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use dynais_core::desktop::which_bin;
 
@@ -485,22 +488,85 @@ impl TaskManagerSampler {
 
 // --- Runtime-Loaded libX11 Pointer Querier (Works even on pure Wayland systems without libX11!) ---
 
-type FnXOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-type FnXCloseDisplay = unsafe extern "C" fn(*mut c_void) -> c_int;
-type FnXDefaultRootWindow = unsafe extern "C" fn(*mut c_void) -> c_ulong;
-type FnXDisplayDim = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
-type FnXQueryPointer = unsafe extern "C" fn(
-    *mut c_void,
-    c_ulong,
-    *mut c_ulong,
-    *mut c_ulong,
-    *mut c_int,
-    *mut c_int,
-    *mut c_int,
-    *mut c_int,
-    *mut c_uint,
-) -> c_int;
-type FnXFree = unsafe extern "C" fn(*mut c_void) -> c_int;
+pub const CURSOR_PROBE_ARG: &str = "--internal-cursor-probe";
+
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize)]
+pub struct CursorSample {
+    pub visible: Option<bool>,
+    pub position: Option<X11PointerPosition>,
+    pub gamescope_grabbed: Option<bool>,
+    pub gamescope_display: Option<u32>,
+    pub gamescope_owner: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+pub struct X11PointerPosition {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub buttons: u32,
+}
+
+pub struct CursorProbe {
+    child: Option<Child>,
+    started: Instant,
+}
+
+impl CursorProbe {
+    pub fn start(gamescope_pid: Option<u32>, include_position: bool) -> Option<Self> {
+        let mut command = Command::new(std::env::current_exe().ok()?);
+        command
+            .arg(CURSOR_PROBE_ARG)
+            .arg(gamescope_pid.map_or_else(String::new, |pid| pid.to_string()));
+        if include_position {
+            command.arg("position");
+        }
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        Some(Self {
+            child: Some(child),
+            started: Instant::now(),
+        })
+    }
+
+    // Xlib can block on connect, setup or a server reply. Only the helper talks to X11.
+    pub fn poll(&mut self) -> Option<CursorSample> {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let mut output = String::new();
+                Some(
+                    child.stdout.take()
+                        .and_then(|mut pipe| pipe.read_to_string(&mut output).ok())
+                        .and_then(|_| serde_json::from_str(&output).ok())
+                        .unwrap_or_default(),
+                )
+            }
+            Ok(None) if self.started.elapsed() < Duration::from_millis(240) => None,
+            _ => Some(CursorSample::default()),
+        }
+    }
+}
+
+impl Drop for CursorProbe {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            // Reap off the Qt thread even if the kernel hasn't delivered SIGKILL yet.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+}
 
 #[repr(C)]
 struct XFixesCursorImage {
@@ -512,291 +578,260 @@ struct XFixesCursorImage {
     yhot: libc::c_ushort,
     cursor_serial: c_ulong,
     pixels: *const c_ulong,
-    atom: c_ulong,
-    name: *const libc::c_char,
-}
-type FnXFixesGetCursorImage = unsafe extern "C" fn(*mut c_void) -> *mut XFixesCursorImage;
-
-pub struct X11PointerQuerier {
-    open_display: Option<FnXOpenDisplay>,
-    close_display: Option<FnXCloseDisplay>,
-    default_root: Option<FnXDefaultRootWindow>,
-    disp_w: Option<FnXDisplayDim>,
-    disp_h: Option<FnXDisplayDim>,
-    query_ptr: Option<FnXQueryPointer>,
-    xfree_fn: Option<FnXFree>,
-    get_cursor_img: Option<FnXFixesGetCursorImage>,
 }
 
-impl X11PointerQuerier {
-    fn primary_display_num() -> Option<u32> {
-        let disp = std::env::var("DISPLAY").ok()?;
-        let after_colon = disp.rsplit(':').next()?;
-        let num_part = after_colon.split('.').next()?;
-        num_part.parse::<u32>().ok()
-    }
+struct X11Display {
+    display: *mut c_void,
+    root: c_ulong,
+    library: *mut c_void,
+    fixes: *mut c_void,
+    close: unsafe extern "C" fn(*mut c_void) -> c_int,
+    free: unsafe extern "C" fn(*mut c_void) -> c_int,
+}
 
-    fn gnome_setup_display_num() -> Option<u32> {
-        let disp = std::env::var("GNOME_SETUP_DISPLAY").ok()?;
-        if let Some(idx) = disp.rfind("/X") {
-            return disp[idx + 2..].split('.').next()?.parse::<u32>().ok();
+// The X11 libraries are optional on native Wayland installations.
+macro_rules! x11_symbol {
+    ($library:expr, $name:literal, $ty:ty) => {{
+        let symbol = libc::dlsym($library, concat!($name, "\0").as_ptr().cast());
+        if symbol.is_null() {
+            return None;
         }
-        let after_colon = disp.rsplit(':').next()?;
-        after_colon.split('.').next()?.parse::<u32>().ok()
-    }
+        std::mem::transmute::<*mut c_void, $ty>(symbol)
+    }};
+}
 
-    /// Quick non-blocking AF_UNIX X11 handshake probe (<= 25ms) so stalled sockets like
-    /// GNOME's Mutter setup display (`GNOME_SETUP_DISPLAY`) can NEVER hang `XOpenDisplay()`.
-    fn is_x11_socket_responsive(num: u32) -> bool {
-        use std::os::unix::net::UnixStream;
-        let sock_path = format!("/tmp/.X11-unix/X{}", num);
-        let Ok(stream) = UnixStream::connect(&sock_path) else {
-            return false;
-        };
-        let _ = stream.set_nonblocking(true);
-        // Minimal X11 SetupRequest (LSB 'l', proto 11.0, zero auth -> server replies >= 1 byte immediately)
-        let setup_req: [u8; 12] = [b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let mut pfd = libc::pollfd {
-            fd: std::os::unix::io::AsRawFd::as_raw_fd(&stream),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let w_rc = unsafe { libc::poll(&mut pfd, 1, 15) };
-        if w_rc <= 0 {
-            return false;
-        }
-        let sent = unsafe {
-            libc::send(
-                pfd.fd,
-                setup_req.as_ptr() as *const c_void,
-                setup_req.len(),
-                libc::MSG_NOSIGNAL,
-            )
-        };
-        if sent != setup_req.len() as isize {
-            return false;
-        }
-        pfd.events = libc::POLLIN;
-        pfd.revents = 0;
-        let r_rc = unsafe { libc::poll(&mut pfd, 1, 25) };
-        r_rc > 0 && (pfd.revents & libc::POLLIN) != 0
-    }
-
-    pub fn new() -> Self {
+impl X11Display {
+    fn open(name: &str) -> Option<Self> {
+        let name = CString::new(name).ok()?;
         unsafe {
-            let name = CString::new("libX11.so.6").unwrap();
-            let handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY);
-            if handle.is_null() {
-                return Self {
-                    open_display: None,
-                    close_display: None,
-                    default_root: None,
-                    disp_w: None,
-                    disp_h: None,
-                    query_ptr: None,
-                    xfree_fn: None,
-                    get_cursor_img: None,
-                };
+            let library = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY);
+            if library.is_null() {
+                return None;
             }
-            let sym = |s: &str| -> *mut c_void {
-                let cs = CString::new(s).unwrap();
-                libc::dlsym(handle, cs.as_ptr())
-            };
-            let p_open = sym("XOpenDisplay");
-            let p_close = sym("XCloseDisplay");
-            let p_root = sym("XDefaultRootWindow");
-            let p_w = sym("XDisplayWidth");
-            let p_h = sym("XDisplayHeight");
-            let p_q = sym("XQueryPointer");
-            let p_free = sym("XFree");
-            if p_open.is_null()
-                || p_close.is_null()
-                || p_root.is_null()
-                || p_w.is_null()
-                || p_h.is_null()
-                || p_q.is_null()
-            {
-                return Self {
-                    open_display: None,
-                    close_display: None,
-                    default_root: None,
-                    disp_w: None,
-                    disp_h: None,
-                    query_ptr: None,
-                    xfree_fn: None,
-                    get_cursor_img: None,
-                };
+            let open = x11_symbol!(library, "XOpenDisplay", unsafe extern "C" fn(*const c_char) -> *mut c_void);
+            let close = x11_symbol!(library, "XCloseDisplay", unsafe extern "C" fn(*mut c_void) -> c_int);
+            let default_root = x11_symbol!(library, "XDefaultRootWindow", unsafe extern "C" fn(*mut c_void) -> c_ulong);
+            let free = x11_symbol!(library, "XFree", unsafe extern "C" fn(*mut c_void) -> c_int);
+            let display = open(name.as_ptr());
+            if display.is_null() {
+                libc::dlclose(library);
+                return None;
             }
+            Some(Self {
+                display,
+                root: default_root(display),
+                library,
+                fixes: std::ptr::null_mut(),
+                close,
+                free,
+            })
+        }
+    }
 
-            let mut p_cimg: *mut c_void = std::ptr::null_mut();
-            let xf_name = CString::new("libXfixes.so.3").unwrap();
-            let xf_handle = libc::dlopen(xf_name.as_ptr(), libc::RTLD_LAZY);
-            if !xf_handle.is_null() {
-                let cs = CString::new("XFixesGetCursorImage").unwrap();
-                p_cimg = libc::dlsym(xf_handle, cs.as_ptr());
+    fn cardinal(&self, name: &std::ffi::CStr) -> Option<u32> {
+        type GetProperty = unsafe extern "C" fn(
+            *mut c_void, c_ulong, c_ulong, libc::c_long, libc::c_long, c_int, c_ulong,
+            *mut c_ulong, *mut c_int, *mut c_ulong, *mut c_ulong, *mut *mut c_void,
+        ) -> c_int;
+        const XA_CARDINAL: c_ulong = 6;
+        unsafe {
+            let intern = x11_symbol!(self.library, "XInternAtom", unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong);
+            let get = x11_symbol!(self.library, "XGetWindowProperty", GetProperty);
+            let atom = intern(self.display, name.as_ptr(), 1);
+            if atom == 0 {
+                return None;
             }
+            let (mut kind, mut format, mut count, mut remaining) = (0, 0, 0, 0);
+            let mut value = std::ptr::null_mut();
+            let status = get(self.display, self.root, atom, 0, 1, 0, XA_CARDINAL,
+                &mut kind, &mut format, &mut count, &mut remaining, &mut value);
+            if value.is_null() {
+                return None;
+            }
+            let result = (status == 0 && kind == XA_CARDINAL && format == 32 && count == 1)
+                .then(|| *value.cast::<c_ulong>() as u32);
+            (self.free)(value);
+            result
+        }
+    }
 
-            Self {
-                open_display: Some(std::mem::transmute(p_open)),
-                close_display: Some(std::mem::transmute(p_close)),
-                default_root: Some(std::mem::transmute(p_root)),
-                disp_w: Some(std::mem::transmute(p_w)),
-                disp_h: Some(std::mem::transmute(p_h)),
-                query_ptr: Some(std::mem::transmute(p_q)),
-                xfree_fn: if p_free.is_null() {
+    fn cursor_visible(&mut self) -> Option<bool> {
+        unsafe {
+            self.fixes = libc::dlopen(c"libXfixes.so.3".as_ptr(), libc::RTLD_LAZY);
+            if self.fixes.is_null() {
+                return None;
+            }
+            let query = x11_symbol!(self.fixes, "XFixesQueryExtension", unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int);
+            let get = x11_symbol!(self.fixes, "XFixesGetCursorImage", unsafe extern "C" fn(*mut c_void) -> *mut XFixesCursorImage);
+            let (mut event, mut error) = (0, 0);
+            if query(self.display, &mut event, &mut error) != 0 {
+                let image = get(self.display);
+                if image.is_null() {
                     None
                 } else {
-                    Some(std::mem::transmute(p_free))
-                },
-                get_cursor_img: if p_cimg.is_null() {
-                    None
-                } else {
-                    Some(std::mem::transmute(p_cimg))
-                },
+                    let count = usize::from((*image).width) * usize::from((*image).height);
+                    let visible = !(*image).pixels.is_null()
+                        && (0..count.min(1_048_576)).any(|i| (*(*image).pixels.add(i) >> 24) & 0xff != 0);
+                    (self.free)(image.cast());
+                    Some(visible)
+                }
+            } else {
+                None
             }
         }
     }
 
-    /// Returns false if any active X11 / XWayland / Gamescope display has hidden or blanked the mouse cursor
-    /// (e.g. CS2, Steam/Proton, SDL2/SDL3 relative mouse mode, MPV auto-hidden cursor).
-    pub fn is_cursor_visible(&self) -> bool {
-        let (Some(open_d), Some(close_d), Some(xfree), Some(get_img)) = (
-            self.open_display,
-            self.close_display,
-            self.xfree_fn,
-            self.get_cursor_img,
-        ) else {
-            return true;
-        };
-
-        let Ok(rd) = fs::read_dir("/tmp/.X11-unix") else {
-            return true;
-        };
-        let primary_num = Self::primary_display_num();
-        let gnome_setup_num = Self::gnome_setup_display_num();
-        let mut nums: Vec<u32> = rd
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|s| s.starts_with('X') && s.len() > 1)
-            .filter_map(|s| s[1..].parse::<u32>().ok())
-            .filter(|n| Some(*n) != gnome_setup_num)
-            .collect();
-        // Check higher display numbers (Gamescope :1/:2) first, then :0 (XWayland / X11)
-        nums.sort_by(|a, b| b.cmp(a));
-
-        for num in nums {
-            if Some(num) != primary_num && !Self::is_x11_socket_responsive(num) {
-                continue;
-            }
-            let dname = format!(":{}", num);
-            let Ok(c_dname) = CString::new(dname.as_str()) else {
-                continue;
-            };
-            unsafe {
-                let d = open_d(c_dname.as_ptr());
-                if d.is_null() {
-                    continue;
-                }
-                let img = get_img(d);
-                if img.is_null() {
-                    close_d(d);
-                    return false;
-                }
-                let w = (*img).width as usize;
-                let h = (*img).height as usize;
-                let px_ptr = (*img).pixels;
-                let mut any_opaque = false;
-                if w > 0 && h > 0 && !px_ptr.is_null() {
-                    let count = (w * h).min(16384);
-                    for i in 0..count {
-                        let px = *px_ptr.add(i);
-                        let alpha = (px >> 24) & 0xff;
-                        if alpha > 16 {
-                            any_opaque = true;
-                            break;
-                        }
-                    }
-                }
-                xfree(img as *mut c_void);
-                close_d(d);
-                if !any_opaque {
-                    return false;
-                }
-            }
+    fn pointer(&self) -> Option<X11PointerPosition> {
+        type QueryPointer = unsafe extern "C" fn(
+            *mut c_void, c_ulong, *mut c_ulong, *mut c_ulong, *mut c_int, *mut c_int,
+            *mut c_int, *mut c_int, *mut c_uint,
+        ) -> c_int;
+        unsafe {
+            let query = x11_symbol!(self.library, "XQueryPointer", QueryPointer);
+            let width = x11_symbol!(self.library, "XDisplayWidth", unsafe extern "C" fn(*mut c_void, c_int) -> c_int);
+            let height = x11_symbol!(self.library, "XDisplayHeight", unsafe extern "C" fn(*mut c_void, c_int) -> c_int);
+            let screen = x11_symbol!(self.library, "XDefaultScreen", unsafe extern "C" fn(*mut c_void) -> c_int);
+            let (mut root, mut child, mut x, mut y, mut wx, mut wy, mut mask) = (0, 0, 0, 0, 0, 0, 0);
+            let ok = query(self.display, self.root, &mut root, &mut child, &mut x, &mut y, &mut wx, &mut wy, &mut mask);
+            let screen = screen(self.display);
+            let width = width(self.display, screen);
+            let height = height(self.display, screen);
+            (ok != 0 && width > 0 && height > 0).then_some(X11PointerPosition {
+                x,
+                y,
+                width,
+                height,
+                buttons: mask,
+            })
         }
-        true
     }
+}
 
-    pub fn query_all_displays(
-        &self,
-        min_display_num: u32,
-    ) -> Vec<(String, i32, i32, i32, i32, u32)> {
-        let mut res = Vec::new();
-        let (Some(open_d), Some(close_d), Some(def_root), Some(dw), Some(dh), Some(qp)) = (
-            self.open_display,
-            self.close_display,
-            self.default_root,
-            self.disp_w,
-            self.disp_h,
-            self.query_ptr,
-        ) else {
-            return res;
-        };
-
-        let Ok(rd) = fs::read_dir("/tmp/.X11-unix") else {
-            return res;
-        };
-        let primary_num = Self::primary_display_num();
-        let gnome_setup_num = Self::gnome_setup_display_num();
-        let mut socks: Vec<String> = rd
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|s| s.starts_with('X'))
-            .collect();
-        socks.sort();
-
-        for s in socks {
-            let num_str = &s[1..];
-            let Ok(num) = num_str.parse::<u32>() else {
-                continue;
-            };
-            if num < min_display_num || Some(num) == gnome_setup_num {
-                continue;
+impl Drop for X11Display {
+    fn drop(&mut self) {
+        unsafe {
+            (self.close)(self.display);
+            if !self.fixes.is_null() {
+                libc::dlclose(self.fixes);
             }
-            if min_display_num == 0 {
-                if let Some(pnum) = primary_num {
-                    if num != pnum {
-                        continue;
-                    }
-                }
-            }
-            if Some(num) != primary_num && !Self::is_x11_socket_responsive(num) {
-                continue;
-            }
-            let dname = format!(":{}", num);
-            let Ok(c_dname) = CString::new(dname.as_str()) else {
-                continue;
-            };
-            unsafe {
-                let d = open_d(c_dname.as_ptr());
-                if d.is_null() {
-                    continue;
-                }
-                let root = def_root(d);
-                let w = dw(d, 0);
-                let h = dh(d, 0);
-                let (mut r_ret, mut c_ret) = (0 as c_ulong, 0 as c_ulong);
-                let (mut rx, mut ry, mut wx, mut wy) = (0i32, 0i32, 0i32, 0i32);
-                let mut mask = 0u32;
-                let ok = qp(
-                    d, root, &mut r_ret, &mut c_ret, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask,
-                );
-                close_d(d);
-                if ok != 0 && w > 0 && h > 0 {
-                    res.push((dname, rx, ry, w, h, mask));
-                }
-            }
+            libc::dlclose(self.library);
         }
-        res
+    }
+}
+
+pub fn primary_x11_pointer() -> Option<X11PointerPosition> {
+    X11Display::open(&std::env::var("DISPLAY").ok()?)?.pointer()
+}
+
+// wlroots creates the listening sockets in Gamescope before it starts Xwayland.
+// A nonblocking connect and SO_PEERCRED identify that instance without sending an X11 request.
+fn x11_socket_owner(path: &Path) -> Option<u32> {
+    let bytes = path.as_os_str().as_bytes();
+    unsafe {
+        let mut addr: libc::sockaddr_un = std::mem::zeroed();
+        if bytes.len() >= addr.sun_path.len() {
+            return None;
+        }
+        addr.sun_family = libc::AF_UNIX as _;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr.sun_path.as_mut_ptr().cast(), bytes.len());
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0);
+        if fd < 0 {
+            return None;
+        }
+        let socket = OwnedFd::from_raw_fd(fd);
+        let size = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+        if libc::connect(socket.as_raw_fd(), (&addr as *const libc::sockaddr_un).cast(), size as libc::socklen_t) != 0 {
+            return None;
+        }
+        let mut cred: libc::ucred = std::mem::zeroed();
+        let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        if libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(), &mut size) != 0 || cred.uid != libc::geteuid() {
+            return None;
+        }
+        u32::try_from(cred.pid).ok().filter(|pid| *pid != 0)
+    }
+}
+
+fn gamescope_cursor_sample(pid: u32, include_position: bool) -> Option<CursorSample> {
+    let mut displays = Vec::new();
+    for entry in fs::read_dir("/tmp/.X11-unix").ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(number) = name.to_str().and_then(|name| name.strip_prefix('X')).and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(owner) = x11_socket_owner(&entry.path()) else { continue };
+        if (pid != 0 && owner == pid) || (pid == 0 && fs::read_to_string(format!("/proc/{owner}/comm"))
+            .is_ok_and(|name| name.trim() == "gamescope" || name.starts_with("gamescope-"))) {
+            displays.push((number, owner));
+        }
+    }
+    displays.sort_unstable();
+    let &(_, owner) = displays.first()?;
+    if displays.iter().any(|(_, candidate)| *candidate != owner) {
+        return None;
+    }
+    let grabbed = fs::read(format!("/proc/{owner}/cmdline")).is_ok_and(|command| {
+        command.split(|byte| *byte == 0).take_while(|arg| *arg != b"--")
+            .any(|arg| arg == b"--force-grab-cursor")
+    });
+    let multiple = displays.len() > 1;
+    for (number, _) in displays {
+        let Some(display) = X11Display::open(&format!(":{number}")) else { continue };
+        if display.cardinal(c"GAMESCOPE_PID") != Some(owner)
+            || (multiple && display.cardinal(c"GAMESCOPE_XWAYLAND_SERVER_ID") != Some(0)) {
+            continue;
+        }
+        let visible = match display.cardinal(c"GAMESCOPE_CURSOR_VISIBLE_FEEDBACK") {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        };
+        // The host position is frozen during a grab. Gamescope still moves and
+        // paints its own cursor in the nested Xwayland coordinate space.
+        let position = if grabbed {
+            (visible == Some(true)).then(|| display.pointer()).flatten()
+        } else {
+            include_position.then(primary_x11_pointer).flatten()
+        };
+        return Some(CursorSample {
+            visible,
+            position,
+            gamescope_grabbed: Some(grabbed),
+            gamescope_display: grabbed.then_some(number),
+            gamescope_owner: grabbed.then_some(owner),
+        });
+    }
+    None
+}
+
+pub fn sample_cursor(gamescope_pid: Option<u32>, include_position: bool) -> CursorSample {
+    if let Some(pid) = gamescope_pid {
+        return gamescope_cursor_sample(pid, include_position).unwrap_or_default();
+    }
+    let Some(mut display) = std::env::var("DISPLAY").ok().and_then(|name| X11Display::open(&name)) else {
+        return CursorSample::default();
+    };
+    CursorSample {
+        visible: display.cursor_visible(),
+        position: include_position.then(|| display.pointer()).flatten(),
+        ..CursorSample::default()
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    #[test]
+    fn an_unresponsive_probe_returns_an_unknown_cursor_state() {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut probe = CursorProbe {
+            child: Some(child),
+            started: Instant::now() - Duration::from_secs(1),
+        };
+        let sample = probe.poll().unwrap();
+        assert_eq!(sample.visible, None);
+        assert!(sample.position.is_none());
     }
 }

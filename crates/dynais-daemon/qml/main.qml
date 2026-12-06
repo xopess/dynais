@@ -13,8 +13,8 @@ Window {
     LayerShell.Window.anchors: LayerShell.Window.AnchorTop
     LayerShell.Window.layer: LayerShell.Window.LayerOverlay
     LayerShell.Window.exclusionZone: -1
-    LayerShell.Window.keyboardInteractivity: root.fsHidden
-        ? ((Bridge.wifiPasswordSsid !== "" || root.mode === "control_center" || Bridge.searchForced) ? LayerShell.Window.KeyboardInteractivityOnDemand : LayerShell.Window.KeyboardInteractivityNone)
+    LayerShell.Window.keyboardInteractivity: Bridge.fullscreenActive
+        ? LayerShell.Window.KeyboardInteractivityNone
         : ((root.isSearching || (root.isHovered && root.mode !== "control_center"))
             ? LayerShell.Window.KeyboardInteractivityExclusive
             : (root.mode === "control_center" ? LayerShell.Window.KeyboardInteractivityOnDemand : LayerShell.Window.KeyboardInteractivityNone))
@@ -25,6 +25,16 @@ Window {
     property string subMenu: Bridge.ccSubMenu
     property bool fsHidden: Bridge.fullscreenHidden
     property bool cursorPeek: Bridge.cursorPeek
+    readonly property bool gameCursorBlocked: Bridge.gameCursorBlocked
+    readonly property bool gamePointerGrabbed: Bridge.gamePointerGrabbed
+    onGamePointerGrabbedChanged: updateMask()
+    onGameCursorBlockedChanged: {
+        if (gameCursorBlocked) {
+            fsPeek = false;
+            peekHideTimer.stop();
+        }
+        updateMask();
+    }
     property bool fsPeek: false
     onCursorPeekChanged: {
         if (!cursorPeek && fsHidden && mode !== "control_center") {
@@ -67,7 +77,7 @@ Window {
     property bool isSearching: Bridge.searchQuery !== "" || Bridge.searchForced
     property int searchSelIdx: 0
     property bool isActivePopup: mode === "slider" || mode === "notification" || mode === "media_expanded" || mode === "control_center" || isSearching
-    readonly property bool fsMasked: root.fsHidden && !root.fsPeek && !Bridge.cursorPeek && !root.isActivePopup
+    readonly property bool fsMasked: root.gameCursorBlocked || (root.fsHidden && !root.fsPeek && !root.cursorPeek && !root.isActivePopup)
     onFsMaskedChanged: updateMask()
     readonly property real compactBubbleSz: Math.max(26, Bridge.idleHeight + 2) * root.s
     property bool hasSecondTask: (root.mode === "media_compact" || root.mode === "notification")
@@ -81,6 +91,19 @@ Window {
         && Bridge.expandedBackTasks.length > 0
         && !root.isSearching
     readonly property string defaultFontFamily: Qt.application.font.family
+
+    // The compositor draws the grabbed cursor beneath the host overlay.
+    Image {
+        z: 1000
+        visible: root.gamePointerGrabbed && !root.fsMasked && Bridge.gamescopeCursorVisible
+        source: Bridge.gamescopeCursorImage
+        x: Bridge.gamescopeCursorPosition.x
+        y: Bridge.gamescopeCursorPosition.y
+        width: implicitWidth / Screen.devicePixelRatio
+        height: implicitHeight / Screen.devicePixelRatio
+        smooth: false
+        cache: false
+    }
 
     Loader {
         id: customClockFontLoader
@@ -2319,9 +2342,8 @@ Window {
         updateMask();
     }
     onFsHiddenChanged: {
-        if (!fsHidden) {
-            fsPeek = false;
-        }
+        fsPeek = false;
+        peekHideTimer.stop();
         updateMask();
     }
     onFsPeekChanged: updateMask()
@@ -2708,6 +2730,7 @@ Window {
         }
 
         Behavior on opacity {
+            enabled: !root.gameCursorBlocked
             NumberAnimation { duration: Math.round(Bridge.animDuration * 0.75) }
         }
 
@@ -2963,7 +2986,7 @@ Window {
                     Bridge.openGuiSettings();
                 } else if (mouse.button === Qt.MiddleButton) {
                     Bridge.mediaPlayPause();
-                } else if (mouse.button === Qt.LeftButton && root.mode === "notification") {
+                } else if (mouse.button === Qt.LeftButton && root.mode === "notification" && !Bridge.fullscreenActive) {
                     Bridge.activateCurrentNotification();
                 } else if (mouse.button === Qt.LeftButton && root.mode === "media_compact" && !Bridge.hoverExpand && Bridge.mediaCcClickMode === "double") {
                     mediaClickTimer.restart();

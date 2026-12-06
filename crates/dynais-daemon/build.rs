@@ -78,6 +78,7 @@ fn pkg_config_flags(pkgs: &[&str]) -> (Vec<String>, Vec<String>) {
 fn main() {
     println!("cargo:rerun-if-changed=cpp/bridge_shim.h");
     println!("cargo:rerun-if-changed=cpp/bridge_shim.cpp");
+    println!("cargo:rerun-if-changed=cpp/gamescope_input.cpp");
     println!("cargo:rerun-if-changed=qml/main.qml");
 
     let qt_pkgs = ["Qt6Core", "Qt6Gui", "Qt6Qml", "Qt6Quick", "Qt6DBus"];
@@ -110,7 +111,8 @@ fn main() {
         .flag_if_supported("-Wno-unused-parameter")
         .include(&out_dir)
         .include("cpp")
-        .file("cpp/bridge_shim.cpp");
+        .file("cpp/bridge_shim.cpp")
+        .file("cpp/gamescope_input.cpp");
 
     for f in &cflags {
         build.flag(f);

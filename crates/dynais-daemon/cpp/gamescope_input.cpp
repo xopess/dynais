@@ -1,0 +1,248 @@
+#include <QBuffer>
+#include <QByteArray>
+#include <QElapsedTimer>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonValue>
+#include <QImage>
+#include <QLibrary>
+#include <QPainter>
+#include <QPolygonF>
+#include <QRectF>
+#include <X11/Xatom.h>
+#include <X11/Xlib.h>
+#include <X11/extensions/Xfixes.h>
+#include <cstdio>
+#include <cerrno>
+#include <cstdint>
+#include <poll.h>
+#include <unistd.h>
+
+namespace {
+void send(const QJsonArray &message) {
+    const auto line = QJsonDocument(message).toJson(QJsonDocument::Compact);
+    std::fwrite(line.constData(), 1, line.size(), stdout);
+    std::fputc('\n', stdout);
+    std::fflush(stdout);
+}
+}
+
+// Kept in a separate process because an X11 connection or reply can hang.
+extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) {
+    QLibrary x11(QStringLiteral("libX11.so.6"));
+    if (!x11.load()) return 1;
+#define LOAD_X11(fn) const auto fn = reinterpret_cast<decltype(&::fn)>(x11.resolve(#fn)); if (!fn) return 1
+    LOAD_X11(XOpenDisplay);
+    LOAD_X11(XCloseDisplay);
+    LOAD_X11(XSetErrorHandler);
+    LOAD_X11(XGetWindowProperty);
+    LOAD_X11(XInternAtom);
+    LOAD_X11(XFree);
+    LOAD_X11(XQueryTree);
+    LOAD_X11(XGetWindowAttributes);
+    LOAD_X11(XQueryPointer);
+    LOAD_X11(XCreateSimpleWindow);
+    LOAD_X11(XStoreName);
+    LOAD_X11(XSelectInput);
+    LOAD_X11(XChangeProperty);
+    LOAD_X11(XMapWindow);
+    LOAD_X11(XUnmapWindow);
+    LOAD_X11(XFlush);
+    LOAD_X11(XPending);
+    LOAD_X11(XNextEvent);
+#undef LOAD_X11
+    // A window may disappear between QueryTree and GetProperty.
+    XSetErrorHandler([](Display *, XErrorEvent *) { return 0; });
+    Display *display = XOpenDisplay(name);
+    if (!display) return 1;
+    const auto root = DefaultRootWindow(display);
+    const auto property = [&](::Window window, Atom atom) {
+        if (atom == None) return 0UL;
+        Atom type = None;
+        int format = 0;
+        unsigned long count = 0, tail = 0;
+        unsigned char *value = nullptr;
+        const int status = XGetWindowProperty(display, window, atom, 0, 1, False, XA_CARDINAL,
+            &type, &format, &count, &tail, &value);
+        const auto result = status == Success && type == XA_CARDINAL && format == 32 && count && value
+            ? *reinterpret_cast<unsigned long *>(value) : 0UL;
+        if (value) XFree(value);
+        return result;
+    };
+    if (property(root, XInternAtom(display, "GAMESCOPE_PID", True)) != gamescopePid) {
+        XCloseDisplay(display);
+        return 1;
+    }
+    const Atom visible = XInternAtom(display, "GAMESCOPE_CURSOR_VISIBLE_FEEDBACK", False);
+    const Atom overlay = XInternAtom(display, "STEAM_OVERLAY", False);
+    const Atom input = XInternAtom(display, "STEAM_INPUT_FOCUS", False);
+    const Atom opacity = XInternAtom(display, "_NET_WM_WINDOW_OPACITY", False);
+    QLibrary fixes(QStringLiteral("libXfixes.so.3"));
+    const auto getCursor = reinterpret_cast<decltype(&::XFixesGetCursorImage)>(fixes.resolve("XFixesGetCursorImage"));
+    const auto queryFixes = reinterpret_cast<decltype(&::XFixesQueryExtension)>(fixes.resolve("XFixesQueryExtension"));
+    int fixesEvent = 0, fixesError = 0;
+    const bool hasCursorImage = getCursor && queryFixes && queryFixes(display, &fixesEvent, &fixesError);
+    const int screen = DefaultScreen(display);
+    const int width = DisplayWidth(display, screen);
+    const int height = DisplayHeight(display, screen);
+    const auto window = XCreateSimpleWindow(display, root, 0, 0, width, height, 0, 0, 0);
+    XStoreName(display, window, "DynaIS Gamescope input");
+    XSelectInput(display, window, ButtonPressMask | ButtonReleaseMask | PointerMotionMask | LeaveWindowMask);
+    const auto setProperty = [&](Atom atom, unsigned long value) {
+        XChangeProperty(display, window, atom, XA_CARDINAL, 32, PropModeReplace,
+            reinterpret_cast<unsigned char *>(&value), 1);
+    };
+    // The host draws the island. Gamescope only routes mouse events to this window.
+    setProperty(opacity, 0);
+    const auto overlayOwnsInput = [&]() {
+        ::Window reportedRoot, parent, *children = nullptr;
+        unsigned int count = 0;
+        if (!XQueryTree(display, root, &reportedRoot, &parent, &children, &count)) return true;
+        bool busy = false;
+        for (unsigned int i = 0; i < count && !busy; ++i) {
+            if (children[i] != window && property(children[i], overlay) != 0
+                && property(children[i], input) != 0) {
+                XWindowAttributes attributes;
+                busy = XGetWindowAttributes(display, children[i], &attributes)
+                    && attributes.map_state == IsViewable;
+            }
+        }
+        if (children) XFree(children);
+        return busy;
+    };
+    bool active = false;
+    QElapsedTimer clock;
+    clock.start();
+    qint64 lastHeartbeat = 0;
+    qint64 lastVisible = 0;
+    qint64 nextProbe = 0;
+    qint64 nextOverlayCheck = 0;
+    const auto cursorImage = [&](int &hotX, int &hotY) {
+        QImage image;
+        // Sample before moving focus. Gamescope hides the cursor during the handoff.
+        if (hasCursorImage) {
+            if (auto *cursor = getCursor(display)) {
+                if (cursor->pixels && cursor->width > 0 && cursor->width <= 256
+                    && cursor->height > 0 && cursor->height <= 256) {
+                    image = QImage(cursor->width, cursor->height, QImage::Format_ARGB32_Premultiplied);
+                    bool opaque = false;
+                    for (int y = 0; y < image.height(); ++y) {
+                        auto *row = reinterpret_cast<QRgb *>(image.scanLine(y));
+                        for (int x = 0; x < image.width(); ++x) {
+                            row[x] = QRgb(cursor->pixels[y * image.width() + x]);
+                            opaque |= qAlpha(row[x]) > 0;
+                        }
+                    }
+                    if (!opaque) image = QImage();
+                    hotX = cursor->xhot;
+                    hotY = cursor->yhot;
+                }
+                XFree(cursor);
+            }
+        }
+        if (image.isNull()) {
+            image = QImage(20, 25, QImage::Format_ARGB32_Premultiplied);
+            image.fill(Qt::transparent);
+            QPainter painter(&image);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setPen(QPen(Qt::black, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.setBrush(Qt::white);
+            painter.drawPolygon(QPolygonF{{1.5, 1.5}, {18.5, 16}, {11, 16}, {14, 22},
+                {10, 24}, {7, 17}, {1.5, 22}});
+            hotX = 1;
+            hotY = 1;
+        }
+        QByteArray png;
+        QBuffer buffer(&png);
+        buffer.open(QIODevice::WriteOnly);
+        image.save(&buffer, "PNG");
+        return QString::fromLatin1(png.toBase64());
+    };
+    const auto capture = [&](bool enabled, int x = 0, int y = 0) {
+        int hotX = 0, hotY = 0;
+        const auto image = enabled ? cursorImage(hotX, hotY) : QString();
+        active = enabled;
+        setProperty(overlay, enabled ? 1 : 0);
+        setProperty(input, enabled ? 2 : 0); // Gamescope mode 2 preserves game keyboard focus.
+        if (enabled) XMapWindow(display, window);
+        else XUnmapWindow(display, window);
+        XFlush(display);
+        lastVisible = clock.elapsed();
+        if (enabled) {
+            send(QJsonArray{QStringLiteral("capture"), double(x) / width, double(y) / height, hotX, hotY, image});
+        } else {
+            send(QJsonArray{QStringLiteral("captureEnded")});
+        }
+    };
+    QByteArray commands;
+    QRectF region;
+    struct pollfd fds[] = {{STDIN_FILENO, POLLIN, 0}, {ConnectionNumber(display), POLLIN, 0}};
+    for (;;) {
+        if (poll(fds, 2, 20) < 0 && errno != EINTR) break;
+        if (fds[0].revents & (POLLIN | POLLHUP)) {
+            char buffer[1024];
+            const auto size = read(STDIN_FILENO, buffer, sizeof(buffer));
+            if (size <= 0) break;
+            commands.append(buffer, size);
+            qsizetype newline;
+            while ((newline = commands.indexOf('\n')) >= 0) {
+                const auto values = QJsonDocument::fromJson(commands.left(newline)).array();
+                commands.remove(0, newline + 1);
+                region = QRectF();
+                if (values.size() == 4) {
+                    region = QRectF(values[0].toDouble() * width, values[1].toDouble() * height,
+                        values[2].toDouble() * width, values[3].toDouble() * height);
+                }
+            }
+            if (commands.size() > 1024) break;
+        }
+        while (XPending(display)) {
+            XEvent event;
+            XNextEvent(display, &event);
+            if (!active) continue;
+            if (event.type == MotionNotify) {
+                send(QJsonArray{QStringLiteral("move"), double(event.xmotion.x_root) / width,
+                    double(event.xmotion.y_root) / height, int(event.xmotion.state)});
+            } else if (event.type == ButtonPress || event.type == ButtonRelease) {
+                send(QJsonArray{event.type == ButtonPress ? QStringLiteral("press") : QStringLiteral("release"),
+                    double(event.xbutton.x_root) / width, double(event.xbutton.y_root) / height,
+                    int(event.xbutton.state), int(event.xbutton.button)});
+            }
+        }
+        const auto now = clock.elapsed();
+        if (now - lastHeartbeat >= 250) {
+            send(QJsonArray{QStringLiteral("heartbeat")});
+            lastHeartbeat = now;
+        }
+        if (region.isEmpty()) {
+            if (active) capture(false);
+            continue;
+        }
+        if (now < nextProbe) continue;
+        nextProbe = now + 20;
+        ::Window reportedRoot, child;
+        int x, y, localX, localY;
+        unsigned int mask;
+        if (!XQueryPointer(display, root, &reportedRoot, &child, &x, &y, &localX, &localY, &mask)) {
+            if (active) capture(false);
+            continue;
+        }
+        const bool inside = region.contains(x, y);
+        const bool buttonsHeld = mask & (Button1Mask | Button2Mask | Button3Mask);
+        const bool cursorVisible = property(root, visible) == 1;
+        if (cursorVisible) lastVisible = now;
+        if (active) {
+            // Gamescope hides its cursor briefly when changing mouse focus.
+            bool overlayBusy = false;
+            if (now >= nextOverlayCheck) {
+                nextOverlayCheck = now + 250;
+                overlayBusy = overlayOwnsInput();
+            }
+            if (overlayBusy || (!buttonsHeld && (!inside || now - lastVisible > 1250))) capture(false);
+        } else if (inside && cursorVisible && !buttonsHeld && !overlayOwnsInput()) {
+            capture(true, x, y);
+        }
+    }
+    XCloseDisplay(display);
+    return 0;
+}

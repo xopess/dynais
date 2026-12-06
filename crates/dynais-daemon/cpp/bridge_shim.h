@@ -5,7 +5,9 @@
 #include <QQuickWindow>
 #include <QRect>
 #include <QString>
+#include <QUrl>
 #include <QTimer>
+#include <QProcess>
 #include <QVariantList>
 #include <QVariantMap>
 #include <cstdint>
@@ -50,8 +52,14 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(bool wifiScanning READ wifiScanning NOTIFY wifiListChanged)
     Q_PROPERTY(bool btScanning READ btScanning NOTIFY btListChanged)
 
+    Q_PROPERTY(bool fullscreenActive READ fullscreenActive NOTIFY stateChanged)
     Q_PROPERTY(bool fullscreenHidden READ fullscreenHidden NOTIFY stateChanged)
     Q_PROPERTY(bool cursorPeek READ cursorPeek NOTIFY stateChanged)
+    Q_PROPERTY(bool gameCursorBlocked READ gameCursorBlocked NOTIFY stateChanged)
+    Q_PROPERTY(bool gamePointerGrabbed READ gamePointerGrabbed NOTIFY stateChanged)
+    Q_PROPERTY(QUrl gamescopeCursorImage READ gamescopeCursorImage NOTIFY gamescopeCursorChanged)
+    Q_PROPERTY(QPointF gamescopeCursorPosition READ gamescopeCursorPosition NOTIFY gamescopeCursorChanged)
+    Q_PROPERTY(bool gamescopeCursorVisible READ gamescopeCursorVisible NOTIFY gamescopeCursorChanged)
     Q_PROPERTY(bool desktopFocused READ desktopFocused NOTIFY stateChanged)
     Q_PROPERTY(bool desktopTypeSearch READ desktopTypeSearch NOTIFY configChanged)
     Q_PROPERTY(bool searchForced READ searchForced NOTIFY stateChanged)
@@ -235,8 +243,14 @@ public:
     bool wifiScanning() const { return boolProp("wifiScanning"); }
     bool btScanning() const { return boolProp("btScanning"); }
 
+    bool fullscreenActive() const { return boolProp("fullscreenActive"); }
     bool fullscreenHidden() const { return boolProp("fullscreenHidden"); }
     bool cursorPeek() const { return boolProp("cursorPeek"); }
+    bool gameCursorBlocked() const { return boolProp("gameCursorBlocked"); }
+    bool gamePointerGrabbed() const { return boolProp("gamePointerGrabbed"); }
+    QUrl gamescopeCursorImage() const { return m_gamescopeCursorImage; }
+    QPointF gamescopeCursorPosition() const;
+    bool gamescopeCursorVisible() const;
     bool desktopFocused() const { return boolProp("desktopFocused"); }
     bool desktopTypeSearch() const { return boolProp("desktopTypeSearch", true); }
     bool searchForced() const { return boolProp("searchForced"); }
@@ -380,6 +394,9 @@ public:
     Q_INVOKABLE void setInputRegion(int x, int y, int w, int h);
     Q_INVOKABLE void setFullscreen(bool isFs);
     Q_INVOKABLE void setFullscreenInfo(bool isFs, const QString &winClass);
+    void setKWinFullscreenInfo(bool isFs, const QString &winClass, const QString &window, int pid, bool inZone);
+    void setGnomeFullscreenInfo(bool isFs, const QString &winClass, const QString &window, int pid, bool inZone);
+    void setGnomeBridgeDisabled();
     Q_INVOKABLE void setCursorPeek(bool peek);
     Q_INVOKABLE void setDesktopFocused(bool focused);
     Q_INVOKABLE void requestWindowActivate();
@@ -483,6 +500,7 @@ signals:
     void btListChanged();
     void searchChanged();
     void fsCursorChanged();
+    void gamescopeCursorChanged();
     void taskListChanged();
     void notifHistoryChanged();
     void calendarChanged();
@@ -496,23 +514,40 @@ signals:
 
 private slots:
     void updateScreenRefreshRate();
+    void scheduleLayerSurfaceRecovery();
     void onKGlobalAccelPressed(const QString &componentUnique, const QString &actionUnique, qlonglong timestamp);
     void onKdeBrightnessChanged(int value);
 
 private:
     void callRust(const char *method, const QVariantList &args = QVariantList());
+    void syncGamescopeInput();
+    void stopGamescopeInput();
+    void onGamescopeInputMessage(const QJsonArray &message);
+    void releaseGamescopeMouse();
 
     void *m_rust = nullptr;
     QQuickWindow *m_window = nullptr;
     bool m_useLayerShell = true;
     bool m_hasInitialRefresh = false;
     bool m_reexposePending = false;
+    bool m_sawScreenLoss = false;
+    bool m_layerRecoverPending = false;
     double m_refreshRate = 60.0;
     int m_screenGeomX = 0;
     int m_screenGeomY = 0;
     int m_screenGeomW = 1920;
     int m_screenTopInset = 0;
     QRect m_maskedRect;
+    QRect m_islandInputRect;
+    QProcess *m_gamescopeInput = nullptr;
+    QTimer m_gamescopeInputWatchdog;
+    QStringList m_gamescopeInputTarget;
+    QByteArray m_gamescopeInputRequest;
+    Qt::MouseButtons m_gamescopeButtons = Qt::NoButton;
+    bool m_gamescopeMouseCaptured = false;
+    QUrl m_gamescopeCursorImage;
+    QPointF m_gamescopeMousePosition;
+    QPointF m_gamescopeCursorHotspot;
     QVariantMap m_props;
     QMap<int, QTimer *> m_timers;
 };
@@ -524,6 +559,13 @@ public:
 public slots:
     void setFullscreen(bool isFs) { m_bridge->setFullscreen(isFs); }
     void setFullscreenInfo(bool isFs, const QString &winClass) { m_bridge->setFullscreenInfo(isFs, winClass); }
+    void setKWinFullscreenInfo(bool isFs, const QString &winClass, const QString &window, int pid, bool inZone) {
+        m_bridge->setKWinFullscreenInfo(isFs, winClass, window, pid, inZone);
+    }
+    void setGnomeFullscreenInfo(bool isFs, const QString &winClass, const QString &window, int pid, bool inZone) {
+        m_bridge->setGnomeFullscreenInfo(isFs, winClass, window, pid, inZone);
+    }
+    void setGnomeBridgeDisabled() { m_bridge->setGnomeBridgeDisabled(); }
     void setCursorPeek(bool peek) { m_bridge->setCursorPeek(peek); }
     void setDesktopFocused(bool focused) { m_bridge->setDesktopFocused(focused); }
     void onDesktopSearchTyped(const QString &term) { m_bridge->onDesktopSearchTyped(term); }

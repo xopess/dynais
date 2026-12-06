@@ -32,6 +32,7 @@
 #include <QSurfaceFormat>
 #include <QThread>
 #include <QUrl>
+#include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -97,6 +98,8 @@ static double queryMutterPrimaryHz() {
 
 DynaisQtBridge::DynaisQtBridge(void *rustCtx, bool useLayerShell, QObject *parent)
     : QObject(parent), m_rust(rustCtx), m_useLayerShell(useLayerShell) {
+    m_gamescopeInputWatchdog.setSingleShot(true);
+    connect(&m_gamescopeInputWatchdog, &QTimer::timeout, this, &DynaisQtBridge::stopGamescopeInput);
     updateScreenRefreshRate();
     if (auto *app = qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
         connect(app, &QGuiApplication::primaryScreenChanged, this, [this](QScreen *scr) {
@@ -106,6 +109,27 @@ DynaisQtBridge::DynaisQtBridge(void *rustCtx, bool useLayerShell, QObject *paren
                 connect(scr, &QScreen::availableGeometryChanged, this, &DynaisQtBridge::updateScreenRefreshRate, Qt::UniqueConnection);
             }
             updateScreenRefreshRate();
+            if (m_useLayerShell && scr && !scr->name().isEmpty()
+                && (m_sawScreenLoss || (m_window && (!m_window->isVisible() || !m_window->isExposed())))) {
+                scheduleLayerSurfaceRecovery();
+            }
+        });
+        connect(app, &QGuiApplication::screenRemoved, this, [this](QScreen *removed) {
+            if (m_useLayerShell && (!m_window || m_window->screen() == removed || QGuiApplication::screens().size() <= 1)) {
+                m_sawScreenLoss = true;
+            }
+        });
+        connect(app, &QGuiApplication::screenAdded, this, [this](QScreen *scr) {
+            if (scr) {
+                connect(scr, &QScreen::refreshRateChanged, this, &DynaisQtBridge::updateScreenRefreshRate, Qt::UniqueConnection);
+                connect(scr, &QScreen::geometryChanged, this, &DynaisQtBridge::updateScreenRefreshRate, Qt::UniqueConnection);
+                connect(scr, &QScreen::availableGeometryChanged, this, &DynaisQtBridge::updateScreenRefreshRate, Qt::UniqueConnection);
+            }
+            updateScreenRefreshRate();
+            if (m_useLayerShell && scr && !scr->name().isEmpty()
+                && (m_sawScreenLoss || (m_window && (!m_window->isVisible() || !m_window->isExposed())))) {
+                scheduleLayerSurfaceRecovery();
+            }
         });
     }
     if (!m_useLayerShell) {
@@ -141,6 +165,51 @@ void DynaisQtBridge::attachWindow(QQuickWindow *win) {
         if (m_window && !m_window->isActive()) {
             callRust("onOutsideWindowClicked");
         }
+    });
+    if (m_useLayerShell) {
+        connect(m_window, &QWindow::visibleChanged, this, [this](bool vis) {
+            if (!vis && !m_layerRecoverPending) {
+                // KWin/compositor closed the zwlr_layer_surface_v1 (e.g. DPMS/suspend/output loss).
+                m_sawScreenLoss = true;
+                scheduleLayerSurfaceRecovery();
+            }
+        });
+    }
+}
+
+void DynaisQtBridge::scheduleLayerSurfaceRecovery() {
+    if (!m_useLayerShell || !m_window || m_layerRecoverPending) return;
+    m_layerRecoverPending = true;
+    QTimer::singleShot(200, m_window, [this]() {
+        if (!m_window) {
+            m_layerRecoverPending = false;
+            return;
+        }
+        QScreen *scr = QGuiApplication::primaryScreen();
+        if (!scr || scr->name().isEmpty()) {
+            // Still on placeholder screen while display is asleep: keep retrying every second
+            // so the island always comes back after DPMS/suspend, even if screenAdded was missed.
+            m_layerRecoverPending = false;
+            QTimer::singleShot(1000, this, [this]() { scheduleLayerSurfaceRecovery(); });
+            return;
+        }
+        m_sawScreenLoss = false;
+        const QRect prevMask = m_maskedRect;
+        m_window->setScreen(scr);
+        m_window->hide();
+        QTimer::singleShot(80, m_window, [this, prevMask, scr]() {
+            m_layerRecoverPending = false;
+            if (!m_window) return;
+            if (QGuiApplication::screens().contains(scr)) {
+                m_window->setScreen(scr);
+            }
+            m_window->show();
+            const QRect mask = m_maskedRect.isNull() ? prevMask : m_maskedRect;
+            if (!mask.isNull()) {
+                m_window->setMask(QRegion(mask, QRegion::Rectangle));
+            }
+            updateScreenRefreshRate();
+        });
     });
 }
 
@@ -194,6 +263,7 @@ void DynaisQtBridge::updateScreenRefreshRate() {
 }
 
 void DynaisQtBridge::applyPatch(uint32_t sigMask, int taskSwitchDir, const QByteArray &jsonBytes) {
+    const bool wasFullscreenHidden = fullscreenHidden() || gameCursorBlocked();
     if (!jsonBytes.isEmpty()) {
         QJsonParseError err;
         QJsonDocument doc = QJsonDocument::fromJson(jsonBytes, &err);
@@ -219,7 +289,14 @@ void DynaisQtBridge::applyPatch(uint32_t sigMask, int taskSwitchDir, const QByte
     if (sigMask & SIG_CALENDAR) emit calendarChanged();
     if (sigMask & SIG_AUDIO_DEVICES) emit audioDevicesChanged();
     if (sigMask & SIG_DISPLAY_LIST) emit displayListChanged();
-    if (sigMask & SIG_STATE) emit stateChanged();
+    if (sigMask & SIG_STATE) {
+        emit stateChanged();
+        syncGamescopeInput();
+        if (wasFullscreenHidden && !fullscreenHidden() && !gameCursorBlocked()
+            && m_window && (!m_window->isVisible() || !m_window->isExposed())) {
+            scheduleLayerSurfaceRecovery();
+        }
+    }
     if (sigMask & SIG_TASK_SWITCHED) emit taskSwitched(taskSwitchDir);
     if (sigMask & SIG_DND_GLOW) emit dndGlowTriggered();
     if (sigMask & SIG_OPEN_TAB) emit openTabRequested(strProp("requestedCcTab"));
@@ -253,23 +330,166 @@ void DynaisQtBridge::callRust(const char *method, const QVariantList &args) {
 }
 
 void DynaisQtBridge::setInputRegion(int x, int y, int w, int h) {
+    const bool cursorWasVisible = gamescopeCursorVisible();
+    m_islandInputRect = QRect(x, y, w, h);
+    if (gamescopeCursorVisible() != cursorWasVisible) emit gamescopeCursorChanged();
     if (!m_window) return;
-    // When w <= 0 or h <= 0 (hidden / fullscreen-hidden), commit an offscreen 1x1 mask (-100, -100)
-    // so Wayland & X11 give 100% 0-pixel click-through without resetting mask to full window!
-    QRect rect = (w <= 0 || h <= 0) ? QRect(-100, -100, 1, 1) : QRect(x, y, w, h);
-    if (rect == m_maskedRect) return;
-    m_maskedRect = rect;
-    m_window->setMask(QRegion(rect, QRegion::Rectangle));
+    // Qt interprets an empty mask as the entire window. An offscreen mask gives click-through.
+    const QRect rect = (m_useLayerShell && gamePointerGrabbed()) || m_islandInputRect.isEmpty()
+        ? QRect(-100, -100, 1, 1) : m_islandInputRect;
+    if (rect != m_maskedRect) {
+        m_maskedRect = rect;
+        m_window->setMask(QRegion(rect));
+    }
+    syncGamescopeInput();
+}
+
+void DynaisQtBridge::syncGamescopeInput() {
+    const auto target = m_props.value(QStringLiteral("gamePointerTarget")).toList();
+    QScreen *screen = m_window ? m_window->screen() : nullptr;
+    if (!fullscreenActive() || !gamePointerGrabbed() || target.size() != 2 || !screen) {
+        stopGamescopeInput();
+        return;
+    }
+    const QStringList args{QStringLiteral("--internal-gamescope-input"),
+        QStringLiteral(":%1").arg(target[0].toUInt()), target[1].toString()};
+    if (m_gamescopeInput && m_gamescopeInputTarget != args) stopGamescopeInput();
+    if (!m_gamescopeInput && gameCursorBlocked() && m_islandInputRect.isEmpty()) return;
+    if (!m_gamescopeInput) {
+        auto *process = new QProcess(this);
+        m_gamescopeInput = process;
+        m_gamescopeInputTarget = args;
+        process->setProgram(QCoreApplication::applicationFilePath());
+        process->setArguments(args);
+        connect(process, &QProcess::started, this, [this, process]() {
+            if (m_gamescopeInput == process) process->write(m_gamescopeInputRequest);
+        });
+        connect(process, &QProcess::readyReadStandardOutput, this, [this, process]() {
+            while (m_gamescopeInput == process && process->canReadLine()) {
+                m_gamescopeInputWatchdog.start(900);
+                onGamescopeInputMessage(QJsonDocument::fromJson(process->readLine()).array());
+            }
+        });
+        connect(process, &QProcess::finished, this, [this, process]() {
+            if (m_gamescopeInput == process) stopGamescopeInput();
+            process->deleteLater();
+        });
+        connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
+            if (m_gamescopeInput == process && error == QProcess::FailedToStart) stopGamescopeInput();
+        });
+        m_gamescopeInputWatchdog.start(900);
+        process->start();
+    }
+    const QSizeF size = screen->geometry().size();
+    if (size.isEmpty()) return;
+    const QRectF r = m_islandInputRect;
+    const double offset = (size.width() - m_window->width()) / 2.0;
+    const QJsonArray region = r.isEmpty() ? QJsonArray() : QJsonArray{
+        (offset + r.x()) / size.width(), r.y() / size.height(),
+        r.width() / size.width(), r.height() / size.height()};
+    const auto request = QJsonDocument(region).toJson(QJsonDocument::Compact) + '\n';
+    if (m_gamescopeInputRequest != request) {
+        m_gamescopeInputRequest = request;
+        if (m_gamescopeInput->state() == QProcess::Running) m_gamescopeInput->write(request);
+    }
+}
+
+void DynaisQtBridge::stopGamescopeInput() {
+    if (!m_gamescopeInput) return;
+    auto *process = m_gamescopeInput;
+    m_gamescopeInput = nullptr;
+    m_gamescopeInputWatchdog.stop();
+    m_gamescopeInputRequest.clear();
+    if (process->state() == QProcess::NotRunning) process->deleteLater();
+    else process->kill();
+    releaseGamescopeMouse();
+}
+
+void DynaisQtBridge::releaseGamescopeMouse() {
+    if (!m_gamescopeMouseCaptured) return;
+    m_gamescopeMouseCaptured = false;
+    m_gamescopeButtons = Qt::NoButton;
+    m_gamescopeCursorImage.clear();
+    emit gamescopeCursorChanged();
+    if (m_window) {
+        QEvent ungrab(QEvent::UngrabMouse);
+        QCoreApplication::sendEvent(m_window, &ungrab);
+        QEvent leave(QEvent::Leave);
+        QCoreApplication::sendEvent(m_window, &leave);
+    }
+    callRust("setGamescopePointerCaptured", {false});
+}
+
+QPointF DynaisQtBridge::gamescopeCursorPosition() const {
+    const qreal scale = m_window ? m_window->devicePixelRatio() : 1.0;
+    return m_gamescopeMousePosition - m_gamescopeCursorHotspot / scale;
+}
+
+bool DynaisQtBridge::gamescopeCursorVisible() const {
+    return m_gamescopeMouseCaptured && !m_gamescopeCursorImage.isEmpty()
+        && QRectF(m_islandInputRect).contains(m_gamescopeMousePosition);
+}
+
+void DynaisQtBridge::onGamescopeInputMessage(const QJsonArray &message) {
+    const auto kind = message.at(0).toString();
+    if (kind == QLatin1String("captureEnded")) {
+        releaseGamescopeMouse();
+        return;
+    }
+    if (message.size() < 4 || !m_window || !m_window->screen()) return;
+    const QRect screen = m_window->screen()->geometry();
+    const QPointF screenPos(message.at(1).toDouble() * screen.width(), message.at(2).toDouble() * screen.height());
+    const QPointF local(screenPos.x() - (screen.width() - m_window->width()) / 2.0, screenPos.y());
+    const QPointF global = screenPos + screen.topLeft();
+    if (kind == QLatin1String("capture")) {
+        m_gamescopeMouseCaptured = true;
+        m_gamescopeMousePosition = local;
+        m_gamescopeCursorHotspot = QPointF(message.at(3).toInt(), message.at(4).toInt());
+        m_gamescopeCursorImage = QUrl(QStringLiteral("data:image/png;base64,") + message.at(5).toString());
+        emit gamescopeCursorChanged();
+        callRust("setGamescopePointerCaptured", {true});
+        return;
+    }
+    if (!m_gamescopeMouseCaptured) return;
+    if (m_gamescopeMousePosition != local) {
+        m_gamescopeMousePosition = local;
+        emit gamescopeCursorChanged();
+    }
+    const int detail = message.at(4).toInt();
+    const bool press = kind == QLatin1String("press");
+    if (detail >= 4 && detail <= 7) {
+        if (press) {
+            const QPoint delta(detail == 6 ? -120 : detail == 7 ? 120 : 0,
+                detail == 4 ? 120 : detail == 5 ? -120 : 0);
+            QWheelEvent event(local, global, {}, delta, m_gamescopeButtons, Qt::NoModifier, Qt::NoScrollPhase, false);
+            QCoreApplication::sendEvent(m_window, &event);
+        }
+        return;
+    }
+    const Qt::MouseButton button = detail == 1 ? Qt::LeftButton : detail == 2 ? Qt::MiddleButton
+        : detail == 3 ? Qt::RightButton : Qt::NoButton;
+    const auto type = kind == QLatin1String("move") ? QEvent::MouseMove
+        : press ? QEvent::MouseButtonPress : QEvent::MouseButtonRelease;
+    if (button != Qt::NoButton) m_gamescopeButtons.setFlag(button, press);
+    QMouseEvent event(type, local, local, global, button, m_gamescopeButtons, Qt::NoModifier);
+    QCoreApplication::sendEvent(m_window, &event);
 }
 
 void DynaisQtBridge::setFullscreen(bool isFs) { callRust("setFullscreen", {isFs}); }
 void DynaisQtBridge::setFullscreenInfo(bool isFs, const QString &winClass) {
     callRust("setFullscreenInfo", {isFs, winClass});
 }
+void DynaisQtBridge::setKWinFullscreenInfo(bool isFs, const QString &winClass, const QString &window, int pid, bool inZone) {
+    callRust("setKWinFullscreenInfo", {isFs, winClass, window, pid, inZone});
+}
+void DynaisQtBridge::setGnomeFullscreenInfo(bool isFs, const QString &winClass, const QString &window, int pid, bool inZone) {
+    callRust("setGnomeFullscreenInfo", {isFs, winClass, window, pid, inZone});
+}
+void DynaisQtBridge::setGnomeBridgeDisabled() { callRust("setGnomeBridgeDisabled"); }
 void DynaisQtBridge::setCursorPeek(bool peek) { callRust("setCursorPeek", {peek}); }
 void DynaisQtBridge::setDesktopFocused(bool focused) { callRust("setDesktopFocused", {focused}); }
 void DynaisQtBridge::requestWindowActivate() {
-    if (m_window) {
+    if (m_window && !fullscreenActive()) {
         m_window->requestActivate();
     }
 }
@@ -1431,9 +1651,14 @@ bool qt_setup_kwin_watcher(const char *js_file_path_utf8) {
     QDBusConnection bus = QDBusConnection::sessionBus();
     if (!bus.isConnected()) return false;
 
-    bus.registerService(QStringLiteral("org.dynais.Daemon"));
-    auto *adapter = new KWinDBusAdapter(g_bridge);
-    bus.registerObject(QStringLiteral("/Dynais"), adapter, QDBusConnection::ExportAllSlots);
+    if (!bus.objectRegisteredAt(QStringLiteral("/Dynais"))) {
+        bus.registerService(QStringLiteral("org.dynais.Daemon"));
+        auto *adapter = new KWinDBusAdapter(g_bridge);
+        if (!bus.registerObject(QStringLiteral("/Dynais"), adapter, QDBusConnection::ExportAllSlots)) {
+            delete adapter;
+            return false;
+        }
+    }
 
     QDBusMessage chk = QDBusMessage::createMethodCall(
         QStringLiteral("org.kde.KWin"), QStringLiteral("/Scripting"),
@@ -1674,12 +1899,16 @@ int qt_run_daemon_app(
 
     if (qEnvironmentVariableIsSet("DYNAIS_SOFTWARE")) {
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+    } else {
+        // Keep the overlay on OpenGL across fullscreen/output changes. The
+        // Vulkan swapchain can crash in the driver when exposing the window.
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
     }
 
     QGuiApplication app(argc, argv);
     QPixmapCache::setCacheLimit(4096);
     app.setApplicationName(QStringLiteral("dynais"));
-    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "3.0.0"));
+    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "3.0.1"));
     app.setDesktopFileName(QStringLiteral("dev.dynais.Overlay"));
 
     DynaisQtBridge bridge(rust_ctx, use_layer_shell);

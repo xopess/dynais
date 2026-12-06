@@ -58,6 +58,7 @@ extern "C" {
         out_c1_buf: *mut c_char,
         out_c2_buf: *mut c_char,
     );
+    pub fn qt_run_gamescope_input(name: *const std::ffi::c_char, pid: u32) -> i32;
     pub fn qt_get_window_screen_geom(out_root_w: *mut f64, out_sw: *mut f64, out_sh: *mut f64);
     pub fn qt_post_synthetic_mouse(
         local_x: f64,

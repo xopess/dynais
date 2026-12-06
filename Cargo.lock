@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "dynais-core"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "flate2",
  "libc",
@@ -109,14 +109,14 @@ dependencies = [
 
 [[package]]
 name = "dynais-ctl"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "dynais-core",
 ]
 
 [[package]]
 name = "dynais-daemon"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "cc",
  "dynais-core",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "dynais-settings"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "cc",
  "dynais-core",

@@ -32,12 +32,17 @@ use dynais_core::math::{format_math_value, safe_eval_math};
 use dynais_core::security::{is_safe_public_http_url, sanitize_cache_filename};
 
 use crate::ffi::*;
-use crate::proc_monitor::{read_sys_metrics, TaskManagerSampler, X11PointerQuerier};
+use crate::proc_monitor::{
+    primary_x11_pointer, read_sys_metrics, CursorProbe, CursorSample, TaskManagerSampler,
+};
 
 pub const TIMER_COLLAPSE: i32 = 1;
 pub const TIMER_CC_LEAVE: i32 = 2;
 pub const TIMER_PERIODIC: i32 = 3;
 pub const TIMER_FS_CURSOR: i32 = 4;
+const FS_CURSOR_POLL_MS: i32 = 80;
+const FS_CURSOR_IDLE_POLL_MS: i32 = 400;
+const FS_PEEK_DWELL: Duration = Duration::from_millis(160);
 pub const TIMER_TM_DEBOUNCE: i32 = 5;
 pub const TIMER_TM_WARMUP: i32 = 6;
 pub const TIMER_TM_LIVE: i32 = 7;
@@ -1116,9 +1121,15 @@ pub struct DynaisState {
 
     pub fullscreen_active: bool,
     pub fullscreen_is_browser: bool,
-    pub pending_cursor_peek: bool,
-    pub x11_peek_hits: u8,
+    fullscreen_window: String,
+    gamescope_pid: Option<u32>,
+    gamescope_cursor_grabbed: bool,
+    gamescope_input_target: Option<(u32, u32)>,
+    gamescope_pointer_captured: bool,
+    cursor_zone_since: Option<Instant>,
+    fullscreen_cursor_probe: Option<CursorProbe>,
     pub kwin_cursor_active: bool,
+    gnome_cursor_active: bool,
     pub cursor_peek: bool,
     pub desktop_focused: bool,
     pub search_forced: bool,
@@ -1245,7 +1256,6 @@ pub struct DynaisEngine {
     pub state: Mutex<DynaisState>,
     pub tm_sampler: Mutex<TaskManagerSampler>,
     pub mpris_tx: Mutex<Option<std::sync::mpsc::SyncSender<bool>>>,
-    pub x11_querier: X11PointerQuerier,
     pub current_desktop: String,
 }
 
@@ -1301,9 +1311,15 @@ impl DynaisEngine {
             wifi_password_ssid: String::new(),
             fullscreen_active: false,
             fullscreen_is_browser: false,
-            pending_cursor_peek: false,
-            x11_peek_hits: 0,
+            fullscreen_window: String::new(),
+            gamescope_pid: None,
+            gamescope_cursor_grabbed: false,
+            gamescope_input_target: None,
+            gamescope_pointer_captured: false,
+            cursor_zone_since: None,
+            fullscreen_cursor_probe: None,
             kwin_cursor_active: false,
+            gnome_cursor_active: false,
             cursor_peek: false,
             desktop_focused: false,
             search_forced: false,
@@ -1421,7 +1437,6 @@ impl DynaisEngine {
             state: Mutex::new(st),
             tm_sampler: Mutex::new(TaskManagerSampler::default()),
             mpris_tx: Mutex::new(None),
-            x11_querier: X11PointerQuerier::new(),
             current_desktop: env::var("XDG_CURRENT_DESKTOP")
                 .unwrap_or_default()
                 .to_lowercase(),
@@ -1680,10 +1695,15 @@ impl DynaisEngine {
                 self.poll_fs_cursor();
             }
             TIMER_OTHER_DE_FS => {
+                if self.state.lock().unwrap().gnome_cursor_active {
+                    return;
+                }
                 let eng = Arc::clone(self);
                 thread::spawn(move || {
-                    let (is_fs, is_browser) = eng.detect_other_de_fullscreen();
-                    eng.set_fullscreen_info(is_fs, if is_browser { "firefox" } else { "" });
+                    let (is_fs, class, pid) = eng.detect_other_de_fullscreen();
+                    if !eng.state.lock().unwrap().gnome_cursor_active {
+                        eng.update_fullscreen_window(is_fs, &class, "", pid, None);
+                    }
                 });
             }
             _ => {}
@@ -1709,7 +1729,27 @@ impl DynaisEngine {
         match method {
             "setFullscreen" => self.set_fullscreen_info(b0(), ""),
             "setFullscreenInfo" => self.set_fullscreen_info(b0(), &s1()),
+            "setKWinFullscreenInfo" | "setGnomeFullscreenInfo" => {
+                if method == "setGnomeFullscreenInfo" {
+                    self.state.lock().unwrap().gnome_cursor_active = true;
+                }
+                self.update_fullscreen_window(
+                    b0(),
+                    &s1(),
+                    &s2(),
+                    args.get(3).and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok()).unwrap_or(0),
+                    args.get(4).and_then(Value::as_bool),
+                );
+            }
+            "setGnomeBridgeDisabled" => {
+                self.state.lock().unwrap().gnome_cursor_active = false;
+                self.set_fullscreen_info(false, "");
+            }
             "setCursorPeek" => self.set_cursor_peek(b0()),
+            "setGamescopePointerCaptured" => {
+                let mut st = self.state.lock().unwrap();
+                st.gamescope_pointer_captured = b0() && st.gamescope_input_target.is_some();
+            }
             "setDesktopFocused" => self.set_desktop_focused(b0()),
             "onDesktopSearchTyped" => self.on_desktop_search_typed(&s0()),
             "onGlobalHotkey" => self.on_global_hotkey(&s0()),
@@ -2253,7 +2293,16 @@ impl DynaisEngine {
             let mut st = self.state.lock().unwrap();
             let prev_sup = st.cfg.desktop_type_search && st.cfg.suppress_de_search;
             let next_sup = new_cfg.desktop_type_search && new_cfg.suppress_de_search;
+            let was_fs_hidden = st.is_effectively_fs_hidden();
             st.cfg = new_cfg;
+            let fs_hidden = st.is_effectively_fs_hidden();
+            if fs_hidden != was_fs_hidden {
+                st.cursor_peek = false;
+                if !st.compositor_cursor_active() {
+                    st.cursor_zone_since = None;
+                }
+                st.update_fullscreen_cursor_timer();
+            }
             st.tr = new_tr;
             st.shortcuts_raw = new_sc;
             st.rebuild_shortcuts_val();
@@ -3002,199 +3051,124 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
 
     // --- Fullscreen, Browser Fullscreen & Hidden-Cursor Game Protection ---
     pub fn is_fullscreen_cursor_hidden(&self) -> bool {
-        let fs_hidden = self.state.lock().unwrap().is_effectively_fs_hidden();
-        if !fs_hidden {
-            return false;
-        }
-        !self.x11_querier.is_cursor_visible()
+        let st = self.state.lock().unwrap();
+        st.needs_fullscreen_cursor() && !st.fs_cursor_visible
     }
 
     pub fn set_fullscreen_info(&self, is_fs: bool, win_class: &str) {
+        self.update_fullscreen_window(is_fs, win_class, "", 0, None);
+    }
+
+    fn update_fullscreen_window(
+        &self,
+        is_fs: bool,
+        win_class: &str,
+        window: &str,
+        pid: u32,
+        in_zone: Option<bool>,
+    ) {
         let is_browser = is_fs && is_browser_window_class(win_class);
-        let (changed, eff_hidden, kwin_active) = {
+        let gamescope_pid =
+            (is_fs && win_class.to_ascii_lowercase().contains("gamescope")).then_some(pid);
+        let (changed, collapse) = {
             let mut st = self.state.lock().unwrap();
-            if st.fullscreen_active == is_fs && st.fullscreen_is_browser == is_browser {
-                return;
-            }
-            st.fullscreen_active = is_fs;
-            st.fullscreen_is_browser = is_browser;
-            st.pending_cursor_peek = false;
-            st.x11_peek_hits = 0;
-            st.fs_cursor_visible = false;
-            let eff = st.is_effectively_fs_hidden();
-            if !eff {
-                stop_qt_timer(TIMER_FS_CURSOR);
+            let changed = st.fullscreen_active != is_fs
+                || st.fullscreen_is_browser != is_browser
+                || st.fullscreen_window != window
+                || st.gamescope_pid != gamescope_pid;
+            if changed {
+                st.fullscreen_active = is_fs;
+                st.fullscreen_is_browser = is_browser;
+                st.fullscreen_window = window.to_string();
+                st.gamescope_pid = gamescope_pid;
+                st.gamescope_cursor_grabbed = false;
+                st.gamescope_input_target = None;
+                st.gamescope_pointer_captured = false;
+                st.fullscreen_cursor_probe = None;
+                st.cursor_zone_since = None;
                 st.cursor_peek = false;
-            } else if !st.kwin_cursor_active {
-                arm_qt_timer(TIMER_FS_CURSOR, 180, false);
-            } else {
-                stop_qt_timer(TIMER_FS_CURSOR);
-                st.cursor_peek = false;
+                // In Gamescope, wait for positive confirmation before accepting pointer input.
+                st.fs_cursor_visible = gamescope_pid.is_none();
+                st.update_fullscreen_cursor_timer();
             }
-            (true, eff, st.kwin_cursor_active)
+            (changed, changed && st.is_effectively_fs_hidden() && st.mode == "control_center")
         };
-        let _ = kwin_active;
+        if let Some(in_zone) = in_zone {
+            self.set_cursor_peek(in_zone);
+        }
+        if collapse {
+            self.on_collapse_timeout();
+        }
         if changed {
-            let was_cc = self.state.lock().unwrap().mode == "control_center";
-            if eff_hidden && was_cc {
-                self.on_collapse_timeout();
-            }
             self.emit_groups(SIG_STATE | SIG_FS_CURSOR, 0);
         }
     }
 
-    pub fn set_cursor_peek(&self, peek: bool) {
-        if !peek {
-            let changed = {
-                let mut st = self.state.lock().unwrap();
-                st.pending_cursor_peek = false;
-                st.fs_cursor_visible = false;
-                if st.cursor_peek {
-                    st.cursor_peek = false;
-                    true
-                } else {
-                    false
-                }
-            };
-            stop_qt_timer(TIMER_FS_CURSOR);
-            if changed {
-                self.emit_groups(SIG_STATE | SIG_FS_CURSOR, 0);
-                self.set_hovered(false);
-            }
-            return;
-        }
-
-        // Never open Dynamic Island when cursor is hidden/locked in a fullscreen game (e.g. CS2)!
-        {
-            let st = self.state.lock().unwrap();
-            if !st.is_effectively_fs_hidden() {
+    pub fn set_cursor_peek(&self, in_zone: bool) {
+        let clear_peek = {
+            let mut st = self.state.lock().unwrap();
+            let in_zone = in_zone && st.fullscreen_active;
+            if !st.compositor_cursor_active()
+                || st.gamescope_cursor_grabbed
+                || in_zone == st.cursor_zone_since.is_some()
+            {
                 return;
             }
-        }
-        if !self.x11_querier.is_cursor_visible() {
-            return;
-        }
-
-        // Require a 160ms dwell at the top edge so 1-frame camera flicks / pointer warps never trigger peek
-        let need_arm = {
-            let mut st = self.state.lock().unwrap();
-            if st.cursor_peek || st.pending_cursor_peek {
-                false
-            } else {
-                st.pending_cursor_peek = true;
-                true
-            }
+            st.cursor_zone_since = in_zone.then(Instant::now);
+            st.update_fullscreen_cursor_timer();
+            !in_zone && std::mem::take(&mut st.cursor_peek)
         };
-        if need_arm {
-            arm_qt_timer(TIMER_FS_CURSOR, 160, true);
+        if clear_peek {
+            self.emit_groups(SIG_STATE, 0);
+            self.set_hovered(false);
         }
     }
 
     fn poll_fs_cursor(&self) {
-        let (eff_hidden, kwin_active, pending_peek, cur_peek) = {
-            let st = self.state.lock().unwrap();
-            (
-                st.is_effectively_fs_hidden(),
-                st.kwin_cursor_active,
-                st.pending_cursor_peek,
-                st.cursor_peek,
-            )
-        };
-        if !eff_hidden {
-            stop_qt_timer(TIMER_FS_CURSOR);
-            return;
-        }
-
-        // KWin path: 160ms dwell verification + continuous XFixes cursor-visibility verification
-        if kwin_active {
-            if !self.x11_querier.is_cursor_visible() {
-                let was_peek = {
-                    let mut st = self.state.lock().unwrap();
-                    st.pending_cursor_peek = false;
-                    let wp = st.cursor_peek;
-                    st.cursor_peek = false;
-                    wp
-                };
-                stop_qt_timer(TIMER_FS_CURSOR);
-                if was_peek {
-                    let not_cc = self.state.lock().unwrap().mode != "control_center";
-                    if not_cc {
-                        self.on_collapse_timeout();
-                    } else {
-                        self.emit_groups(SIG_STATE, 0);
-                        self.set_hovered(false);
-                    }
-                }
+        let change = {
+            let mut st = self.state.lock().unwrap();
+            if !st.needs_fullscreen_cursor() {
+                st.update_fullscreen_cursor_timer();
                 return;
             }
-            if pending_peek {
-                {
-                    let mut st = self.state.lock().unwrap();
-                    st.pending_cursor_peek = false;
-                    st.cursor_peek = true;
+            let sample = if let Some(probe) = &mut st.fullscreen_cursor_probe {
+                let sample = probe.poll();
+                if sample.is_some() {
+                    st.fullscreen_cursor_probe = None;
                 }
-                // Keep polling every 250ms while peeking so if CS2 closes ESC menu & hides cursor, island hides immediately!
-                arm_qt_timer(TIMER_FS_CURSOR, 250, false);
-                self.emit_groups(SIG_STATE, 0);
-                self.set_hovered(true);
-            }
-            return;
-        }
-
-        // Non-KWin X11 / XWayland fullscreen path: check cursor visibility + top-edge dwell
-        if !self.x11_querier.is_cursor_visible() {
-            let changed = {
-                let mut st = self.state.lock().unwrap();
-                st.x11_peek_hits = 0;
-                if st.cursor_peek {
-                    st.cursor_peek = false;
-                    true
-                } else {
-                    false
-                }
-            };
-            if changed {
-                let not_cc = self.state.lock().unwrap().mode != "control_center";
-                if not_cc {
-                    self.on_collapse_timeout();
-                } else {
-                    self.emit_groups(SIG_STATE, 0);
-                    self.set_hovered(false);
-                }
-            }
-            return;
-        }
-
-        let disps = self.x11_querier.query_all_displays(0);
-        let Some(&(_, rx, ry, w, _h, _mask)) = disps.first() else {
-            return;
-        };
-        let cx = (w as f64) / 2.0;
-        let hit_w = if cur_peek { 185.0 } else { 120.0 };
-        let hit_h = if cur_peek { 88 } else { 8 };
-        let in_zone = ry >= 0 && ry <= hit_h && ((rx as f64) - cx).abs() <= hit_w;
-
-        let next_peek = {
-            let mut st = self.state.lock().unwrap();
-            if in_zone {
-                st.x11_peek_hits = st.x11_peek_hits.saturating_add(1);
-                if st.x11_peek_hits >= 2 {
-                    st.cursor_peek = true;
-                }
+                sample
             } else {
-                st.x11_peek_hits = 0;
-                st.cursor_peek = false;
-            }
-            st.cursor_peek
+                st.fullscreen_cursor_probe =
+                    CursorProbe::start(st.gamescope_pid, !st.compositor_cursor_active());
+                st.fullscreen_cursor_probe.is_none().then(CursorSample::default)
+            };
+            sample.map(|sample| {
+                let mut window_width = 0.0;
+                let mut screen_width = 0.0;
+                let mut screen_height = 0.0;
+                if sample.gamescope_grabbed == Some(true) && sample.position.is_some() {
+                    unsafe {
+                        qt_get_window_screen_geom(&mut window_width, &mut screen_width, &mut screen_height);
+                    }
+                }
+                st.apply_fullscreen_cursor_sample(sample, (screen_width, screen_height))
+            })
         };
-        if next_peek != cur_peek {
-            self.emit_groups(SIG_STATE, 0);
-            self.set_hovered(next_peek);
+        let Some((visibility_changed, peek_changed, peek, collapse)) = change else {
+            return;
+        };
+        if visibility_changed || peek_changed {
+            self.emit_groups(SIG_STATE | SIG_FS_CURSOR, 0);
+        }
+        if collapse {
+            self.on_collapse_timeout();
+        } else if peek_changed {
+            self.set_hovered(peek);
         }
     }
 
-    fn detect_other_de_fullscreen(&self) -> (bool, bool) {
-        if self.current_desktop.contains("hyprland") {
+    fn detect_other_de_fullscreen(&self) -> (bool, String, u32) {
+        if self.current_desktop.contains("hyprland") || env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
             if let Some(hyprctl) = which_bin("hyprctl") {
                 if let Ok(out) = Command::new(hyprctl)
                     .args(["activewindow", "-j"])
@@ -3209,11 +3183,12 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                             v.get("class").and_then(|x| x.as_str()).unwrap_or(""),
                             v.get("initialClass").and_then(|x| x.as_str()).unwrap_or("")
                         );
-                        return (fs, fs && is_browser_window_class(&cls));
+                        let pid = v.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        return (fs, cls, pid);
                     }
                 }
             }
-        } else if self.current_desktop.contains("sway") {
+        } else if self.current_desktop.contains("sway") || env::var_os("SWAYSOCK").is_some() {
             if let Some(swaymsg) = which_bin("swaymsg") {
                 if let Ok(out) = Command::new(swaymsg)
                     .args(["-t", "get_tree"])
@@ -3221,21 +3196,22 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                     .output()
                 {
                     if let Ok(root) = serde_json::from_slice::<Value>(&out.stdout) {
-                        fn find_focused(node: &Value) -> Option<(bool, String)> {
-                            if node.get("focused").and_then(|v| v.as_bool()).unwrap_or(false) {
-                                let fs = node.get("fullscreen_mode").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+                        fn find_focused(node: &Value, parent_fullscreen: bool) -> Option<(bool, String, u32)> {
+                            let fs = parent_fullscreen || node.get("fullscreen_mode").and_then(Value::as_i64).unwrap_or(0) != 0;
+                            if node.get("focused").and_then(Value::as_bool).unwrap_or(false) {
                                 let app_id = node.get("app_id").and_then(|v| v.as_str()).unwrap_or("");
                                 let wcls = node
                                     .get("window_properties")
                                     .and_then(|p| p.get("class"))
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("");
-                                return Some((fs, format!("{} {}", app_id, wcls)));
+                                let pid = node.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+                                return Some((fs, format!("{} {}", app_id, wcls), pid));
                             }
                             for key in ["nodes", "floating_nodes"] {
                                 if let Some(arr) = node.get(key).and_then(|v| v.as_array()) {
                                     for ch in arr {
-                                        if let Some(res) = find_focused(ch) {
+                                        if let Some(res) = find_focused(ch, fs) {
                                             return Some(res);
                                         }
                                     }
@@ -3243,13 +3219,36 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                             }
                             None
                         }
-                        if let Some((fs, cls)) = find_focused(&root) {
-                            return (fs, fs && is_browser_window_class(&cls));
+                        if let Some(window) = find_focused(&root, false) {
+                            return window;
                         }
                     }
                 }
             }
-        } else if env::var_os("DISPLAY").is_some() {
+        }
+        if env::var_os("NIRI_SOCKET").is_some() {
+            if let Some(niri) = which_bin("niri") {
+                let query = |command: &str| {
+                    let out = Command::new(&niri).args(["msg", "--json", command]).output().ok()?;
+                    serde_json::from_slice::<Value>(&out.stdout).ok()
+                };
+                if let Some(window) = query("focused-window") {
+                    let class = window.get("app_id").and_then(Value::as_str).unwrap_or("");
+                    let pid = window.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+                    // Niri exposes the fullscreen tile extent through IPC.
+                    let fullscreen = class.to_ascii_lowercase().contains("gamescope")
+                        && window.pointer("/layout/tile_size").and_then(Value::as_array).is_some_and(|tile| {
+                            let output = query("focused-output").unwrap_or_default();
+                            [("/logical/width", 0), ("/logical/height", 1)].iter().all(|(dimension, index)| {
+                                output.pointer(dimension).and_then(Value::as_f64).zip(tile.get(*index).and_then(Value::as_f64))
+                                    .is_some_and(|(size, tile)| size > 0.0 && (size - tile).abs() <= 2.0)
+                            })
+                        });
+                    return (fullscreen, class.to_string(), pid);
+                }
+            }
+        }
+        if env::var_os("DISPLAY").is_some() {
             if let Some(xprop) = which_bin("xprop") {
                 if let Ok(r_out) = Command::new(&xprop)
                     .args(["-root", "_NET_ACTIVE_WINDOW"])
@@ -3264,20 +3263,29 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                             .collect();
                         if !wid.is_empty() && wid != "0x0" {
                             if let Ok(w_out) = Command::new(&xprop)
-                                .args(["-id", &wid, "_NET_WM_STATE", "WM_CLASS"])
+                                .args(["-id", &wid, "_NET_WM_STATE", "WM_CLASS", "_NET_WM_PID"])
                                 .stderr(Stdio::null())
                                 .output()
                             {
                                 let out_s = String::from_utf8_lossy(&w_out.stdout);
                                 let fs = out_s.contains("_NET_WM_STATE_FULLSCREEN");
-                                return (fs, fs && is_browser_window_class(&out_s));
+                                let mut class = "";
+                                let mut pid = 0;
+                                for line in out_s.lines() {
+                                    if line.starts_with("WM_CLASS(") {
+                                        class = line.split_once('=').map_or("", |(_, value)| value.trim());
+                                    } else if line.starts_with("_NET_WM_PID(") {
+                                        pid = line.split_once('=').and_then(|(_, value)| value.trim().parse().ok()).unwrap_or(0);
+                                    }
+                                }
+                                return (fs, class.to_string(), pid);
                             }
                         }
                     }
                 }
             }
         }
-        (false, false)
+        (false, String::new(), 0)
     }
 
     // --- MPRIS Media Polling & Controls ---
@@ -5617,22 +5625,22 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             stop_qt_timer(TIMER_X11_OUTSIDE);
             return;
         }
-        let displays = self.x11_querier.query_all_displays(0);
-        let Some((_dn, rx, ry, sw, _sh, mask)) = displays.first() else {
+        let Some(pointer) = primary_x11_pointer() else {
             return;
         };
+        let (rx, ry, sw, mask) = (pointer.x, pointer.y, pointer.width, pointer.buttons);
         let btn_pressed = (mask & 0x700) != 0;
         let was_pressed = {
             let mut st = self.state.lock().unwrap();
             let prev = (st.prev_outside_btn_mask & 0x700) != 0;
-            st.prev_outside_btn_mask = *mask;
+            st.prev_outside_btn_mask = mask;
             prev
         };
         if btn_pressed && !was_pressed {
             let half_w = (210.0 * scale).ceil() as i32;
             let max_h = (470.0 * scale).ceil() as i32;
             let cx = sw / 2;
-            let outside = (*rx < cx - half_w) || (*rx > cx + half_w) || (*ry > max_h);
+            let outside = rx < cx - half_w || rx > cx + half_w || ry > max_h;
             if outside {
                 self.on_outside_window_clicked();
             }
@@ -5723,6 +5731,84 @@ impl DynaisState {
             return false;
         }
         true
+    }
+
+    fn compositor_cursor_active(&self) -> bool {
+        self.kwin_cursor_active || self.gnome_cursor_active
+    }
+
+    fn needs_fullscreen_cursor(&self) -> bool {
+        self.gamescope_pid.is_some() || self.is_effectively_fs_hidden()
+    }
+
+    fn update_fullscreen_cursor_timer(&mut self) {
+        if self.needs_fullscreen_cursor() {
+            let interval = if self.compositor_cursor_active()
+                && self.gamescope_pid.is_none()
+                && self.cursor_zone_since.is_none()
+            {
+                FS_CURSOR_IDLE_POLL_MS
+            } else {
+                FS_CURSOR_POLL_MS
+            };
+            arm_qt_timer(TIMER_FS_CURSOR, interval, false);
+        } else {
+            self.fullscreen_cursor_probe = None;
+            stop_qt_timer(TIMER_FS_CURSOR);
+        }
+    }
+
+    fn apply_fullscreen_cursor_sample(
+        &mut self,
+        sample: CursorSample,
+        screen_size: (f64, f64),
+    ) -> (bool, bool, bool, bool) {
+        let grabbed = sample.gamescope_grabbed.unwrap_or(self.gamescope_cursor_grabbed);
+        let grab_changed = grabbed != self.gamescope_cursor_grabbed;
+        self.gamescope_cursor_grabbed = grabbed;
+        if grab_changed {
+            self.cursor_zone_since = None;
+        }
+        let target = sample.gamescope_display.zip(sample.gamescope_owner);
+        let target_changed = target.is_some() && target != self.gamescope_input_target;
+        if target_changed || !grabbed {
+            self.gamescope_input_target = target;
+            self.gamescope_pointer_captured = false;
+        }
+        let captured = self.gamescope_pointer_captured && grabbed;
+        let visible = captured || sample.visible.unwrap_or(self.gamescope_pid.is_none());
+        let visibility_changed = self.fs_cursor_visible != visible;
+        self.fs_cursor_visible = visible;
+        if !captured && (grabbed || !self.compositor_cursor_active()) {
+            let in_zone = sample.position.is_some_and(|pointer| {
+                let (half_width, height) = if self.cursor_peek { (185.0, 88.0) } else { (120.0, 40.0) };
+                let (x, y) = if grabbed {
+                    let (screen_width, screen_height) = screen_size;
+                    if screen_width <= 0.0 || screen_height <= 0.0 {
+                        return false;
+                    }
+                    (
+                        (f64::from(pointer.x) / f64::from(pointer.width) - 0.5) * screen_width,
+                        f64::from(pointer.y) / f64::from(pointer.height) * screen_height,
+                    )
+                } else {
+                    (f64::from(pointer.x - pointer.width / 2), f64::from(pointer.y))
+                };
+                (0.0..=height).contains(&y) && x.abs() <= half_width
+            });
+            if in_zone && visible {
+                self.cursor_zone_since.get_or_insert_with(Instant::now);
+            } else {
+                self.cursor_zone_since = None;
+            }
+        }
+        let peek = self.is_effectively_fs_hidden()
+            && visible
+            && (captured || self.cursor_zone_since.is_some_and(|since| since.elapsed() >= FS_PEEK_DWELL));
+        let peek_changed = self.cursor_peek != peek;
+        self.cursor_peek = peek;
+        let collapse = !visible && peek_changed && self.mode != "control_center";
+        (visibility_changed || grab_changed || target_changed, peek_changed, peek, collapse)
     }
 
     fn resting_mode(&self) -> String {
@@ -5996,11 +6082,18 @@ impl DynaisState {
         if mask & SIG_STATE != 0 {
             m.insert("mode".into(), json!(self.mode));
             m.insert("ccSubMenu".into(), json!(self.cc_sub_menu));
+            m.insert("fullscreenActive".into(), json!(self.fullscreen_active));
             m.insert(
                 "fullscreenHidden".into(),
                 json!(self.is_effectively_fs_hidden()),
             );
             m.insert("cursorPeek".into(), json!(self.cursor_peek));
+            m.insert("gamePointerGrabbed".into(), json!(self.gamescope_cursor_grabbed));
+            m.insert("gamePointerTarget".into(), json!(self.gamescope_input_target));
+            m.insert(
+                "gameCursorBlocked".into(),
+                json!(self.gamescope_pid.is_some() && !self.fs_cursor_visible),
+            );
             m.insert("desktopFocused".into(), json!(self.desktop_focused));
             m.insert("searchForced".into(), json!(self.search_forced));
             m.insert("requestedCcTab".into(), json!(self.requested_cc_tab));
@@ -6362,7 +6455,7 @@ fn save_notif_history(hist: &[Value]) {
 }
 
 const KWIN_WATCHER_JS: &str = r#"
-var isCurrentFs = false;
+var fullscreenWindow = null;
 var lastKwinPeek = false;
 var lastDesktopFocused = false;
 var suppressDeSearch = {{SUPPRESS_DE_SEARCH}};
@@ -6381,6 +6474,32 @@ function isDynaisWindow(w) {
     return rc === "dynais" || rn === "dynais" || rc.indexOf("dev.dynais") !== -1;
 }
 
+function cursorInPeekZone(w) {
+    var screen = w && (w.output || workspace.activeScreen);
+    if (!screen) return false;
+    var sg = screen.geometry;
+    var p = workspace.cursorPos;
+    var cx = sg.x + sg.width / 2;
+    var hitW = lastKwinPeek ? 185 : 120;
+    var hitH = lastKwinPeek ? 88 : 40;
+    return p.y >= sg.y && p.y <= sg.y + hitH && Math.abs(p.x - cx) <= hitW;
+}
+
+function updateCursorPeek() {
+    var inZone = cursorInPeekZone(fullscreenWindow);
+    if (inZone === lastKwinPeek) return;
+    lastKwinPeek = inZone;
+    callDBus("org.dynais.Daemon", "/Dynais", "", "setCursorPeek", inZone);
+}
+
+function reportFullscreen(w, winClass) {
+    if (w !== fullscreenWindow) lastKwinPeek = false;
+    fullscreenWindow = w;
+    lastKwinPeek = cursorInPeekZone(w);
+    callDBus("org.dynais.Daemon", "/Dynais", "", "setKWinFullscreenInfo",
+        Boolean(w), winClass, w ? String(w.internalId) : "", w ? (w.pid || 0) : 0, lastKwinPeek);
+}
+
 function evaluateWindow(w) {
     if (isDynaisWindow(w)) {
         return;
@@ -6395,84 +6514,71 @@ function evaluateWindow(w) {
         callDBus("org.dynais.Daemon", "/Dynais", "", "setDesktopFocused", isDesktop);
     }
     if (!w || w.desktopWindow || w.dock || w.specialWindow || w.popupWindow || workspace.showingDesktop) {
-        isCurrentFs = false;
-        if (lastKwinPeek) {
-            lastKwinPeek = false;
-            callDBus("org.dynais.Daemon", "/Dynais", "", "setCursorPeek", false);
-        }
-        callDBus("org.dynais.Daemon", "/Dynais", "", "setFullscreenInfo", false, "");
+        reportFullscreen(null, "");
         return;
     }
     var fs = Boolean(w.fullScreen);
-    var sg = workspace.activeScreen ? workspace.activeScreen.geometry : {x: 0, y: 0, width: 1920, height: 1080};
+    var screen = w.output || workspace.activeScreen;
     var rcl = String(w.resourceClass || "").toLowerCase();
     var rnm = String(w.resourceName || "").toLowerCase();
     if (rcl === "plasmashell" || rcl === "org.kde.plasmashell") {
         fs = false;
-    } else if (!fs && w.normalWindow !== false && w.noBorder && w.frameGeometry) {
+    } else if (!fs && screen && w.normalWindow !== false && w.noBorder && w.frameGeometry) {
+        var sg = screen.geometry;
         var fg = w.frameGeometry;
-        if (Math.abs(fg.width - sg.width) <= 2 && Math.abs(fg.height - sg.height) <= 2) {
-            fs = true;
+        var isFullGeom = Math.abs(fg.x - sg.x) <= 2 && Math.abs(fg.y - sg.y) <= 2
+            && Math.abs(fg.width - sg.width) <= 2 && Math.abs(fg.height - sg.height) <= 2;
+        if (isFullGeom) {
+            var isGameWin = (rcl.indexOf("gamescope") !== -1 || rcl.indexOf("steam_app_") !== -1 || rnm.indexOf("gamescope") !== -1);
+            var coversPanel = false;
+            try {
+                var maxArea = workspace.clientArea(KWin.MaximizeArea, w);
+                if (maxArea && maxArea.height > 0 && fg.height > maxArea.height + 4) {
+                    coversPanel = true;
+                }
+            } catch (e) {}
+            if (isGameWin || coversPanel) {
+                fs = true;
+            }
         }
     }
-    isCurrentFs = fs;
-    if (!fs && lastKwinPeek) {
-        lastKwinPeek = false;
-        callDBus("org.dynais.Daemon", "/Dynais", "", "setCursorPeek", false);
-    }
-    callDBus("org.dynais.Daemon", "/Dynais", "", "setFullscreenInfo", fs, rcl + " " + rnm);
+    reportFullscreen(fs ? w : null, rcl + " " + rnm);
 }
 
 if (workspace.cursorPosChanged) {
-    workspace.cursorPosChanged.connect(function() {
-        if (!isCurrentFs) {
-            if (lastKwinPeek) {
-                lastKwinPeek = false;
-                callDBus("org.dynais.Daemon", "/Dynais", "", "setCursorPeek", false);
-            }
-            return;
-        }
-        var sg = workspace.activeScreen ? workspace.activeScreen.geometry : {x: 0, y: 0, width: 1920, height: 1080};
-        var p = workspace.cursorPos;
-        var cx = sg.x + sg.width / 2;
-        var hitW = lastKwinPeek ? 185 : 120;
-        var hitH = lastKwinPeek ? 88 : 8;
-        var peek = (p.y >= sg.y && p.y <= sg.y + hitH) && (Math.abs(p.x - cx) <= hitW);
-        if (peek !== lastKwinPeek) {
-            lastKwinPeek = peek;
-            callDBus("org.dynais.Daemon", "/Dynais", "", "setCursorPeek", peek);
-        }
-    });
+    workspace.cursorPosChanged.connect(updateCursorPeek);
 }
 
 function hookWindow(w) {
     if (!w) return;
-    if (!w._dynaisHooked) {
-        w._dynaisHooked = true;
-        try {
-            w.fullScreenChanged.connect(function() {
-                if (workspace.activeWindow === w) evaluateWindow(w);
-            });
-        } catch (e) {}
-        try {
-            w.frameGeometryChanged.connect(function() {
-                if (workspace.activeWindow === w) evaluateWindow(w);
-            });
-        } catch (e) {}
+    function updateActiveWindow() {
+        if (workspace.activeWindow === w) evaluateWindow(w);
     }
-    evaluateWindow(w);
+    if (w.fullScreenChanged) w.fullScreenChanged.connect(updateActiveWindow);
+    if (w.frameGeometryChanged) w.frameGeometryChanged.connect(updateActiveWindow);
+    if (w.outputChanged) w.outputChanged.connect(updateActiveWindow);
 }
 
 workspace.windowActivated.connect(function(w) {
-    hookWindow(w);
+    evaluateWindow(w);
     if (!isDynaisWindow(w)) {
         callDBus("org.dynais.Daemon", "/Dynais", "", "onOutsideWindowClicked");
     }
 });
+if (workspace.windowRemoved) {
+    workspace.windowRemoved.connect(function(w) {
+        if (w === fullscreenWindow) {
+            var active = workspace.activeWindow;
+            evaluateWindow(active === w || isDynaisWindow(active) ? null : active);
+        }
+    });
+}
 if (workspace.windowAdded) {
     workspace.windowAdded.connect(function(w) {
         if (suppressDeSearch && isKRunnerWindow(w)) {
             try { w.closeWindow(); } catch (e) {}
+        } else {
+            hookWindow(w);
         }
     });
 }
@@ -6490,7 +6596,95 @@ try {
         hookWindow(wins[i]);
     }
 } catch (e) {}
-if (workspace.activeWindow) {
-    hookWindow(workspace.activeWindow);
-}
+evaluateWindow(workspace.activeWindow);
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kwin_peek_recovers_when_the_cursor_reappears_in_place() {
+        let engine = DynaisEngine::new();
+        {
+            let mut st = engine.state.lock().unwrap();
+            st.cfg.hide_in_fullscreen = true;
+            st.kwin_cursor_active = true;
+        }
+        let is_peeking = || engine.state.lock().unwrap().cursor_peek;
+        let sample = |visible| {
+            let mut st = engine.state.lock().unwrap();
+            st.apply_fullscreen_cursor_sample(CursorSample {
+                visible,
+                ..CursorSample::default()
+            }, (1920.0, 1200.0));
+        };
+        engine.update_fullscreen_window(true, "gamescope", "game", 1, Some(true));
+        assert!(engine.is_fullscreen_cursor_hidden());
+        sample(Some(true));
+        assert!(!is_peeking());
+        engine.state.lock().unwrap().cursor_zone_since = Some(Instant::now() - FS_PEEK_DWELL);
+        sample(None);
+        assert!(!is_peeking());
+        sample(Some(true));
+        assert!(is_peeking());
+        sample(Some(false));
+        assert!(!is_peeking());
+        sample(Some(true));
+        assert!(is_peeking());
+
+        engine.update_fullscreen_window(false, "", "", 0, Some(false));
+        let st = engine.state.lock().unwrap();
+        assert!(st.fullscreen_cursor_probe.is_none());
+        assert!(!st.is_effectively_fs_hidden());
+        assert!(!st.cursor_peek);
+        assert_eq!(st.gamescope_pid, None);
+    }
+
+    #[test]
+    fn gamescope_grab_uses_the_visible_nested_cursor_instead_of_kwin_position() {
+        use crate::proc_monitor::X11PointerPosition;
+
+        let engine = DynaisEngine::new();
+        {
+            let mut st = engine.state.lock().unwrap();
+            st.cfg.hide_in_fullscreen = true;
+            st.kwin_cursor_active = true;
+        }
+        engine.update_fullscreen_window(true, "gamescope", "game", 9, Some(false));
+        let mut st = engine.state.lock().unwrap();
+        let sample = |visible, x| CursorSample {
+            visible: Some(visible),
+            gamescope_grabbed: Some(true),
+            gamescope_display: Some(3),
+            gamescope_owner: Some(9),
+            position: Some(X11PointerPosition {
+                x,
+                y: 17,
+                width: 1600,
+                height: 1200,
+                buttons: 0,
+            }),
+        };
+        let screen_size = (1920.0, 1200.0);
+        st.apply_fullscreen_cursor_sample(sample(false, 800), screen_size);
+        assert!(st.gamescope_cursor_grabbed);
+        assert!(st.cursor_zone_since.is_none());
+        assert!(!st.cursor_peek);
+        st.apply_fullscreen_cursor_sample(sample(true, 800), screen_size);
+        assert!(!st.cursor_peek);
+        st.cursor_zone_since = Some(Instant::now() - FS_PEEK_DWELL);
+        st.apply_fullscreen_cursor_sample(sample(true, 800), screen_size);
+        assert!(st.cursor_peek);
+        assert_eq!(st.gamescope_input_target, Some((3, 9)));
+        st.gamescope_pointer_captured = true;
+        st.apply_fullscreen_cursor_sample(sample(false, 800), screen_size);
+        assert!(st.cursor_peek);
+        assert!(st.fs_cursor_visible);
+        st.gamescope_pointer_captured = false;
+        st.apply_fullscreen_cursor_sample(sample(true, 1200), screen_size);
+        assert!(!st.cursor_peek);
+        assert!(st.cursor_zone_since.is_none());
+    }
+
+}

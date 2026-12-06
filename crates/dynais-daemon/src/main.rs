@@ -23,6 +23,7 @@ use dynais_core::APP_VERSION;
 
 use crate::engine::{get_system_volume, DynaisEngine};
 use crate::ffi::{qt_kde_register_notif_watcher, qt_run_daemon_app};
+use crate::proc_monitor::{sample_cursor, CURSOR_PROBE_ARG};
 
 const QML_SOURCE: &str = include_str!("../qml/main.qml");
 
@@ -53,7 +54,7 @@ pub fn build_qml_for_environment(use_layer_shell: bool) -> String {
     fallback = out_lines.join("\n") + "\n";
     fallback = fallback.replace(
         "flags: Qt.FramelessWindowHint",
-        "x: Bridge.screenGeomX + Math.round((Bridge.screenGeomW - width) / 2)\n    y: Bridge.screenGeomY + Bridge.screenTopInset\n    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.BypassWindowManagerHint",
+        "x: Bridge.screenGeomX + Math.round((Bridge.screenGeomW - width) / 2)\n    y: Bridge.screenGeomY + Bridge.screenTopInset\n    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.BypassWindowManagerHint | (Bridge.fullscreenActive ? Qt.WindowDoesNotAcceptFocus : 0) | (Bridge.gamePointerGrabbed ? Qt.WindowTransparentForInput : 0)",
     );
     fallback
 }
@@ -107,21 +108,16 @@ extern "C" fn on_qt_app_ready(rust_ctx: *mut c_void) {
         start_desktop_krunner_watcher(Arc::clone(eng));
     }
     if eng.current_desktop.contains("gnome") {
-        let want_gnome_bridge = eng.state.lock().unwrap().cfg.desktop_type_search;
-        if want_gnome_bridge {
-            thread::spawn(|| {
-                install_and_enable_gnome_bridge();
-            });
-        }
+        thread::spawn(install_and_enable_gnome_bridge);
     }
 }
 
 fn install_and_enable_gnome_bridge() {
-    let Some(home) = env::var_os("HOME") else {
-        return;
-    };
-    let ext_dir = Path::new(&home)
-        .join(".local/share/gnome-shell/extensions/dynais-bridge@dynais.dev");
+    let data_dir = env::var_os("XDG_DATA_HOME")
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dynais_core::config::home_dir().join(".local/share"));
+    let ext_dir = data_dir.join("gnome-shell/extensions/dynais-bridge@dynais.dev");
     if fs::create_dir_all(&ext_dir).is_err() {
         return;
     }
@@ -130,7 +126,7 @@ fn install_and_enable_gnome_bridge() {
   "name": "DynaIS GNOME Bridge",
   "description": "Desktop type-to-search and fullscreen bridge for DynaIS",
   "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
-  "version": 1
+  "version": 2
 }
 "#;
     let ext_js = r#"import Clutter from 'gi://Clutter';
@@ -142,7 +138,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 export default class DynaisBridgeExtension extends Extension {
     enable() {
         this._keyId = global.stage.connect('key-press-event', (_actor, event) => {
-            if (Main.overview.visible || Main.modalCount > 0)
+            if (!this._desktopSearch || Main.overview.visible || Main.modalCount > 0)
                 return Clutter.EVENT_PROPAGATE;
             if (global.display.focus_window !== null)
                 return Clutter.EVENT_PROPAGATE;
@@ -157,29 +153,73 @@ export default class DynaisBridgeExtension extends Extension {
             return Clutter.EVENT_STOP;
         });
 
-        this._focusId = global.display.connect('notify::focus-window', () => {
+        this._config = Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'dynais', 'config.toml']));
+        this._refreshDesktopSearch();
+        this._configMonitor = this._config.get_parent().monitor_directory(Gio.FileMonitorFlags.NONE, null);
+        this._configMonitor.connect('changed', (_monitor, file) => {
+            if (file.equal(this._config)) this._refreshDesktopSearch();
+        });
+        this._sampleCount = 0;
+        this._lastFullscreen = '';
+        this._lastDesktop = null;
+        this._inZone = false;
+        this._focusTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             this._syncFocusState();
+            return GLib.SOURCE_CONTINUE;
         });
         this._syncFocusState();
     }
 
     disable() {
-        if (this._keyId) {
-            global.stage.disconnect(this._keyId);
-            this._keyId = 0;
-        }
-        if (this._focusId) {
-            global.display.disconnect(this._focusId);
-            this._focusId = 0;
+        if (this._keyId) global.stage.disconnect(this._keyId);
+        if (this._focusTimer) GLib.Source.remove(this._focusTimer);
+        this._configMonitor?.cancel();
+        this._keyId = 0;
+        this._focusTimer = 0;
+        this._configMonitor = null;
+        this._callDynais('setGnomeBridgeDisabled', new GLib.Variant('()', []));
+    }
+
+    _refreshDesktopSearch() {
+        try {
+            const [, bytes] = this._config.load_contents(null);
+            const text = new TextDecoder().decode(bytes);
+            const setting = text.match(/^desktop_type_search\s*=\s*(true|false)\b/m);
+            this._desktopSearch = setting?.[1] !== 'false';
+        } catch (_) {
+            this._desktopSearch = true;
         }
     }
 
     _syncFocusState() {
         const win = global.display.focus_window;
-        this._callDynais('setDesktopFocused', new GLib.Variant('(b)', [win === null]));
-        const isFs = win ? Boolean(win.is_fullscreen && win.is_fullscreen()) : false;
-        const wmClass = win && win.get_wm_class ? (win.get_wm_class() || '') : '';
-        this._callDynais('setFullscreenInfo', new GLib.Variant('(bs)', [isFs, wmClass]));
+        const wmClass = win ? `${win.get_wm_class() ?? ''} ${win.get_gtk_application_id() ?? ''}` : '';
+        if (wmClass.toLowerCase().includes('dynais')) return;
+        const heartbeat = (++this._sampleCount % 10) === 0;
+        const desktop = win === null;
+        if (desktop !== this._lastDesktop || heartbeat) {
+            this._lastDesktop = desktop;
+            this._callDynais('setDesktopFocused', new GLib.Variant('(b)', [desktop]));
+        }
+        const monitor = win && win.get_monitor() >= 0 ? global.display.get_monitor_geometry(win.get_monitor()) : null;
+        let isFs = win?.is_fullscreen() ?? false;
+        if (!isFs && monitor && wmClass.toLowerCase().includes('gamescope')) {
+            const frame = win.get_frame_rect();
+            isFs = ['x', 'y', 'width', 'height'].every(key => Math.abs(frame[key] - monitor[key]) <= 2);
+        }
+        let inZone = false;
+        if (isFs && monitor) {
+            const [x, y] = global.get_pointer();
+            inZone = y >= monitor.y && y <= monitor.y + (this._inZone ? 88 : 40)
+                && Math.abs(x - monitor.x - monitor.width / 2) <= (this._inZone ? 185 : 120);
+        }
+        this._inZone = inZone;
+        const state = [isFs, wmClass, isFs ? String(win.get_stable_sequence()) : '', isFs ? win.get_pid() : 0, inZone];
+        const key = JSON.stringify(state);
+        if (key !== this._lastFullscreen || heartbeat) {
+            this._lastFullscreen = key;
+            this._callDynais('setGnomeFullscreenInfo', new GLib.Variant('(bssib)', state));
+        }
     }
 
     _callDynais(method, params) {
@@ -874,6 +914,22 @@ fn acquire_single_instance_lock() -> Option<fs::File> {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "--internal-gamescope-input") {
+        let display = args.get(2).and_then(|arg| CString::new(arg.as_str()).ok());
+        let pid = args.get(3).and_then(|arg| arg.parse::<u32>().ok());
+        let code = match (display, pid) {
+            (Some(display), Some(pid)) => unsafe { crate::ffi::qt_run_gamescope_input(display.as_ptr(), pid) },
+            _ => 1,
+        };
+        std::process::exit(code);
+    }
+    if args.get(1).is_some_and(|arg| arg == CURSOR_PROBE_ARG) {
+        let pid = args.get(2).and_then(|arg| arg.parse().ok());
+        let include_position = args.get(3).is_some_and(|arg| arg == "position");
+        let sample = sample_cursor(pid, include_position);
+        println!("{}", json!(sample));
+        return;
+    }
     if args.iter().any(|a| a == "--version" || a == "-v") {
         println!("dynais v{} (Rust Wayland/X11 Engine)", APP_VERSION);
         return;
