@@ -2,18 +2,22 @@ use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::env;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 use tar::Archive;
 
-use crate::config::{bin_dir, create_quick_backup, DynaisConfig, Shortcut};
+use crate::config::{bin_dir, create_quick_backup, home_dir, DynaisConfig, Shortcut};
+use crate::desktop::which_bin;
 use crate::security::{is_trusted_github_https_url, is_valid_repo_slug};
 use crate::{APP_VERSION, DEFAULT_GITHUB_REPO};
+
+const BINARIES: [&str; 3] = ["dynais", "dynais-settings", "dynais-ctl"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseAsset {
@@ -222,18 +226,98 @@ fn safe_extract_tar_gz(tar_bytes: &[u8], dest_dir: &Path) -> Result<(), String> 
 }
 
 fn find_file_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
-    let rd = fs::read_dir(dir).ok()?;
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_file() && p.file_name().and_then(|s| s.to_str()) == Some(name) {
-            return Some(p);
-        } else if p.is_dir() {
-            if let Some(found) = find_file_recursive(&p, name) {
-                return Some(found);
-            }
+    let mut pending = VecDeque::from([dir.to_path_buf()]);
+    while let Some(dir) = pending.pop_front() {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if let Ok(entries) = fs::read_dir(dir) {
+            pending.extend(entries.flatten().map(|entry| entry.path()).filter(|p| p.is_dir()));
         }
     }
     None
+}
+
+fn cargo_diagnostic(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<_> = stderr.lines().filter(|line| !line.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return output.status.to_string();
+    }
+    let tail = &lines[lines.len().saturating_sub(6)..];
+    let mut diagnostic = String::new();
+    if let Some(line) = lines.iter().find(|line| line.trim_start().starts_with("error")) {
+        if !tail.contains(line) {
+            diagnostic.extend(line.chars().take(240));
+            diagnostic.push('\n');
+        }
+    }
+    for line in tail {
+        diagnostic.extend(line.chars().take(240));
+        diagnostic.push('\n');
+    }
+    diagnostic.trim_end().to_string()
+}
+
+fn cargo_for_workspace(proj_dir: &Path) -> Result<Command, String> {
+    let path = env::var_os("PATH").unwrap_or_default();
+    let cargo_home = env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".cargo"));
+    let working_dir = env::current_dir().map_err(|e| e.to_string())?;
+    let mut dirs: Vec<_> = env::split_paths(&path).map(|dir| working_dir.join(dir)).collect();
+    for dir in [working_dir.join(cargo_home).join("bin"), PathBuf::from("/usr/bin")] {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    let mut first_failure = None;
+    for dir in &dirs {
+        let Some(cargo) = dir.join("cargo").to_str().and_then(which_bin) else {
+            continue;
+        };
+        let tool_path = env::join_paths(std::iter::once(dir).chain(dirs.iter()))
+            .map_err(|e| e.to_string())?;
+        let mut probe = Command::new(&cargo);
+        probe.args(["--version"]).current_dir(proj_dir).env("PATH", &tool_path);
+        let failure = match probe.output() {
+            Ok(output) if output.status.success() => {
+                let mut command = Command::new(cargo);
+                command.current_dir(proj_dir).env("PATH", tool_path);
+                return Ok(command);
+            }
+            Ok(output) => cargo_diagnostic(&output),
+            Err(e) => e.to_string(),
+        };
+        first_failure.get_or_insert_with(|| format!("{}\n{}", cargo.display(), failure));
+    }
+
+    match first_failure {
+        Some(failure) => Err(format!("No working Cargo toolchain found.\n{}", failure)),
+        None => Err("Cargo was not found. Install Cargo and Rust to update from source.".to_string()),
+    }
+}
+
+fn build_release(stage_dir: &Path) -> Result<[PathBuf; 3], String> {
+    let stage_dir = stage_dir.canonicalize().map_err(|e| e.to_string())?;
+    let manifest = find_file_recursive(&stage_dir, "Cargo.toml")
+        .ok_or_else(|| "Release archive lacks a Cargo.toml or a complete set of binaries".to_string())?;
+    let proj_dir = manifest.parent().ok_or_else(|| "Invalid release source directory".to_string())?;
+    let target_dir = stage_dir.join("target");
+    let output = cargo_for_workspace(proj_dir)?
+        .args(["build", "--release", "--workspace", "--locked", "--target-dir"])
+        .arg(&target_dir)
+        .output()
+        .map_err(|e| format!("Could not start the Cargo build: {}", e))?;
+    if !output.status.success() {
+        return Err(format!("Cargo build failed.\n{}", cargo_diagnostic(&output)));
+    }
+
+    let [daemon, settings, ctl] = BINARIES.map(|name| {
+        find_file_recursive(&target_dir, name).ok_or_else(|| format!("Cargo did not produce {}", name))
+    });
+    Ok([daemon?, settings?, ctl?])
 }
 
 pub fn install_github_update(
@@ -270,10 +354,9 @@ pub fn install_github_update(
     fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
 
     let result = (|| -> Result<(), String> {
-        let direct_bins = ["dynais", "dynais-settings", "dynais-ctl"];
-        let mut found_direct = false;
-        for bname in direct_bins {
-            if let Some(&url) = asset_map.get(bname) {
+        if BINARIES.iter().all(|name| asset_map.contains_key(name)) {
+            for bname in BINARIES {
+                let url = asset_map[bname];
                 let data = github_https_get(url, 25, 45 * 1024 * 1024)?;
                 if let Some(expected) = sha_map.get(bname) {
                     if &sha256_hex(&data) != expected {
@@ -281,11 +364,8 @@ pub fn install_github_update(
                     }
                 }
                 fs::write(stage_dir.join(bname), &data).map_err(|e| e.to_string())?;
-                found_direct = true;
             }
-        }
-
-        if !found_direct {
+        } else {
             let mut tar_name = "";
             let mut tar_url = "";
             for a in &release_info.assets {
@@ -312,35 +392,13 @@ pub fn install_github_update(
             safe_extract_tar_gz(&tar_bytes, &stage_dir)?;
         }
 
-        // If archive contains Cargo.toml and no prebuilt binaries, build with cargo --release
-        let has_prebuilt = find_file_recursive(&stage_dir, "dynais").is_some();
-        if !has_prebuilt {
-            if let Some(cargo_toml) = find_file_recursive(&stage_dir, "Cargo.toml") {
-                if let Some(proj_dir) = cargo_toml.parent() {
-                    let st = Command::new("cargo")
-                        .args(["build", "--release"])
-                        .current_dir(proj_dir)
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .map_err(|e| e.to_string())?;
-                    if !st.success() {
-                        return Err("Failed to build Rust binaries from release source".to_string());
-                    }
-                }
-            }
-        }
-
-        let bdir = bin_dir();
-        let mut installed_any = false;
-        for bname in direct_bins {
-            if let Some(src_p) = find_file_recursive(&stage_dir, bname) {
-                atomic_install_file(&src_p, &bdir.join(bname), 0o755)?;
-                installed_any = true;
-            }
-        }
-        if !installed_any {
-            return Err("Release archive did not contain dynais binaries".to_string());
+        let binaries = match BINARIES.map(|name| find_file_recursive(&stage_dir, name)) {
+            [Some(daemon), Some(settings), Some(ctl)] => [daemon, settings, ctl],
+            _ => build_release(&stage_dir)?,
+        };
+        let install_dir = bin_dir();
+        for (name, source) in BINARIES.into_iter().zip(binaries) {
+            atomic_install_file(&source, &install_dir.join(name), 0o755)?;
         }
         Ok(())
     })();
