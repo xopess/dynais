@@ -79,6 +79,24 @@ mod tests {
     }
 
     #[test]
+    fn test_legacy_media_effects_are_migrated() {
+        for (stored, expected) in [
+            ("prism", "aurora"),
+            ("ripple", "orbit"),
+            ("pulse", "spectrum"),
+            ("wave", "wave"),
+            ("none", "none"),
+        ] {
+            assert_eq!(config::normalize_media_effect(stored), Some(expected));
+            let backup_config = serde_json::json!({"media_effect": stored});
+            assert_eq!(
+                config::validate_and_sanitize_config(&backup_config).media_effect,
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn test_backup_export_and_import_validation() {
         let tmp = std::env::temp_dir().join(format!("dynais_rust_test_bkp_{}.json", std::process::id()));
         let mut cfg = config::DynaisConfig::default();
