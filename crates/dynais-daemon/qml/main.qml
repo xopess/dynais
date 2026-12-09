@@ -20,6 +20,8 @@ Window {
             : (root.mode === "control_center" ? LayerShell.Window.KeyboardInteractivityOnDemand : LayerShell.Window.KeyboardInteractivityNone))
     LayerShell.Window.scope: "dock"
 
+    readonly property color accentCol: Bridge.accentColor
+    readonly property bool effectsVisible: !root.fsMasked && !root.gameCursorBlocked && root.mode !== "hidden"
     property real s: Bridge.scaleFactor
     property string mode: Bridge.mode
     property string subMenu: Bridge.ccSubMenu
@@ -46,6 +48,12 @@ Window {
     property bool btSettingsOpen: false
     property bool ccEditMode: false
     property bool wheelPagingActive: false
+    property string calendarTimeDraft: ""
+    property string calendarTitleDraft: ""
+    property bool animateTabSwitch: false
+    function enableTabSwitchAnimation() {
+        animateTabSwitch = mode === "control_center";
+    }
     property int ccPage: tabIndexOf(Bridge.defaultCcTab)
     property int ctxTaskIdx: -1
     property var ctxTaskData: ({})
@@ -116,6 +124,9 @@ Window {
     property string activeClockFont: (Bridge.clockFontUrl !== "" && customClockFontLoader.item && customClockFontLoader.item.status === FontLoader.Ready)
         ? customClockFontLoader.item.name
         : Bridge.clockFontFamily
+
+    // Use the same thumbnail cache entry in the expanded player and control center.
+    readonly property size coverThumbnailSize: Qt.size(96, 96)
 
     function tabIndexOf(tabId) {
         var arr = Bridge.ccTabOrder || ["calendar", "tasks", "controls", "apps", "notifications"];
@@ -293,8 +304,11 @@ Window {
         }
     }
 
+    property bool pendingCcFocus: false
     function focusCcSearch() {
-        if (ccSearchTop && ccSearchTop.input) ccSearchTop.input.forceActiveFocus();
+        if (root.mode !== "control_center" || Bridge.fullscreenActive || root.gameCursorBlocked) return;
+        pendingCcFocus = !ccMainCol.item;
+        if (ccMainCol.item) ccMainCol.item.searchInput.forceActiveFocus();
     }
 
     function extractWheelDelta(event) {
@@ -320,6 +334,7 @@ Window {
     }
 
     function switchPageByWheelDelta(delta) {
+        if (root.ccEditMode) return;
         var now = Date.now();
         if ((delta > 0 && root.ccWheelAccum < 0) || (delta < 0 && root.ccWheelAccum > 0)) {
             root.ccWheelAccum = 0;
@@ -439,364 +454,401 @@ Window {
         }
     }
 
-    // Animated Album-Art Background Effect Component (Studio-grade GPU & Canvas visuals synchronized to monitor refresh rate)
+    // Both player surfaces and their controls follow the same animated palette.
+    onEffectsVisibleChanged: {
+        if (!effectsVisible) {
+            if (paletteTween1.running) paletteTween1.complete();
+            if (paletteTween2.running) paletteTween2.complete();
+        }
+    }
+    property color mediaColor1: Bridge.coverColor1
+    property color mediaColor2: Bridge.coverColor2
+    Behavior on mediaColor1 {
+        enabled: root.effectsVisible && !Bridge.reduceMotion
+        ColorAnimation { id: paletteTween1; duration: 700; easing.type: Easing.InOutCubic }
+    }
+    Behavior on mediaColor2 {
+        enabled: root.effectsVisible && !Bridge.reduceMotion
+        ColorAnimation { id: paletteTween2; duration: 700; easing.type: Easing.InOutCubic }
+    }
+
     component MediaBgEffect: Item {
         id: mfx
-        property string effectKind: Bridge.mediaEffect
-        property color col1: Bridge.coverColor1
-        property color col2: Bridge.coverColor2
+        readonly property string effectKind: Bridge.mediaEffect
+        readonly property color col1: root.mediaColor1
+        readonly property color col2: root.mediaColor2
         property real cornerRadius: height * 0.5
-        property bool activeAnim: Bridge.isPlaying && visible && effectKind !== "none" && !Bridge.reduceMotion
+        readonly property bool playing: Bridge.isPlaying && effectKind !== "none"
+        readonly property bool activeAnim: root.effectsVisible && playing && visible && !Bridge.reduceMotion
 
         anchors.fill: parent
-        opacity: Bridge.isPlaying && effectKind !== "none" ? 1.0 : 0.0
-        Behavior on opacity { NumberAnimation { duration: 250 } }
+        opacity: playing ? 1 : 0
+        Behavior on opacity {
+            enabled: !Bridge.reduceMotion
+            NumberAnimation { duration: 250 }
+        }
 
         function repaintActive() {
-            if (prismCanvas.visible) prismCanvas.requestPaint();
-            if (rippleCanvas.visible) rippleCanvas.requestPaint();
-            if (starCanvas.visible) starCanvas.requestPaint();
-            if (pulseCanvas.visible) pulseCanvas.requestPaint();
+            if (artCanvas.visible) artCanvas.requestPaint();
             if (waveCanvas.visible) waveCanvas.requestPaint();
-            if (bokehCanvas.visible) bokehCanvas.requestPaint();
-            if (neonCanvas.visible) neonCanvas.requestPaint();
         }
         onCol1Changed: repaintActive()
         onCol2Changed: repaintActive()
+        onCornerRadiusChanged: repaintActive()
 
-        // 1A. PRISM: Multi-layer Liquid Glass Mesh + Sweeping Anamorphic Refraction Beam
         Canvas {
-            id: prismCanvas
+            id: artCanvas
             width: visible ? parent.width : 0
             height: visible ? parent.height : 0
-            visible: mfx.visible && mfx.effectKind === "prism"
-            property real phase: 0.0
-            FrameAnimation {
-                running: mfx.activeAnim && mfx.effectKind === "prism"
-                onTriggered: {
-                    prismCanvas.phase = (prismCanvas.phase + 0.333 * Math.min(0.05, Math.max(0.002, frameTime))) % (Math.PI * 200);
-                    prismCanvas.requestPaint();
+            visible: root.effectsVisible && mfx.opacity > 0 && mfx.effectKind !== "wave" && mfx.effectKind !== "none"
+            property real time: 0
+            readonly property real tau: Math.PI * 2
+            readonly property color primary: lift(mfx.col1)
+            readonly property color secondary: lift(mfx.col2)
+            readonly property color frost: "#eaf3ff"
+            // Unit-height brushes follow each ray's transform. Only palette changes
+            // require rebuilding the color stops.
+            property var brushes: ({})
+            onPrimaryChanged: brushes = ({})
+            onSecondaryChanged: brushes = ({})
+            onAvailableChanged: brushes = ({})
+
+            function verticalBrush(ctx, family, index, count, start, end) {
+                let row = brushes[family];
+                if (!row) row = brushes[family] = [];
+                if (row[index]) return row[index];
+                const color = mix(start, end, index / (count - 1));
+                const brush = ctx.createLinearGradient(0, 0, 0, 1);
+                if (family === "spectrum") {
+                    brush.addColorStop(0, tint(mix(color, frost, 0.40), 0.73));
+                    brush.addColorStop(0.24, color);
+                    brush.addColorStop(0.67, tint(color, 0.44));
+                } else {
+                    brush.addColorStop(0, tint(color, 0));
+                    brush.addColorStop(0.55, tint(color, 0.33));
+                    brush.addColorStop(0.86, color);
                 }
+                brush.addColorStop(1, tint(color, 0));
+                row[index] = brush;
+                return brush;
+            }
+
+            // Coordinates and sizes stay stable between frames and palette changes.
+            readonly property var orbs: [
+                [0.12, 0.82, 0.21, 0.23], [0.82, 0.31, 0.33, 0.29],
+                [0.59, 0.94, 0.26, 0.34], [0.36, 0.53, 0.13, 0.47],
+                [0.94, 0.77, 0.19, 0.42], [0.71, 0.57, 0.12, 0.56],
+                [0.25, 0.24, 0.084, 0.64], [0.49, 0.75, 0.064, 0.71]
+            ]
+
+            FrameAnimation {
+                running: mfx.activeAnim && artCanvas.visible
+                onTriggered: {
+                    artCanvas.time += Math.min(frameTime, 0.05);
+                    artCanvas.requestPaint();
+                }
+            }
+            onVisibleChanged: {
+                if (visible) requestPaint();
+                else brushes = ({});
             }
             onWidthChanged: if (visible) requestPaint()
             onHeightChanged: if (visible) requestPaint()
-            onPaint: {
-                var ctx = getContext("2d");
-                ctx.clearRect(0, 0, width, height);
-                if (width <= 2 || height <= 2) return;
-                var r = Math.min(mfx.cornerRadius, height * 0.5);
-                ctx.save();
-                ctx.beginPath();
-                ctx.roundedRect(0, 0, width, height, r, r);
-                ctx.clip();
-
-                var c1 = mfx.col1;
-                var c2 = mfx.col2;
-                var ac = Bridge.accentColor;
-
-                // Deep base frosted glass tint
-                var bg = ctx.createLinearGradient(0, 0, width, height);
-                bg.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.22));
-                bg.addColorStop(0.5, Qt.rgba(ac.r, ac.g, ac.b, 0.14));
-                bg.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.22));
-                ctx.fillStyle = bg;
-                ctx.fillRect(0, 0, width, height);
-
-                // Orbiting volumetric mesh blobs (3 overlapping soft radial lights)
-                var blobs = [
-                    { cx: width * (0.28 + 0.22 * Math.sin(phase * 0.7)), cy: height * (0.42 + 0.28 * Math.cos(phase * 0.9)), rad: width * 0.42, col: c1, a: 0.42 },
-                    { cx: width * (0.72 + 0.20 * Math.cos(phase * 0.6)), cy: height * (0.58 + 0.26 * Math.sin(phase * 0.8)), rad: width * 0.40, col: c2, a: 0.40 },
-                    { cx: width * (0.50 + 0.30 * Math.sin(phase * 0.45 + 1.5)), cy: height * (0.35 + 0.30 * Math.sin(phase * 1.1)), rad: width * 0.34, col: ac, a: 0.30 }
-                ];
-                for (var i = 0; i < blobs.length; i++) {
-                    var b = blobs[i];
-                    var rg = ctx.createRadialGradient(b.cx, b.cy, 0, b.cx, b.cy, b.rad);
-                    rg.addColorStop(0.0, Qt.rgba(b.col.r, b.col.g, b.col.b, b.a));
-                    rg.addColorStop(0.55, Qt.rgba(b.col.r, b.col.g, b.col.b, b.a * 0.32));
-                    rg.addColorStop(1.0, Qt.rgba(b.col.r, b.col.g, b.col.b, 0.0));
-                    ctx.fillStyle = rg;
-                    ctx.fillRect(0, 0, width, height);
-                }
-
-                // Sweeping diagonal optical prism dispersion sheen
-                var sweep = ((phase * 0.18) % 1.8) - 0.4;
-                var bx0 = width * sweep - height * 0.7;
-                var bx1 = bx0 + width * 0.55;
-                var sheen = ctx.createLinearGradient(bx0, 0, bx1, height);
-                sheen.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.0));
-                sheen.addColorStop(0.32, Qt.rgba(c1.r, c1.g, c1.b, 0.14));
-                sheen.addColorStop(0.48, Qt.rgba(1.0, 1.0, 1.0, 0.24));
-                sheen.addColorStop(0.62, Qt.rgba(c2.r, c2.g, c2.b, 0.18));
-                sheen.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.0));
-                ctx.fillStyle = sheen;
-                ctx.fillRect(0, 0, width, height);
-
-                // Top liquid-glass specular rim highlight
-                var rim = ctx.createLinearGradient(0, 0, 0, height * 0.22);
-                rim.addColorStop(0.0, Qt.rgba(1, 1, 1, 0.16));
-                rim.addColorStop(1.0, Qt.rgba(1, 1, 1, 0.0));
-                ctx.fillStyle = rim;
-                ctx.fillRect(0, 0, width, height * 0.22);
-                ctx.restore();
-            }
-        }
-
-        // 1B. RIPPLE: Dimensional Sonar Rings with Outer Caustic Halo & Center Impact Bloom
-        Canvas {
-            id: rippleCanvas
-            width: visible ? parent.width : 0
-            height: visible ? parent.height : 0
-            visible: mfx.visible && mfx.effectKind === "ripple"
-            property real ripPhase: 0.0
-            FrameAnimation {
-                running: mfx.activeAnim && mfx.effectKind === "ripple"
-                onTriggered: {
-                    rippleCanvas.ripPhase = (rippleCanvas.ripPhase + 0.455 * Math.min(0.05, Math.max(0.002, frameTime))) % 1.0;
-                    rippleCanvas.requestPaint();
+            Connections {
+                target: mfx
+                function onEffectKindChanged() {
+                    if (artCanvas.visible) artCanvas.requestPaint();
                 }
             }
-            onWidthChanged: if (visible) requestPaint()
-            onHeightChanged: if (visible) requestPaint()
-            onPaint: {
-                var ctx = getContext("2d");
-                ctx.clearRect(0, 0, width, height);
-                if (width <= 2 || height <= 2) return;
-                var r = Math.min(mfx.cornerRadius, height * 0.5);
-                ctx.save();
+
+            function tint(color, opacity) {
+                return Qt.rgba(color.r, color.g, color.b, opacity);
+            }
+
+            function mix(a, b, amount) {
+                return Qt.rgba(a.r + (b.r - a.r) * amount,
+                               a.g + (b.g - a.g) * amount,
+                               a.b + (b.b - a.b) * amount, 1);
+            }
+
+            function lift(color) {
+                const peak = Math.max(color.r, color.g, color.b);
+                return mix(color, frost, 0.10 + (1 - peak) * 0.22);
+            }
+
+            function disc(ctx, x, y, radius) {
                 ctx.beginPath();
-                ctx.roundedRect(0, 0, width, height, r, r);
-                ctx.clip();
+                ctx.arc(x, y, radius, 0, tau);
+            }
 
-                var cx = width * 0.5;
-                var cy = height * 0.5;
-                var c1 = mfx.col1;
-                var c2 = mfx.col2;
+            function glow(ctx, x, y, radius, color, opacity) {
+                const light = ctx.createRadialGradient(x, y, 0, x, y, radius);
+                light.addColorStop(0, tint(color, opacity));
+                light.addColorStop(0.48, tint(color, opacity * 0.32));
+                light.addColorStop(1, tint(color, 0));
+                ctx.fillStyle = light;
+                ctx.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+            }
 
-                var pond = ctx.createRadialGradient(cx, cy, 0, cx, cy, width * 0.6);
-                pond.addColorStop(0.0, Qt.rgba(c2.r, c2.g, c2.b, 0.24));
-                pond.addColorStop(0.65, Qt.rgba(c1.r, c1.g, c1.b, 0.14));
-                pond.addColorStop(1.0, Qt.rgba(c1.r, c1.g, c1.b, 0.06));
-                ctx.fillStyle = pond;
+            function wash(ctx, strength) {
+                const wash = ctx.createLinearGradient(0, height, width, 0);
+                wash.addColorStop(0, tint(primary, strength));
+                wash.addColorStop(0.53, tint(primary, strength * 0.24));
+                wash.addColorStop(1, tint(secondary, strength * 1.1));
+                ctx.fillStyle = wash;
                 ctx.fillRect(0, 0, width, height);
+            }
 
-                for (var i = 0; i < 4; i++) {
-                    var p = (ripPhase + i / 4.0) % 1.0;
-                    var ep = 1.0 - Math.pow(1.0 - p, 2);
-                    var rx = width * (0.08 + 0.52 * ep);
-                    var ry = height * (0.10 + 0.58 * ep);
-                    var col = i % 2 === 0 ? c1 : c2;
-                    var fade = Math.pow(1.0 - p, 1.35);
+            function curtainY(u, phase, offset) {
+                return height * (0.63 + offset - 0.27 * u
+                    - 0.155 * Math.sin(tau * u + phase)
+                    + 0.055 * Math.sin(tau * 2 * u - phase * 0.55));
+            }
 
-                    // Soft wide water-glow trail
+            function auroraCurtain(ctx, phase, offset, depth, start, end, intensity) {
+                const first = width * 0.09;
+                const last = width * 1.02;
+                const step = (last - first) / 39;
+
+                // Adjacent vertical rays form the curtain. Their bright ends follow the same fold.
+                for (let i = 0; i < 40; i++) {
+                    const u = i / 39;
+                    const x = first + step * i;
+                    const y = curtainY(u, phase, offset);
+                    const length = height * depth * (0.79 + 0.21 * Math.cos(tau * u + phase));
+                    const fade = Math.sin(Math.PI * u) * (0.35 + 0.65 * u);
+                    const shimmer = 0.80 + 0.20 * Math.sin(i * 2.10 + phase);
+                    ctx.save();
+                    ctx.translate(x, y - length);
+                    ctx.scale(1, length + height * 0.08);
+                    ctx.globalAlpha = intensity * fade * shimmer;
+                    ctx.fillStyle = verticalBrush(ctx, offset < 0 ? "rear" : "front", i, 40, start, end);
+                    ctx.fillRect(-step * 0.52, 0, step * 1.04, 1);
+                    ctx.restore();
+                }
+
+                const edge = ctx.createLinearGradient(first, 0, last, 0);
+                edge.addColorStop(0, tint(start, 0));
+                edge.addColorStop(0.35, tint(start, intensity * 0.47));
+                edge.addColorStop(0.72, tint(mix(end, frost, 0.42), intensity * 0.92));
+                edge.addColorStop(1, tint(end, 0));
+                ctx.beginPath();
+                ctx.moveTo(first, curtainY(0, phase, offset) + height * 0.012);
+                for (let i = 1; i < 40; i++) {
+                    ctx.lineTo(first + step * i, curtainY(i / 39, phase, offset) + height * 0.012);
+                }
+                ctx.strokeStyle = edge;
+                ctx.lineWidth = Math.max(0.65, 1.05 * root.s);
+                ctx.stroke();
+            }
+
+            function aurora(ctx) {
+                wash(ctx, 0.09);
+                const drift = Math.sin(time * 0.44);
+                glow(ctx, width * 0.71, height * 0.28, height * 1.53, secondary, 0.27);
+                auroraCurtain(ctx, 0.86 + drift * 0.58, -0.10, 0.59, secondary, primary, 0.40);
+                auroraCurtain(ctx, -0.69 - drift * 0.73, 0.12, 0.51, primary, secondary, 0.61);
+            }
+
+            function orbit(ctx) {
+                wash(ctx, 0.10);
+                const x = width * 0.70;
+                const y = height * 0.53;
+                const tilt = -0.26 + Math.sin(time * 0.43) * 0.08;
+                glow(ctx, x, y, height * 1.45, secondary, 0.27);
+                glow(ctx, x, y, height * 0.29, primary, 0.23);
+
+                ctx.save();
+                ctx.translate(x, y);
+                ctx.rotate(tilt);
+                for (let i = 0; i < 2; i++) {
+                    const rx = width * (i === 0 ? 0.28 : 0.37);
+                    const ry = height * (i === 0 ? 0.23 : 0.36);
+                    const color = i === 0 ? primary : secondary;
+                    const angle = i === 0 ? time * 0.79 + 2.18 : -time * 0.55 - 0.62;
+
+                    const rail = ctx.createLinearGradient(-rx, 0, rx, 0);
+                    rail.addColorStop(0, tint(color, 0.08));
+                    rail.addColorStop(0.36, tint(color, 0.34));
+                    rail.addColorStop(1, tint(color, 0.22));
                     ctx.beginPath();
-                    ctx.ellipse(cx - rx, cy - ry, rx * 2, ry * 2);
-                    ctx.strokeStyle = Qt.rgba(col.r, col.g, col.b, fade * 0.24);
-                    ctx.lineWidth = (6.0 - 2.5 * p) * root.s;
+                    ctx.ellipse(-rx, -ry, rx * 2, ry * 2);
+                    ctx.lineWidth = Math.max(0.75, 0.90 * root.s);
+                    ctx.strokeStyle = rail;
                     ctx.stroke();
 
-                    // Crisp specular water crest
-                    ctx.beginPath();
-                    ctx.ellipse(cx - rx, cy - ry, rx * 2, ry * 2);
-                    ctx.strokeStyle = Qt.rgba(col.r, col.g, col.b, fade * 0.72);
-                    ctx.lineWidth = 1.5 * root.s;
-                    ctx.stroke();
-                }
-                ctx.restore();
-            }
-        }
-
-        // 1C. STARFIELD: Cosmic Nebula Wash, 4-Point Sparkle Flares & Streaking Shooting Stars
-        Canvas {
-            id: starCanvas
-            width: visible ? parent.width : 0
-            height: visible ? parent.height : 0
-            visible: mfx.visible && mfx.effectKind === "starfield"
-            property real phase: 0.0
-            FrameAnimation {
-                running: mfx.activeAnim && mfx.effectKind === "starfield"
-                onTriggered: {
-                    starCanvas.phase = (starCanvas.phase + 0.606 * Math.min(0.05, Math.max(0.002, frameTime))) % (Math.PI * 200);
-                    starCanvas.requestPaint();
-                }
-            }
-            onWidthChanged: if (visible) requestPaint()
-            onHeightChanged: if (visible) requestPaint()
-            onPaint: {
-                var ctx = getContext("2d");
-                ctx.clearRect(0, 0, width, height);
-                if (width <= 2 || height <= 2) return;
-                var r = Math.min(mfx.cornerRadius, height * 0.5);
-                ctx.save();
-                ctx.beginPath();
-                ctx.roundedRect(0, 0, width, height, r, r);
-                ctx.clip();
-
-                var c1 = mfx.col1;
-                var c2 = mfx.col2;
-
-                // Subtle dual-tone nebula cloud background
-                var neb1 = ctx.createRadialGradient(width * 0.25, height * 0.35, 0, width * 0.25, height * 0.35, width * 0.5);
-                neb1.addColorStop(0.0, Qt.rgba(c2.r, c2.g, c2.b, 0.26));
-                neb1.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.0));
-                ctx.fillStyle = neb1;
-                ctx.fillRect(0, 0, width, height);
-
-                var neb2 = ctx.createRadialGradient(width * 0.78, height * 0.68, 0, width * 0.78, height * 0.68, width * 0.45);
-                neb2.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.22));
-                neb2.addColorStop(1.0, Qt.rgba(c1.r, c1.g, c1.b, 0.0));
-                ctx.fillStyle = neb2;
-                ctx.fillRect(0, 0, width, height);
-
-                // Parallax drifting star field (28 stars + hero 4-point sparkles)
-                var pad = Math.max(8, r * 0.25);
-                var uw = Math.max(10, width - pad * 2);
-                var uh = Math.max(8, height - 10);
-                for (var i = 0; i < 28; i++) {
-                    var drift = ((i * 0.137 + phase * (0.008 + (i % 3) * 0.004)) % 1.0);
-                    var sx = pad + drift * uw;
-                    var sy = 5 + (((i * 0.381 + 0.17) % 1.0) * uh);
-                    var tw = 0.25 + 0.75 * (0.5 + 0.5 * Math.sin(phase * (1.2 + (i % 5) * 0.35) + i * 1.9));
-                    var scol = (i % 4 === 0) ? Qt.rgba(1, 1, 1, 1) : ((i % 2 === 0) ? c1 : c2);
-                    var rad = (0.9 + (i % 4) * 0.55) * root.s;
-
-                    if (i % 7 === 0) {
-                        // Hero 4-point optical cross flare + halo
-                        var hRad = 6.5 * root.s * tw;
-                        var glow = ctx.createRadialGradient(sx, sy, 0, sx, sy, hRad);
-                        glow.addColorStop(0.0, Qt.rgba(scol.r, scol.g, scol.b, 0.65 * tw));
-                        glow.addColorStop(1.0, Qt.rgba(scol.r, scol.g, scol.b, 0.0));
-                        ctx.fillStyle = glow;
-                        ctx.fillRect(sx - hRad, sy - hRad, hRad * 2, hRad * 2);
-
-                        ctx.strokeStyle = Qt.rgba(1, 1, 1, 0.85 * tw);
-                        ctx.lineWidth = 1.0 * root.s;
-                        var arm = (3.4 + tw * 2.4) * root.s;
-                        ctx.beginPath();
-                        ctx.moveTo(sx - arm, sy); ctx.lineTo(sx + arm, sy);
-                        ctx.moveTo(sx, sy - arm); ctx.lineTo(sx, sy + arm);
-                        ctx.stroke();
-                    } else {
-                        ctx.beginPath();
-                        ctx.arc(sx, sy, rad * (0.7 + 0.35 * tw), 0, Math.PI * 2);
-                        ctx.fillStyle = Qt.rgba(scol.r, scol.g, scol.b, 0.20 + 0.75 * tw);
+                    const sx = Math.cos(angle) * rx;
+                    const sy = Math.sin(angle) * ry;
+                    const head = mix(color, frost, 0.57);
+                    for (let j = 4; j > 0; j--) {
+                        const trail = angle + (i === 0 ? -1 : 1) * j * 0.083;
+                        disc(ctx, Math.cos(trail) * rx, Math.sin(trail) * ry,
+                             (1.64 - j * 0.23) * root.s);
+                        ctx.fillStyle = tint(color, 0.46 - j * 0.08);
                         ctx.fill();
                     }
-                }
-
-                // 2 staggered diagonal shooting stars
-                for (var m = 0; m < 2; m++) {
-                    var mp = ((phase * 0.22 + m * 0.5) % 1.0);
-                    if (mp < 0.42) {
-                        var t = mp / 0.42;
-                        var x1 = width * (-0.05 + 1.15 * t);
-                        var y1 = height * (0.12 + 0.72 * t + m * 0.14);
-                        var x0 = x1 - 36 * root.s;
-                        var y0 = y1 - 14 * root.s;
-                        var mg = ctx.createLinearGradient(x0, y0, x1, y1);
-                        mg.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.0));
-                        mg.addColorStop(0.7, Qt.rgba(c1.r, c1.g, c1.b, 0.55));
-                        mg.addColorStop(1.0, Qt.rgba(1, 1, 1, 0.95));
-                        ctx.strokeStyle = mg;
-                        ctx.lineWidth = 1.6 * root.s;
-                        ctx.lineCap = "round";
-                        ctx.beginPath();
-                        ctx.moveTo(x0, y0);
-                        ctx.lineTo(x1, y1);
-                        ctx.stroke();
-                    }
-                }
-                ctx.restore();
-            }
-        }
-
-        // 2. PULSE: Double-Thump Bass Shockwave + Dynamic Harmonic Spectrum Silhouette
-        Canvas {
-            id: pulseCanvas
-            width: visible ? parent.width : 0
-            height: visible ? parent.height : 0
-            visible: mfx.visible && mfx.effectKind === "pulse"
-            property real phase: 0.0
-            FrameAnimation {
-                running: mfx.activeAnim && mfx.effectKind === "pulse"
-                onTriggered: {
-                    pulseCanvas.phase = (pulseCanvas.phase + 0.667 * Math.min(0.05, Math.max(0.002, frameTime))) % 1.0;
-                    pulseCanvas.requestPaint();
-                }
-            }
-            onWidthChanged: if (visible) requestPaint()
-            onHeightChanged: if (visible) requestPaint()
-            onPaint: {
-                var ctx = getContext("2d");
-                ctx.clearRect(0, 0, width, height);
-                if (width <= 2 || height <= 2) return;
-                var r = Math.min(mfx.cornerRadius, height * 0.5);
-                ctx.save();
-                ctx.beginPath();
-                ctx.roundedRect(0, 0, width, height, r, r);
-                ctx.clip();
-
-                var c1 = mfx.col1;
-                var c2 = mfx.col2;
-
-                // Rhythmic double-kick envelope
-                var b1 = Math.exp(-Math.pow((phase - 0.14) * 9.5, 2));
-                var b2 = 0.72 * Math.exp(-Math.pow((phase - 0.36) * 11.0, 2));
-                var beat = Math.min(1.0, b1 + b2);
-
-                // Dual volumetric speaker cores
-                var rgL = ctx.createRadialGradient(width * 0.14, height * 0.5, 0, width * 0.14, height * 0.5, width * (0.42 + 0.18 * beat));
-                rgL.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.30 + 0.42 * beat));
-                rgL.addColorStop(1.0, Qt.rgba(c1.r, c1.g, c1.b, 0.0));
-                ctx.fillStyle = rgL;
-                ctx.fillRect(0, 0, width, height);
-
-                var rgR = ctx.createRadialGradient(width * 0.86, height * 0.5, 0, width * 0.86, height * 0.5, width * (0.38 + 0.16 * beat));
-                rgR.addColorStop(0.0, Qt.rgba(c2.r, c2.g, c2.b, 0.26 + 0.38 * beat));
-                rgR.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.0));
-                ctx.fillStyle = rgR;
-                ctx.fillRect(0, 0, width, height);
-
-                // Subtle harmonic equalizer backdrop silhouette along lower edge
-                var barCnt = 16;
-                var bw = (width - 24 * root.s) / barCnt;
-                for (var bi = 0; bi < barCnt; bi++) {
-                    var env = 0.35 + 0.65 * Math.sin(((bi + 0.5) / barCnt) * Math.PI);
-                    var hOsc = 0.35 + 0.65 * Math.abs(Math.sin(phase * Math.PI * 4 + bi * 0.85));
-                    var bh = height * (0.14 + 0.36 * beat * env + 0.18 * hOsc * env);
-                    var bx = 12 * root.s + bi * bw + bw * 0.22;
-                    var bc = (bi % 2 === 0) ? c1 : c2;
-                    ctx.fillStyle = Qt.rgba(bc.r, bc.g, bc.b, 0.16 + 0.18 * beat);
-                    ctx.beginPath();
-                    ctx.roundedRect(bx, height - bh, bw * 0.56, bh + 4, 2 * root.s, 2 * root.s);
+                    glow(ctx, sx, sy, 9 * root.s, color, 0.66);
+                    disc(ctx, sx, sy, (i === 0 ? 2.0 : 1.6) * root.s);
+                    ctx.fillStyle = tint(head, 0.91);
                     ctx.fill();
                 }
+                ctx.restore();
+            }
 
-                // 2 expanding rounded shockwave rings per cycle
-                for (var k = 0; k < 2; k++) {
-                    var kp = (phase + k * 0.5) % 1.0;
-                    var scale = 0.52 + 0.48 * (1.0 - Math.pow(1.0 - kp, 2));
-                    var rw = width * scale;
-                    var rh = height * scale;
-                    var rx = (width - rw) * 0.5;
-                    var ry = (height - rh) * 0.5;
-                    var rr = Math.min(r, rh * 0.5);
-                    var sc = (k === 0) ? c1 : c2;
+            function spectrum(ctx) {
+                wash(ctx, 0.08);
+                const center = width * (0.68 + 0.13 * Math.sin(time * 0.51));
+                glow(ctx, center, height * 0.52, height * 1.34, primary, 0.26);
+                const left = width * 0.15;
+                const span = width * 0.88;
+                const count = 26;
+                const pitch = span / count;
+                const baseline = height * 0.84;
+
+                // Several slow envelopes keep the bands moving together without a flashing peak.
+                for (let i = 0; i < count; i++) {
+                    const u = i / (count - 1);
+                    const x = left + (i + 0.5) * pitch;
+                    const carrier = 0.47 + 0.27 * Math.sin(u * 10 - time * 1.54)
+                                         + 0.14 * Math.cos(u * 21 + time * 1.18);
+                    const level = 0.19 + carrier * (0.65 + 0.35 * Math.sin(Math.PI * u));
+                    const light = Math.max(0, 1 - Math.abs(x - center) / (width * 0.41));
+                    const length = (0.18 + 0.71 * level) * height;
+                    const top = baseline - length;
+                    const opacity = (0.16 + 0.49 * light) * Math.sin(Math.PI * (0.1 + 0.88 * u));
+                    const widthOfBand = pitch * (i % 3 === 0 ? 0.43 : 0.60);
+                    const radius = widthOfBand / 2;
+                    const bandHeight = length + height * 0.15;
+                    ctx.save();
+                    ctx.translate(x, top);
+                    ctx.scale(1, bandHeight);
+                    ctx.globalAlpha = opacity;
+                    ctx.fillStyle = verticalBrush(ctx, "spectrum", i, count, primary, secondary);
                     ctx.beginPath();
-                    ctx.roundedRect(rx, ry, rw, rh, rr, rr);
-                    ctx.strokeStyle = Qt.rgba(sc.r, sc.g, sc.b, (1.0 - kp) * 0.55);
-                    ctx.lineWidth = (2.6 - kp * 1.4) * root.s;
-                    ctx.stroke();
+                    ctx.roundedRect(-radius, 0, widthOfBand, 1, radius, radius / bandHeight);
+                    ctx.fill();
+                    ctx.restore();
+                }
+            }
+
+            function starfield(ctx) {
+                wash(ctx, 0.10);
+                glow(ctx, width * 0.77, height * 0.45, height * 1.55, secondary, 0.26);
+                glow(ctx, width * 0.28, height * 0.84, height * 0.89, primary, 0.14);
+
+                const count = Math.max(16, Math.min(32, Math.round(width / (10 * root.s))));
+                for (let index = 0; index < count; index++) {
+                    // Incommensurate steps distribute stars without changing their seed while drawing.
+                    const depth = (index % 5) / 4;
+                    const u = (index * 0.618033989 + 0.21 + time * (0.006 + depth * 0.008)) % 1;
+                    const v = (index * 0.381966011 + index * index * 0.017 + 0.19) % 1;
+                    const x = u * width;
+                    const y = (0.12 + 0.76 * v) * height;
+                    const twinkle = 0.70 + 0.30 * Math.sin(time * (1.25 + depth) + index * 2.4);
+                    const fade = Math.min(1, 10 * u, 10 * (1 - u)) * (0.58 + 0.42 * u);
+                    const sparkle = index % 9 === 4;
+                    const color = mix(index % 2 === 0 ? primary : secondary, frost, 0.56);
+                    const brightness = fade * twinkle * (0.36 + depth * 0.34);
+                    const radius = (0.48 + depth * 0.62) * root.s;
+                    if (sparkle) {
+                        glow(ctx, x, y, 5.5 * root.s, color, brightness * 0.45);
+                        ctx.strokeStyle = tint(color, brightness * 0.60);
+                        ctx.lineWidth = Math.max(0.65, 0.62 * root.s);
+                        ctx.beginPath();
+                        ctx.moveTo(x - 3.1 * root.s, y);
+                        ctx.lineTo(x + 3.1 * root.s, y);
+                        ctx.moveTo(x, y - 2.5 * root.s);
+                        ctx.lineTo(x, y + 2.5 * root.s);
+                        ctx.stroke();
+                    }
+                    disc(ctx, x, y, radius);
+                    ctx.fillStyle = tint(color, brightness);
+                    ctx.fill();
+                }
+            }
+
+            function particles(ctx) {
+                wash(ctx, 0.10);
+                const size = Math.min(height, width * 0.43);
+                for (let index = 0; index < orbs.length; index++) {
+                    const orb = orbs[index];
+                    const phase = time * orb[3] + index * 1.14;
+                    const cx = width * orb[0] + size * 0.20 * Math.sin(phase);
+                    const cy = height * orb[1] + size * 0.15 * Math.cos(phase * 0.82);
+                    const radius = size * orb[2];
+                    const color = index % 2 === 0 ? primary : secondary;
+                    const rim = mix(color, frost, 0.32);
+                    const front = index >= 3;
+                    const sphere = ctx.createRadialGradient(cx - radius * 0.29, cy - radius * 0.35, 0,
+                                                           cx, cy, radius);
+                    sphere.addColorStop(0, tint(rim, front ? 0.52 : 0.35));
+                    sphere.addColorStop(0.18, tint(color, front ? 0.36 : 0.23));
+                    sphere.addColorStop(0.59, tint(color, 0.10));
+                    sphere.addColorStop(0.88, tint(color, 0.23));
+                    sphere.addColorStop(0.96, tint(rim, front ? 0.44 : 0.25));
+                    sphere.addColorStop(1, tint(color, 0));
+                    disc(ctx, cx, cy, radius);
+                    ctx.fillStyle = sphere;
+                    ctx.fill();
+                }
+            }
+
+            function neon(ctx, radius) {
+                wash(ctx, 0.11);
+                const pad = Math.min(2.6 * root.s, height * 0.12, width * 0.12);
+                const innerHeight = height - pad * 2;
+                const innerWidth = width - pad * 2;
+                const innerRadius = Math.max(0, Math.min(radius - pad, innerWidth / 2, innerHeight / 2));
+                const drift = 0.50 + 0.24 * Math.sin(time * 0.78);
+                const tube = ctx.createLinearGradient(0, height * 0.75, width, height * 0.20);
+                tube.addColorStop(0, tint(primary, 0.77));
+                tube.addColorStop(drift, tint(mix(mix(primary, secondary, drift), frost, 0.45), 0.92));
+                tube.addColorStop(1, tint(secondary, 0.77));
+
+                ctx.beginPath();
+                ctx.roundedRect(pad, pad, innerWidth, innerHeight, innerRadius, innerRadius);
+                ctx.strokeStyle = tube;
+                ctx.globalAlpha = 0.11;
+                ctx.lineWidth = 11 * root.s;
+                ctx.stroke();
+                ctx.globalAlpha = 0.22;
+                ctx.lineWidth = 5 * root.s;
+                ctx.stroke();
+                ctx.globalAlpha = 0.58;
+                ctx.lineWidth = 2.3 * root.s;
+                ctx.stroke();
+                ctx.globalAlpha = 1;
+                ctx.lineWidth = Math.max(0.7, 0.95 * root.s);
+                ctx.stroke();
+            }
+
+            onPaint: {
+                const ctx = getContext("2d");
+                ctx.clearRect(0, 0, width, height);
+                if (width <= 6 || height <= 6) return;
+                const radius = Math.min(mfx.cornerRadius, width / 2, height / 2);
+                ctx.save();
+                ctx.beginPath();
+                ctx.roundedRect(0, 0, width, height, radius, radius);
+                ctx.clip();
+                switch (mfx.effectKind) {
+                case "aurora": aurora(ctx); break;
+                case "orbit": orbit(ctx); break;
+                case "starfield": starfield(ctx); break;
+                case "spectrum": spectrum(ctx); break;
+                case "particles": particles(ctx); break;
+                case "neon": neon(ctx, radius); break;
                 }
                 ctx.restore();
             }
         }
 
-        // 3. WAVE: Smooth flowing sine waves clipped cleanly to rounded corners
+        // The wave keeps its existing paths and phase speed.
         Canvas {
             id: waveCanvas
             width: visible ? parent.width : 0
             height: visible ? parent.height : 0
-            visible: mfx.visible && mfx.effectKind === "wave"
+            visible: root.effectsVisible && mfx.opacity > 0 && mfx.visible && mfx.effectKind === "wave"
             property real phase: 0.0
             FrameAnimation {
                 running: mfx.activeAnim && mfx.effectKind === "wave"
@@ -837,166 +889,6 @@ Window {
                 ctx.restore();
             }
         }
-
-        // 4. PARTICLES / ORBS: Photographic Optical Bokeh Depth Spheres on Lissajous Orbits
-        Canvas {
-            id: bokehCanvas
-            width: visible ? parent.width : 0
-            height: visible ? parent.height : 0
-            visible: mfx.visible && mfx.effectKind === "particles"
-            property real phase: 0.0
-            FrameAnimation {
-                running: mfx.activeAnim && mfx.effectKind === "particles"
-                onTriggered: {
-                    bokehCanvas.phase = (bokehCanvas.phase + 0.394 * Math.min(0.05, Math.max(0.002, frameTime))) % (Math.PI * 200);
-                    bokehCanvas.requestPaint();
-                }
-            }
-            onWidthChanged: if (visible) requestPaint()
-            onHeightChanged: if (visible) requestPaint()
-            onPaint: {
-                var ctx = getContext("2d");
-                ctx.clearRect(0, 0, width, height);
-                if (width <= 2 || height <= 2) return;
-                var r = Math.min(mfx.cornerRadius, height * 0.5);
-                ctx.save();
-                ctx.beginPath();
-                ctx.roundedRect(0, 0, width, height, r, r);
-                ctx.clip();
-
-                var c1 = mfx.col1;
-                var c2 = mfx.col2;
-                var ac = Bridge.accentColor;
-
-                // Soft atmospheric backdrop wash
-                var wash = ctx.createLinearGradient(0, 0, width, height);
-                wash.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.14));
-                wash.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.16));
-                ctx.fillStyle = wash;
-                ctx.fillRect(0, 0, width, height);
-
-                var orbs = [
-                    { fx: 0.51, fy: 0.72, ax: 0.36, ay: 0.34, sz: 18, spd: 0.55, col: c1, layer: 0 },
-                    { fx: 0.34, fy: 0.43, ax: 0.34, ay: 0.32, sz: 15, spd: 0.65, col: c2, layer: 0 },
-                    { fx: 0.77, fy: 0.61, ax: 0.32, ay: 0.30, sz: 13, spd: 0.70, col: ac, layer: 0 },
-                    { fx: 0.62, fy: 0.38, ax: 0.40, ay: 0.35, sz: 10, spd: 0.85, col: c1, layer: 1 },
-                    { fx: 0.42, fy: 0.88, ax: 0.42, ay: 0.33, sz: 9,  spd: 0.92, col: c2, layer: 1 },
-                    { fx: 0.89, fy: 0.52, ax: 0.38, ay: 0.36, sz: 8,  spd: 1.05, col: c1, layer: 1 },
-                    { fx: 0.57, fy: 0.96, ax: 0.41, ay: 0.34, sz: 7.5, spd: 1.12, col: c2, layer: 1 },
-                    { fx: 0.71, fy: 0.47, ax: 0.43, ay: 0.37, sz: 6,  spd: 1.25, col: ac, layer: 2 },
-                    { fx: 0.95, fy: 0.63, ax: 0.44, ay: 0.36, sz: 5,  spd: 1.38, col: c1, layer: 2 },
-                    { fx: 0.66, fy: 0.81, ax: 0.42, ay: 0.35, sz: 4.5, spd: 1.48, col: c2, layer: 2 }
-                ];
-                for (var i = 0; i < orbs.length; i++) {
-                    var o = orbs[i];
-                    var t = phase * o.spd + i * 1.7;
-                    var ox = width * (0.5 + o.ax * Math.sin(t * o.fx + i));
-                    var oy = height * (0.5 + o.ay * Math.cos(t * o.fy + i * 0.8));
-                    var rad = o.sz * root.s * (0.90 + 0.14 * Math.sin(phase * 1.4 + i));
-                    var col = o.col;
-                    var baseA = (o.layer === 0 ? 0.24 : (o.layer === 1 ? 0.36 : 0.48));
-
-                    // Outer photographic bokeh bloom
-                    var bg = ctx.createRadialGradient(ox, oy, rad * 0.1, ox, oy, rad);
-                    bg.addColorStop(0.0, Qt.rgba(col.r, col.g, col.b, baseA * 0.45));
-                    bg.addColorStop(0.68, Qt.rgba(col.r, col.g, col.b, baseA * 0.85));
-                    bg.addColorStop(0.88, Qt.rgba(1, 1, 1, baseA * 0.55));
-                    bg.addColorStop(1.0, Qt.rgba(col.r, col.g, col.b, 0.0));
-                    ctx.fillStyle = bg;
-                    ctx.beginPath();
-                    ctx.arc(ox, oy, rad, 0, Math.PI * 2);
-                    ctx.fill();
-                }
-                ctx.restore();
-            }
-        }
-
-        // 5. NEON: Twin Opposing Plasma Comets + Multi-Pass Neon Bloom Border + Corner Flares
-        Canvas {
-            id: neonCanvas
-            width: visible ? parent.width : 0
-            height: visible ? parent.height : 0
-            visible: mfx.visible && mfx.effectKind === "neon"
-            property real phase: 0.0
-            FrameAnimation {
-                running: mfx.activeAnim && mfx.effectKind === "neon"
-                onTriggered: {
-                    neonCanvas.phase = (neonCanvas.phase + 0.364 * Math.min(0.05, Math.max(0.002, frameTime))) % 1.0;
-                    neonCanvas.requestPaint();
-                }
-            }
-            onWidthChanged: if (visible) requestPaint()
-            onHeightChanged: if (visible) requestPaint()
-            onPaint: {
-                var ctx = getContext("2d");
-                ctx.clearRect(0, 0, width, height);
-                if (width <= 6 || height <= 6) return;
-                var r = Math.min(mfx.cornerRadius, height * 0.5);
-                var c1 = mfx.col1;
-                var c2 = mfx.col2;
-
-                ctx.save();
-                ctx.beginPath();
-                ctx.roundedRect(0, 0, width, height, r, r);
-                ctx.clip();
-
-                // Dark cyber-glass core + sweeping internal laser sheen
-                var sheenPos = 0.5 + 0.45 * Math.sin(phase * Math.PI * 2);
-                var ig = ctx.createRadialGradient(width * sheenPos, height * 0.5, 0, width * sheenPos, height * 0.5, width * 0.52);
-                ig.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.24));
-                ig.addColorStop(0.5, Qt.rgba(c2.r, c2.g, c2.b, 0.14));
-                ig.addColorStop(1.0, Qt.rgba(0, 0, 0, 0.18));
-                ctx.fillStyle = ig;
-                ctx.fillRect(0, 0, width, height);
-
-                // Multi-pass outer/inner neon tube bloom
-                var pad = 1.5 * root.s;
-                var rw = Math.max(4, width - pad * 2);
-                var rh = Math.max(4, height - pad * 2);
-                var rr = Math.min(r, rh * 0.5);
-                var perim = 2 * (rw - 2 * rr) + 2 * (rh - 2 * rr) + 2 * Math.PI * rr;
-
-                ctx.beginPath();
-                ctx.roundedRect(pad, pad, rw, rh, rr, rr);
-                ctx.strokeStyle = Qt.rgba(c1.r, c1.g, c1.b, 0.20);
-                ctx.lineWidth = 6.0 * root.s;
-                ctx.stroke();
-
-                ctx.strokeStyle = Qt.rgba(c2.r, c2.g, c2.b, 0.34);
-                ctx.lineWidth = 2.8 * root.s;
-                ctx.stroke();
-
-                // Dual plasma energy comets chasing along the neon perimeter
-                var tailLen = Math.max(24 * root.s, perim * 0.24);
-                ctx.setLineDash([tailLen, Math.max(1, perim - tailLen)]);
-                ctx.lineCap = "round";
-
-                // Comet 1 (Color 1)
-                ctx.lineDashOffset = -phase * perim;
-                ctx.strokeStyle = Qt.rgba(c1.r, c1.g, c1.b, 0.92);
-                ctx.lineWidth = 2.2 * root.s;
-                ctx.stroke();
-
-                // Comet 2 (Color 2, opposite side)
-                ctx.lineDashOffset = -(phase * perim + perim * 0.5);
-                ctx.strokeStyle = Qt.rgba(c2.r, c2.g, c2.b, 0.92);
-                ctx.lineWidth = 2.2 * root.s;
-                ctx.stroke();
-
-                // Hot white tips on both comets
-                var tipLen = Math.max(8 * root.s, perim * 0.055);
-                ctx.setLineDash([tipLen, Math.max(1, perim - tipLen)]);
-                ctx.lineDashOffset = -phase * perim;
-                ctx.strokeStyle = Qt.rgba(1, 1, 1, 0.85);
-                ctx.lineWidth = 1.3 * root.s;
-                ctx.stroke();
-
-                ctx.lineDashOffset = -(phase * perim + perim * 0.5);
-                ctx.stroke();
-                ctx.setLineDash([]);
-                ctx.restore();
-            }
-        }
     }
 
     // Crisp Vector System Icon Component (Pure cached SVG Image — zero Canvas/Context2D RAM!)
@@ -1008,7 +900,7 @@ Window {
         height: 14 * root.s
         fillMode: Image.PreserveAspectFit
         smooth: true
-        asynchronous: false
+        asynchronous: true
         sourceSize.width: Math.max(24, Math.ceil(width * 2))
         sourceSize.height: Math.max(24, Math.ceil(height * 2))
 
@@ -1127,7 +1019,7 @@ Window {
         anchors.centerIn: parent
         fillMode: Image.PreserveAspectFit
         smooth: true
-        asynchronous: false
+        asynchronous: true
         sourceSize.width: Math.max(24, Math.ceil(width * 2))
         sourceSize.height: Math.max(24, Math.ceil(height * 2))
 
@@ -1162,7 +1054,7 @@ Window {
         implicitWidth: mqTxt.implicitWidth
         implicitHeight: mqTxt.implicitHeight
         height: mqTxt.implicitHeight
-        clip: true
+        clip: mq.overflows
 
         readonly property real travelPx: Math.max(0, mqTxt.implicitWidth - mq.width + 4 * root.s)
         readonly property bool overflows: mq.visible && mq.width > 6 && (mqTxt.implicitWidth > mq.width + 1.5)
@@ -1238,7 +1130,7 @@ Window {
         width: 34 * root.s
         height: 18 * root.s
         radius: 9 * root.s
-        color: checked ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.16)
+        color: checked ? root.accentCol : Qt.rgba(1, 1, 1, 0.16)
         Behavior on color { ColorAnimation { duration: 140 } }
 
         Rectangle {
@@ -1257,16 +1149,46 @@ Window {
         }
     }
 
+    component MediaCover: Rectangle {
+        id: cover
+        property real artInset: 0
+        property real fallbackIconSize: 16
+        readonly property string artUrl: Bridge.trackArt !== "" ? Bridge.trackArt : Bridge.playerIconUrl
+
+        radius: width * 0.29
+        color: Qt.rgba(1, 1, 1, 0.10)
+
+        Image {
+            id: art
+            anchors.fill: parent
+            anchors.margins: cover.artInset
+            source: cover.artUrl !== "" ? "image://media-cover/" + encodeURIComponent(cover.artUrl) : ""
+            asynchronous: true
+            sourceSize: root.coverThumbnailSize
+            visible: status === Image.Ready
+        }
+
+        SysIcon {
+            anchors.centerIn: parent
+            kind: "music"
+            iconColor: root.accentCol
+            width: cover.fallbackIconSize
+            height: width
+            visible: art.status !== Image.Ready
+        }
+    }
+
     // Reusable Interactive Media Seek / Progress Bar Component
     component MediaSeekBar: Item {
         id: msb
+        readonly property real timeLabelInset: 10 * root.s
         width: parent.width
         height: 14 * root.s
 
         Text {
             id: msbPosTxt
             anchors.left: parent.left
-            anchors.leftMargin: 5 * root.s
+            anchors.leftMargin: msb.timeLabelInset
             anchors.verticalCenter: parent.verticalCenter
             text: Bridge.trackPosText
             color: "#cbd5e1"
@@ -1278,7 +1200,7 @@ Window {
         Text {
             id: msbLenTxt
             anchors.right: parent.right
-            anchors.rightMargin: 5 * root.s
+            anchors.rightMargin: msb.timeLabelInset
             anchors.verticalCenter: parent.verticalCenter
             text: Bridge.trackLenText
             color: "#94a3b8"
@@ -1311,7 +1233,7 @@ Window {
                     width: parent.width * parent.ratio
                     height: parent.height
                     radius: parent.radius
-                    color: Bridge.coverColor1
+                    color: root.mediaColor1
                 }
 
                 Rectangle {
@@ -1322,7 +1244,7 @@ Window {
                     anchors.verticalCenter: parent.verticalCenter
                     color: "#ffffff"
                     border.width: 1
-                    border.color: Bridge.coverColor1
+                    border.color: root.mediaColor1
                 }
             }
 
@@ -1353,7 +1275,7 @@ Window {
         radius: 10 * root.s
         color: Qt.rgba(1, 1, 1, 0.08)
         border.width: csbInput.activeFocus || Bridge.searchQuery !== "" ? 1 : 0
-        border.color: Bridge.accentColor
+        border.color: root.accentCol
 
         Item {
             anchors.fill: parent
@@ -1363,7 +1285,7 @@ Window {
             SysIcon {
                 id: csbIcon
                 kind: "search"
-                iconColor: Bridge.accentColor
+                iconColor: root.accentCol
                 width: 13 * root.s
                 height: 13 * root.s
                 anchors.left: parent.left
@@ -1454,6 +1376,105 @@ Window {
     }
 
     // Unified Customizable Quick Tile Component (supports all system toggles, smart Wi-Fi/BT, animated icons & 6 click animations!)
+    Component {
+        id: iconPopAnim
+        ParallelAnimation {
+            id: motion
+            required property Item tile
+            onFinished: { tile.releaseMotion(motion); destroy(); }
+            SequentialAnimation {
+                NumberAnimation { target: motion.tile; property: "iconScale"; from: 1.0; to: 1.28; duration: Math.round(motion.tile.animMs * 0.42); easing.type: Easing.OutQuad }
+                NumberAnimation { target: motion.tile; property: "iconScale"; to: 1.0; duration: Math.round(motion.tile.animMs * 0.58); easing.type: Easing.OutBack; easing.overshoot: 1.8 }
+            }
+            SequentialAnimation {
+                NumberAnimation { target: motion.tile; property: "iconRot"; from: 0; to: motion.tile.tileId === "airplane" ? -20 : -14; duration: Math.round(motion.tile.animMs * 0.34); easing.type: Easing.OutQuad }
+                NumberAnimation { target: motion.tile; property: "iconRot"; to: motion.tile.tileId === "airplane" ? 6 : 11; duration: Math.round(motion.tile.animMs * 0.34); easing.type: Easing.InOutSine }
+                NumberAnimation { target: motion.tile; property: "iconRot"; to: 0; duration: Math.round(motion.tile.animMs * 0.32); easing.type: Easing.OutCubic }
+            }
+            SequentialAnimation {
+                NumberAnimation { target: motion.tile; property: "iconOffsetY"; from: 0; to: -2.0 * root.s; duration: Math.round(motion.tile.animMs * 0.38); easing.type: Easing.OutQuad }
+                NumberAnimation { target: motion.tile; property: "iconOffsetY"; to: 0; duration: Math.round(motion.tile.animMs * 0.62); easing.type: Easing.OutBounce }
+            }
+        }
+    }
+
+    Component {
+        id: btnBounceAnim
+        SequentialAnimation {
+            id: motion
+            required property Item tile
+            onFinished: { tile.releaseMotion(motion); destroy(); }
+            NumberAnimation { target: motion.tile; property: "animScale"; from: 1.0; to: 0.86; duration: Math.round(motion.tile.animMs * 0.28); easing.type: Easing.OutQuad }
+            NumberAnimation { target: motion.tile; property: "animScale"; to: 1.0; duration: Math.round(motion.tile.animMs * 0.72); easing.type: Easing.OutBack; easing.overshoot: 2.2 }
+        }
+    }
+
+    Component {
+        id: btnPulseAnim
+        ParallelAnimation {
+            id: motion
+            required property Item tile
+            onFinished: { tile.releaseMotion(motion); destroy(); }
+            SequentialAnimation {
+                NumberAnimation { target: motion.tile; property: "animScale"; from: 1.0; to: 1.05; duration: Math.round(motion.tile.animMs * 0.35); easing.type: Easing.OutQuad }
+                NumberAnimation { target: motion.tile; property: "animScale"; to: 1.0; duration: Math.round(motion.tile.animMs * 0.65); easing.type: Easing.OutCubic }
+            }
+            NumberAnimation { target: motion.tile; property: "animPulseProg"; from: 0.01; to: 1.0; duration: motion.tile.animMs; easing.type: Easing.OutCubic }
+        }
+    }
+
+    Component {
+        id: btnFlipAnim
+        SequentialAnimation {
+            id: motion
+            required property Item tile
+            onFinished: { tile.releaseMotion(motion); destroy(); }
+            NumberAnimation { target: motion.tile; property: "animFlipX"; from: 1.0; to: 0.08; duration: Math.round(motion.tile.animMs * 0.45); easing.type: Easing.InQuad }
+            NumberAnimation { target: motion.tile; property: "animFlipX"; to: 1.0; duration: Math.round(motion.tile.animMs * 0.55); easing.type: Easing.OutBack; easing.overshoot: 1.3 }
+        }
+    }
+
+    Component {
+        id: btnGlowAnim
+        SequentialAnimation {
+            id: motion
+            required property Item tile
+            onFinished: { tile.releaseMotion(motion); destroy(); }
+            NumberAnimation { target: motion.tile; property: "animGlowAlpha"; from: 0.0; to: 0.68; duration: Math.round(motion.tile.animMs * 0.28); easing.type: Easing.OutQuad }
+            NumberAnimation { target: motion.tile; property: "animGlowAlpha"; to: 0.0; duration: Math.round(motion.tile.animMs * 0.72); easing.type: Easing.OutCubic }
+        }
+    }
+
+    Component {
+        id: btnShakeAnim
+        SequentialAnimation {
+            id: motion
+            required property Item tile
+            onFinished: { tile.releaseMotion(motion); destroy(); }
+            NumberAnimation { target: motion.tile; property: "animOffsetX"; from: 0; to: -4.5 * root.s; duration: Math.round(motion.tile.animMs * 0.20); easing.type: Easing.OutQuad }
+            NumberAnimation { target: motion.tile; property: "animOffsetX"; to: 4.5 * root.s; duration: Math.round(motion.tile.animMs * 0.24); easing.type: Easing.InOutSine }
+            NumberAnimation { target: motion.tile; property: "animOffsetX"; to: -2.6 * root.s; duration: Math.round(motion.tile.animMs * 0.22); easing.type: Easing.InOutSine }
+            NumberAnimation { target: motion.tile; property: "animOffsetX"; to: 1.4 * root.s; duration: Math.round(motion.tile.animMs * 0.18); easing.type: Easing.InOutSine }
+            NumberAnimation { target: motion.tile; property: "animOffsetX"; to: 0; duration: Math.round(motion.tile.animMs * 0.16); easing.type: Easing.OutCubic }
+        }
+    }
+
+    Component {
+        id: btnPressAnim
+        SequentialAnimation {
+            id: motion
+            required property Item tile
+            onFinished: { tile.releaseMotion(motion); destroy(); }
+            NumberAnimation { target: motion.tile; property: "animScale"; from: 1.0; to: 0.91; duration: Math.round(motion.tile.animMs * 0.38); easing.type: Easing.OutQuad }
+            NumberAnimation { target: motion.tile; property: "animScale"; to: 1.0; duration: Math.round(motion.tile.animMs * 0.62); easing.type: Easing.OutCubic }
+        }
+    }
+
+    readonly property var tileAnimations: ({
+        bounce: btnBounceAnim, pulse: btnPulseAnim, flip: btnFlipAnim,
+        glow: btnGlowAnim, shake: btnShakeAnim, press: btnPressAnim
+    })
+
     component DynamicQuickTile: Rectangle {
         id: dqt
         property string tileId: "wifi"
@@ -1492,9 +1513,11 @@ Window {
             return false;
         }
 
+        property bool initialized: false
+        Component.onCompleted: initialized = true
         onIsActiveChanged: {
-            if (!Bridge.reduceMotion && root.mode === "control_center") {
-                iconPopAnim.restart();
+            if (initialized && !Bridge.reduceMotion && root.mode === "control_center") {
+                playIcon();
             }
         }
 
@@ -1556,8 +1579,8 @@ Window {
 
         readonly property color icColor: {
             if (tileId === "mute" && Bridge.volMuted) return Bridge.textColor;
-            if (tileId === "theme") return Bridge.darkTheme ? Bridge.accentColor : "#fbbf24";
-            if (tileId === "powerprofile" && Bridge.powerProfile === "balanced") return Bridge.accentColor;
+            if (tileId === "theme") return Bridge.darkTheme ? root.accentCol : "#fbbf24";
+            if (tileId === "powerprofile" && Bridge.powerProfile === "balanced") return root.accentCol;
             return isActive ? "#0d0e13" : Bridge.textColor;
         }
 
@@ -1570,14 +1593,14 @@ Window {
             if (tileId === "mute" && Bridge.volMuted) return "#f43f5e";
             if (tileId === "powerprofile") {
                 if (Bridge.powerProfile === "power-saver") return "#10b981";
-                if (Bridge.powerProfile === "performance") return Bridge.accentColor;
+                if (Bridge.powerProfile === "performance") return root.accentCol;
                 return Qt.rgba(1, 1, 1, 0.08);
             }
-            return isActive ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.08);
+            return isActive ? root.accentCol : Qt.rgba(1, 1, 1, 0.08);
         }
         Behavior on color { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 170 } }
         border.width: root.ccEditMode ? 1 : 0
-        border.color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.45)
+        border.color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.45)
 
         transform: [
             Scale {
@@ -1591,77 +1614,29 @@ Window {
             }
         ]
 
-        // Icon micro-animation (runs on toggle & click)
-        ParallelAnimation {
-            id: iconPopAnim
-            SequentialAnimation {
-                NumberAnimation { target: dqt; property: "iconScale"; from: 1.0; to: 1.28; duration: Math.round(dqt.animMs * 0.42); easing.type: Easing.OutQuad }
-                NumberAnimation { target: dqt; property: "iconScale"; to: 1.0; duration: Math.round(dqt.animMs * 0.58); easing.type: Easing.OutBack; easing.overshoot: 1.8 }
-            }
-            SequentialAnimation {
-                NumberAnimation { target: dqt; property: "iconRot"; from: 0; to: dqt.tileId === "airplane" ? -20 : -14; duration: Math.round(dqt.animMs * 0.34); easing.type: Easing.OutQuad }
-                NumberAnimation { target: dqt; property: "iconRot"; to: dqt.tileId === "airplane" ? 6 : 11; duration: Math.round(dqt.animMs * 0.34); easing.type: Easing.InOutSine }
-                NumberAnimation { target: dqt; property: "iconRot"; to: 0; duration: Math.round(dqt.animMs * 0.32); easing.type: Easing.OutCubic }
-            }
-            SequentialAnimation {
-                NumberAnimation { target: dqt; property: "iconOffsetY"; from: 0; to: -2.0 * root.s; duration: Math.round(dqt.animMs * 0.38); easing.type: Easing.OutQuad }
-                NumberAnimation { target: dqt; property: "iconOffsetY"; to: 0; duration: Math.round(dqt.animMs * 0.62); easing.type: Easing.OutBounce }
-            }
+        property var iconMotion: null
+        property var buttonMotion: null
+        property string buttonMotionStyle: ""
+        function releaseMotion(animation) {
+            if (buttonMotion === animation) buttonMotion = null;
+            if (iconMotion === animation) iconMotion = null;
         }
 
-        // 1. BOUNCE button animation
-        SequentialAnimation {
-            id: btnBounceAnim
-            NumberAnimation { target: dqt; property: "animScale"; from: 1.0; to: 0.86; duration: Math.round(dqt.animMs * 0.28); easing.type: Easing.OutQuad }
-            NumberAnimation { target: dqt; property: "animScale"; to: 1.0; duration: Math.round(dqt.animMs * 0.72); easing.type: Easing.OutBack; easing.overshoot: 2.2 }
-        }
-        // 2. PULSE RING button animation
-        ParallelAnimation {
-            id: btnPulseAnim
-            SequentialAnimation {
-                NumberAnimation { target: dqt; property: "animScale"; from: 1.0; to: 1.05; duration: Math.round(dqt.animMs * 0.35); easing.type: Easing.OutQuad }
-                NumberAnimation { target: dqt; property: "animScale"; to: 1.0; duration: Math.round(dqt.animMs * 0.65); easing.type: Easing.OutCubic }
-            }
-            NumberAnimation { target: dqt; property: "animPulseProg"; from: 0.01; to: 1.0; duration: dqt.animMs; easing.type: Easing.OutCubic }
-        }
-        // 3. 3D FLIP button animation
-        SequentialAnimation {
-            id: btnFlipAnim
-            NumberAnimation { target: dqt; property: "animFlipX"; from: 1.0; to: 0.08; duration: Math.round(dqt.animMs * 0.45); easing.type: Easing.InQuad }
-            NumberAnimation { target: dqt; property: "animFlipX"; to: 1.0; duration: Math.round(dqt.animMs * 0.55); easing.type: Easing.OutBack; easing.overshoot: 1.3 }
-        }
-        // 4. GLOW FLASH button animation
-        SequentialAnimation {
-            id: btnGlowAnim
-            NumberAnimation { target: dqt; property: "animGlowAlpha"; from: 0.0; to: 0.68; duration: Math.round(dqt.animMs * 0.28); easing.type: Easing.OutQuad }
-            NumberAnimation { target: dqt; property: "animGlowAlpha"; to: 0.0; duration: Math.round(dqt.animMs * 0.72); easing.type: Easing.OutCubic }
-        }
-        // 5. ELASTIC SHAKE button animation
-        SequentialAnimation {
-            id: btnShakeAnim
-            NumberAnimation { target: dqt; property: "animOffsetX"; from: 0; to: -4.5 * root.s; duration: Math.round(dqt.animMs * 0.20); easing.type: Easing.OutQuad }
-            NumberAnimation { target: dqt; property: "animOffsetX"; to: 4.5 * root.s; duration: Math.round(dqt.animMs * 0.24); easing.type: Easing.InOutSine }
-            NumberAnimation { target: dqt; property: "animOffsetX"; to: -2.6 * root.s; duration: Math.round(dqt.animMs * 0.22); easing.type: Easing.InOutSine }
-            NumberAnimation { target: dqt; property: "animOffsetX"; to: 1.4 * root.s; duration: Math.round(dqt.animMs * 0.18); easing.type: Easing.InOutSine }
-            NumberAnimation { target: dqt; property: "animOffsetX"; to: 0; duration: Math.round(dqt.animMs * 0.16); easing.type: Easing.OutCubic }
-        }
-        // 6. SOFT PRESS button animation
-        SequentialAnimation {
-            id: btnPressAnim
-            NumberAnimation { target: dqt; property: "animScale"; from: 1.0; to: 0.91; duration: Math.round(dqt.animMs * 0.38); easing.type: Easing.OutQuad }
-            NumberAnimation { target: dqt; property: "animScale"; to: 1.0; duration: Math.round(dqt.animMs * 0.62); easing.type: Easing.OutCubic }
+        function playIcon() {
+            if (!iconMotion) iconMotion = iconPopAnim.createObject(dqt, {tile: dqt});
+            iconMotion.restart();
         }
 
         function playClickAnim() {
             if (Bridge.reduceMotion) return;
-            iconPopAnim.restart();
-            var st = dqt.animStyle;
-            if (st === "bounce") btnBounceAnim.restart();
-            else if (st === "pulse") btnPulseAnim.restart();
-            else if (st === "flip") btnFlipAnim.restart();
-            else if (st === "glow") btnGlowAnim.restart();
-            else if (st === "shake") btnShakeAnim.restart();
-            else if (st === "press") btnPressAnim.restart();
+            playIcon();
+            const effect = root.tileAnimations[dqt.animStyle];
+            if (!effect) return;
+            if (!buttonMotion || buttonMotionStyle !== dqt.animStyle) {
+                buttonMotion = effect.createObject(dqt, {tile: dqt});
+                buttonMotionStyle = dqt.animStyle;
+            }
+            buttonMotion.restart();
         }
 
         // Visual overlay for Glow & Pulse animations
@@ -1679,7 +1654,7 @@ Window {
             radius: parent.radius * (0.8 + 0.35 * dqt.animPulseProg)
             color: "transparent"
             border.width: 2 * root.s
-            border.color: Bridge.accentColor
+            border.color: root.accentCol
             opacity: (dqt.animPulseProg > 0.005 && dqt.animPulseProg < 0.995) ? (1.0 - dqt.animPulseProg) * 0.90 : 0.0
             visible: opacity > 0.01
         }
@@ -1713,116 +1688,124 @@ Window {
         }
 
         // Wide Android 2-Column Pill Layout
-        Item {
+        Loader {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
             anchors.leftMargin: 10 * root.s
             anchors.rightMargin: 8 * root.s
             height: (dqt.showLabel ? 40 : 36) * root.s
-            visible: dqt.tileStyle === "large"
+            visible: active
+            asynchronous: false
+            active: dqt.tileStyle === "large"
+            sourceComponent: Item {
 
-            SysIcon {
-                id: lgIcon
-                anchors.left: dqt.showLabel ? parent.left : undefined
-                anchors.horizontalCenter: dqt.showLabel ? undefined : parent.horizontalCenter
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.verticalCenterOffset: dqt.iconOffsetY
-                kind: dqt.iconKind
-                iconColor: dqt.icColor
-                width: 15 * root.s
-                height: 15 * root.s
-                rotation: dqt.iconRot
-                scale: dqt.iconScale
-            }
-
-            Rectangle {
-                id: lgBtBatPill
-                visible: dqt.hasBtBat
-                width: lgBtBatTxt.implicitWidth + 8 * root.s
-                height: 15 * root.s
-                radius: 7.5 * root.s
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                color: dqt.isActive ? Qt.rgba(0, 0, 0, 0.22) : Qt.rgba(1, 1, 1, 0.14)
-
-                Text {
-                    id: lgBtBatTxt
-                    anchors.centerIn: parent
-                    text: Bridge.btBatteryPct + "%"
-                    color: dqt.fgColor
-                    font.pixelSize: 8.2 * root.s
-                    font.bold: true
+                SysIcon {
+                    id: lgIcon
+                    anchors.left: dqt.showLabel ? parent.left : undefined
+                    anchors.horizontalCenter: dqt.showLabel ? undefined : parent.horizontalCenter
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.verticalCenterOffset: dqt.iconOffsetY
+                    kind: dqt.iconKind
+                    iconColor: dqt.icColor
+                    width: 15 * root.s
+                    height: 15 * root.s
+                    rotation: dqt.iconRot
+                    scale: dqt.iconScale
                 }
-            }
 
-            MarqueeText {
-                visible: dqt.showLabel
-                anchors.left: lgIcon.right
-                anchors.right: dqt.hasBtBat ? lgBtBatPill.left : parent.right
-                anchors.leftMargin: 8 * root.s
-                anchors.rightMargin: dqt.hasBtBat ? (5 * root.s) : 0
-                anchors.verticalCenter: parent.verticalCenter
-                text: dqt.tileLabel
-                color: dqt.fgColor
-                fontPixelSize: 9.8 * root.s
-                fontBold: true
+                Rectangle {
+                    id: lgBtBatPill
+                    visible: dqt.hasBtBat
+                    width: lgBtBatTxt.implicitWidth + 8 * root.s
+                    height: 15 * root.s
+                    radius: 7.5 * root.s
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: dqt.isActive ? Qt.rgba(0, 0, 0, 0.22) : Qt.rgba(1, 1, 1, 0.14)
+
+                    Text {
+                        id: lgBtBatTxt
+                        anchors.centerIn: parent
+                        text: Bridge.btBatteryPct + "%"
+                        color: dqt.fgColor
+                        font.pixelSize: 8.2 * root.s
+                        font.bold: true
+                    }
+                }
+
+                MarqueeText {
+                    visible: dqt.showLabel
+                    anchors.left: lgIcon.right
+                    anchors.right: dqt.hasBtBat ? lgBtBatPill.left : parent.right
+                    anchors.leftMargin: 8 * root.s
+                    anchors.rightMargin: dqt.hasBtBat ? (5 * root.s) : 0
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: dqt.tileLabel
+                    color: dqt.fgColor
+                    fontPixelSize: 9.8 * root.s
+                    fontBold: true
+                }
             }
         }
 
         // Standard & Compact 4-Column Layout
-        Item {
+        Loader {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
             height: parent.height - (root.ccEditMode ? 16 * root.s : 0)
-            visible: dqt.tileStyle !== "large"
+            visible: active
+            asynchronous: false
+            active: dqt.tileStyle !== "large"
+            sourceComponent: Item {
 
-            // Connected Bluetooth battery badge on right side
-            Rectangle {
-                visible: dqt.hasBtBat
-                width: smBtBatTxt.implicitWidth + 5 * root.s
-                height: 12 * root.s
-                radius: 6 * root.s
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.rightMargin: 3 * root.s
-                anchors.topMargin: 3 * root.s
-                color: dqt.isActive ? Qt.rgba(0, 0, 0, 0.22) : Qt.rgba(1, 1, 1, 0.16)
+                // Connected Bluetooth battery badge on right side
+                Rectangle {
+                    visible: dqt.hasBtBat
+                    width: smBtBatTxt.implicitWidth + 5 * root.s
+                    height: 12 * root.s
+                    radius: 6 * root.s
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.rightMargin: 3 * root.s
+                    anchors.topMargin: 3 * root.s
+                    color: dqt.isActive ? Qt.rgba(0, 0, 0, 0.22) : Qt.rgba(1, 1, 1, 0.16)
 
-                Text {
-                    id: smBtBatTxt
+                    Text {
+                        id: smBtBatTxt
+                        anchors.centerIn: parent
+                        text: Bridge.btBatteryPct + "%"
+                        color: dqt.fgColor
+                        font.pixelSize: 7.2 * root.s
+                        font.bold: true
+                    }
+                }
+
+                Column {
                     anchors.centerIn: parent
-                    text: Bridge.btBatteryPct + "%"
-                    color: dqt.fgColor
-                    font.pixelSize: 7.2 * root.s
-                    font.bold: true
-                }
-            }
+                    spacing: (dqt.tileStyle === "compact" ? 1.5 : 3) * root.s
 
-            Column {
-                anchors.centerIn: parent
-                spacing: (dqt.tileStyle === "compact" ? 1.5 : 3) * root.s
-
-                SysIcon {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    kind: dqt.iconKind
-                    iconColor: dqt.icColor
-                    width: (dqt.tileStyle === "compact" ? 13.5 : 15.5) * root.s
-                    height: (dqt.tileStyle === "compact" ? 13.5 : 15.5) * root.s
-                    rotation: dqt.iconRot
-                    scale: dqt.iconScale
-                    transform: Translate { y: dqt.iconOffsetY }
-                }
-                MarqueeText {
-                    visible: dqt.showLabel
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    width: dqt.width - 6 * root.s
-                    horizontalAlignment: Text.AlignHCenter
-                    text: dqt.tileLabel
-                    color: dqt.fgColor
-                    fontPixelSize: (dqt.tileStyle === "compact" ? 8.2 : 9) * root.s
-                    fontBold: true
+                    SysIcon {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        kind: dqt.iconKind
+                        iconColor: dqt.icColor
+                        width: (dqt.tileStyle === "compact" ? 13.5 : 15.5) * root.s
+                        height: (dqt.tileStyle === "compact" ? 13.5 : 15.5) * root.s
+                        rotation: dqt.iconRot
+                        scale: dqt.iconScale
+                        transform: Translate { y: dqt.iconOffsetY }
+                    }
+                    MarqueeText {
+                        visible: dqt.showLabel
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: dqt.width - 6 * root.s
+                        horizontalAlignment: Text.AlignHCenter
+                        text: dqt.tileLabel
+                        color: dqt.fgColor
+                        fontPixelSize: (dqt.tileStyle === "compact" ? 8.2 : 9) * root.s
+                        fontBold: true
+                    }
                 }
             }
         }
@@ -1909,7 +1892,7 @@ Window {
             anchors.leftMargin: 2 * root.s
             anchors.verticalCenter: parent.verticalCenter
             text: seh.secLabel
-            color: Bridge.accentColor
+            color: root.accentCol
             font.pixelSize: 8.8 * root.s
             font.bold: true
         }
@@ -1936,13 +1919,13 @@ Window {
                 height: 16 * root.s
                 radius: 5 * root.s
                 color: seh.secVisible
-                    ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.25)
+                    ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.25)
                     : Qt.rgba(239/255, 68/255, 68/255, 0.25)
                 Text {
                     id: visToggleTxt
                     anchors.centerIn: parent
                     text: seh.secVisible ? (Bridge.tr.sec_show || "Görünür") : (Bridge.tr.sec_hide || "Gizli")
-                    color: seh.secVisible ? Bridge.accentColor : "#f87171"
+                    color: seh.secVisible ? root.accentCol : "#f87171"
                     font.pixelSize: 8 * root.s
                     font.bold: true
                 }
@@ -1951,7 +1934,20 @@ Window {
         }
     }
 
-    // Reusable Live Search Results List Component (With Right-Click Context Actions Menu!)
+    // Page loaders discard their delegates after a transition. Keep only each
+    // list's scroll offset so returning to it resumes at the same row.
+    readonly property var pageScrollOffsets: ({})
+    component PageListView: ListView {
+        required property string scrollKey
+        Component.onCompleted: {
+            forceLayout();
+            const offset = root.pageScrollOffsets[scrollKey] || 0;
+            contentY = originY + Math.min(offset, Math.max(0, contentHeight - height));
+        }
+        Component.onDestruction: root.pageScrollOffsets[scrollKey] = Math.max(0, contentY - originY)
+    }
+
+    // Live search results and the selected result’s context actions.
     component SearchResultsList: Column {
         id: srCol
         width: parent.width
@@ -1965,9 +1961,9 @@ Window {
                 height: 32 * root.s
                 radius: 9 * root.s
                 property bool isSel: index === root.searchSelIdx || index === root.ctxSearchIdx
-                color: isSel ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.24) : Qt.rgba(1, 1, 1, 0.06)
+                color: isSel ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.24) : Qt.rgba(1, 1, 1, 0.06)
                 border.width: isSel ? 1 : 0
-                border.color: Bridge.accentColor
+                border.color: root.accentCol
 
                 Item {
                     anchors.fill: parent
@@ -1983,6 +1979,7 @@ Window {
 
                         Image {
                             id: srImg
+                            cache: false
                             anchors.fill: parent
                             source: modelData.iconUrl || ""
                             fillMode: Image.PreserveAspectFit
@@ -1996,7 +1993,7 @@ Window {
                         SysIcon {
                             anchors.centerIn: parent
                             kind: modelData.sysIcon || "search"
-                            iconColor: Bridge.accentColor
+                            iconColor: root.accentCol
                             width: 13 * root.s
                             height: 13 * root.s
                             visible: srImg.status !== Image.Ready || String(modelData.iconUrl || "") === ""
@@ -2065,102 +2062,108 @@ Window {
         }
 
         // Right-Click Context Menu for Selected Search Result
-        Rectangle {
+        Loader {
             width: srCol.width
-            height: (root.ctxSearchActions.length * 28 + 28) * root.s
-            radius: 10 * root.s
-            color: Qt.rgba(1, 1, 1, 0.09)
-            border.width: 1
-            border.color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.42)
-            visible: root.ctxSearchIdx >= 0 && root.ctxSearchActions.length > 0
-            clip: true
+            visible: active
+            asynchronous: false
+            active: root.ctxSearchIdx >= 0 && root.ctxSearchActions.length > 0
+            sourceComponent: Rectangle {
+                height: (root.ctxSearchActions.length * 28 + 28) * root.s
+                radius: 10 * root.s
+                color: Qt.rgba(1, 1, 1, 0.09)
+                border.width: 1
+                border.color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.42)
+                clip: true
 
-            Column {
-                anchors.fill: parent
-                anchors.margins: 5 * root.s
-                spacing: 3 * root.s
+                Column {
+                    anchors.fill: parent
+                    anchors.margins: 5 * root.s
+                    spacing: 3 * root.s
 
-                Item {
-                    width: parent.width
-                    height: 18 * root.s
-
-                    Row {
-                        anchors.left: parent.left
-                        anchors.leftMargin: 4 * root.s
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: 6 * root.s
-
-                        Image {
-                            width: 13 * root.s
-                            height: 13 * root.s
-                            source: root.ctxSearchIconUrl
-                            fillMode: Image.PreserveAspectFit
-                            smooth: true
-                            mipmap: true
-                            anchors.verticalCenter: parent.verticalCenter
-                            visible: status === Image.Ready && root.ctxSearchIconUrl !== ""
-                        }
-
-                        Text {
-                            text: root.ctxSearchName + " Seçenekleri"
-                            color: Bridge.accentColor
-                            font.pixelSize: 9.5 * root.s
-                            font.bold: true
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                    }
-
-                    Rectangle {
-                        width: 16 * root.s
-                        height: 16 * root.s
-                        radius: 8 * root.s
-                        color: Qt.rgba(1, 1, 1, 0.14)
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                        SysIcon {
-                            anchors.centerIn: parent
-                            kind: "close"
-                            iconColor: Bridge.textColor
-                            width: 8.5 * root.s
-                            height: 8.5 * root.s
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            onClicked: root.ctxSearchIdx = -1
-                        }
-                    }
-                }
-
-                Repeater {
-                    model: root.ctxSearchActions
-                    Rectangle {
+                    Item {
                         width: parent.width
-                        height: 25 * root.s
-                        radius: 7 * root.s
-                        color: srActHover.containsMouse
-                            ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.26)
-                            : Qt.rgba(1, 1, 1, 0.05)
+                        height: 18 * root.s
 
-                        MarqueeText {
+                        Row {
                             anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.leftMargin: 9 * root.s
-                            anchors.rightMargin: 9 * root.s
+                            anchors.leftMargin: 4 * root.s
                             anchors.verticalCenter: parent.verticalCenter
-                            text: modelData.label
-                            color: Bridge.textColor
-                            fontPixelSize: 9.8 * root.s
-                            fontBold: srActHover.containsMouse
+                            spacing: 6 * root.s
+
+                            Image {
+                                width: 13 * root.s
+                                height: 13 * root.s
+                                source: root.ctxSearchIconUrl
+                                asynchronous: true
+                                sourceSize: Qt.size(Math.max(1, Math.ceil(width * Screen.devicePixelRatio)),
+                                                    Math.max(1, Math.ceil(height * Screen.devicePixelRatio)))
+                                fillMode: Image.PreserveAspectFit
+                                smooth: true
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: status === Image.Ready && root.ctxSearchIconUrl !== ""
+                            }
+
+                            Text {
+                                text: root.ctxSearchName + " Seçenekleri"
+                                color: root.accentCol
+                                font.pixelSize: 9.5 * root.s
+                                font.bold: true
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
                         }
 
-                        MouseArea {
-                            id: srActHover
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            onClicked: {
-                                var targetCmd = modelData.cmd;
-                                root.ctxSearchIdx = -1;
-                                Bridge.executeSearchResult(targetCmd);
+                        Rectangle {
+                            width: 16 * root.s
+                            height: 16 * root.s
+                            radius: 8 * root.s
+                            color: Qt.rgba(1, 1, 1, 0.14)
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            SysIcon {
+                                anchors.centerIn: parent
+                                kind: "close"
+                                iconColor: Bridge.textColor
+                                width: 8.5 * root.s
+                                height: 8.5 * root.s
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: root.ctxSearchIdx = -1
+                            }
+                        }
+                    }
+
+                    Repeater {
+                        model: root.ctxSearchActions
+                        Rectangle {
+                            width: parent.width
+                            height: 25 * root.s
+                            radius: 7 * root.s
+                            color: srActHover.containsMouse
+                                ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.26)
+                                : Qt.rgba(1, 1, 1, 0.05)
+
+                            MarqueeText {
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.leftMargin: 9 * root.s
+                                anchors.rightMargin: 9 * root.s
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: modelData.label
+                                color: Bridge.textColor
+                                fontPixelSize: 9.8 * root.s
+                                fontBold: srActHover.containsMouse
+                            }
+
+                            MouseArea {
+                                id: srActHover
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                onClicked: {
+                                    var targetCmd = modelData.cmd;
+                                    root.ctxSearchIdx = -1;
+                                    Bridge.executeSearchResult(targetCmd);
+                                }
                             }
                         }
                     }
@@ -2281,7 +2284,8 @@ Window {
             root.powerMenuOpen = false;
             root.btSettingsOpen = false;
             root.notifMutedOpen = false;
-            root.ccPage = root.tabIndexOf(Bridge.defaultCcTab);
+            root.animateTabSwitch = false;
+            root.pendingCcFocus = false;
             root.ctxTaskIdx = -1;
             root.ctxAppIdx = -1;
             root.ctxSearchIdx = -1;
@@ -2296,9 +2300,8 @@ Window {
             }
         } else if (root.subMenu === "") {
             Bridge.requestWindowActivate();
-            var initPage = root.tabIndexOf(Bridge.defaultCcTab);
-            root.ccPage = initPage;
-            var initTab = root.getTabId(initPage);
+            var initTab = root.activeTabId;
+            Qt.callLater(root.enableTabSwitchAnimation);
             Bridge.setTaskManagerActive(initTab === "tasks");
             if (initTab !== "calendar") {
                 root.focusCcSearch();
@@ -2378,6 +2381,11 @@ Window {
             Bridge.setInputRegion(0, 0, 0, 0);
             return;
         }
+        Qt.callLater(root.applyVisibleMask);
+    }
+
+    function applyVisibleMask() {
+        if (mode === "hidden" || root.fsMasked) return;
         var effW = Math.max(pill.width, root.targetW);
         var effH = Math.max(pill.height, root.targetH);
         var left = Math.round((root.width - effW) / 2 + root.centerOffset);
@@ -2468,14 +2476,9 @@ Window {
                 color: Qt.darker(Bridge.bgColor, 1.18 + index * 0.14)
                 border.width: 1
                 border.color: index === 0
-                    ? Qt.rgba(Bridge.coverColor1.r, Bridge.coverColor1.g, Bridge.coverColor1.b, 0.52)
+                    ? Qt.rgba(root.mediaColor1.r, root.mediaColor1.g, root.mediaColor1.b, 0.52)
                     : Qt.rgba(1, 1, 1, 0.24)
                 clip: true
-
-                Behavior on border.color {
-                    enabled: !Bridge.reduceMotion
-                    ColorAnimation { duration: 220 }
-                }
 
                 // Peeking bottom lip showing queued task icon & name right behind the Dynamic Island
                 Row {
@@ -2492,6 +2495,9 @@ Window {
                         height: 7.5 * root.s
                         anchors.verticalCenter: parent.verticalCenter
                         source: modelData.iconUrl || ""
+                        asynchronous: true
+                        sourceSize: Qt.size(Math.max(1, Math.ceil(width * Screen.devicePixelRatio)),
+                                            Math.max(1, Math.ceil(height * Screen.devicePixelRatio)))
                         fillMode: Image.PreserveAspectFit
                         smooth: true
                         visible: !modelData.isClock && status === Image.Ready
@@ -2501,7 +2507,7 @@ Window {
                         height: 7.5 * root.s
                         anchors.verticalCenter: parent.verticalCenter
                         kind: modelData.isClock ? "clock" : "music"
-                        iconColor: Bridge.accentColor
+                        iconColor: root.accentCol
                         visible: modelData.isClock || String(modelData.iconUrl || "") === ""
                     }
                     Text {
@@ -2592,7 +2598,7 @@ Window {
                 color: index === 0 ? Bridge.bgColor : Qt.darker(Bridge.bgColor, 1.12 + index * 0.08)
                 border.width: index === 0 ? 1.2 : 1
                 border.color: index === 0
-                    ? Qt.rgba(Bridge.coverColor1.r, Bridge.coverColor1.g, Bridge.coverColor1.b, 0.58)
+                    ? Qt.rgba(root.mediaColor1.r, root.mediaColor1.g, root.mediaColor1.b, 0.58)
                     : Qt.rgba(1, 1, 1, 0.28)
                 clip: true
 
@@ -2614,16 +2620,18 @@ Window {
                         id: taskImg
                         anchors.fill: parent
                         source: modelData.iconUrl || ""
+                        asynchronous: true
+                        sourceSize: Qt.size(Math.max(1, Math.ceil(width * Screen.devicePixelRatio)),
+                                            Math.max(1, Math.ceil(height * Screen.devicePixelRatio)))
                         fillMode: Image.PreserveAspectFit
                         smooth: true
-                        mipmap: true
                         visible: !modelData.isClock && status === Image.Ready
                     }
 
                     SysIcon {
                         anchors.fill: parent
                         kind: modelData.isClock ? "clock" : "music"
-                        iconColor: Bridge.accentColor
+                        iconColor: root.accentCol
                         visible: modelData.isClock || taskImg.status !== Image.Ready
                     }
                 }
@@ -3014,7 +3022,7 @@ Window {
                 SysIcon {
                     id: islSearchIcon
                     kind: "search"
-                    iconColor: Bridge.accentColor
+                    iconColor: root.accentCol
                     width: 13 * root.s
                     height: 13 * root.s
                     anchors.left: parent.left
@@ -3088,8 +3096,13 @@ Window {
                 }
             }
 
-            SearchResultsList {
-                visible: root.isSearching && Bridge.searchResults.length > 0
+            Loader {
+                width: parent.width
+                visible: active
+                asynchronous: false
+                active: root.mode !== "control_center" && root.isSearching && Bridge.searchResults.length > 0
+                sourceComponent: SearchResultsList {
+                }
             }
         }
 
@@ -3114,10 +3127,22 @@ Window {
             }
 
             Timer {
-                interval: 10000
-                running: true
-                repeat: true
-                onTriggered: clockTxt.text = root.formatClockStr()
+                id: minuteClock
+                readonly property bool needed: root.effectsVisible && !root.isSearching
+                    && (root.mode === "idle"
+                        || (root.mode === "media_compact" && Bridge.primaryTaskKind === "clock")
+                        || (root.mode === "media_expanded" && Bridge.expandedShowClock))
+                function refresh() {
+                    stop();
+                    if (!needed) return;
+                    const now = new Date();
+                    clockTxt.text = root.formatClockStr();
+                    interval = (60 - now.getSeconds()) * 1000 - now.getMilliseconds() + 50;
+                    start();
+                }
+                onNeededChanged: refresh()
+                Component.onCompleted: refresh()
+                onTriggered: refresh()
             }
         }
 
@@ -3157,16 +3182,18 @@ Window {
                     id: cmpAppImg
                     anchors.fill: parent
                     source: Bridge.playerIconUrl
+                    asynchronous: true
+                    sourceSize: Qt.size(Math.max(1, Math.ceil(width * Screen.devicePixelRatio)),
+                                        Math.max(1, Math.ceil(height * Screen.devicePixelRatio)))
                     fillMode: Image.PreserveAspectFit
                     smooth: true
-                    mipmap: true
                     visible: status === Image.Ready
                 }
 
                 SysIcon {
                     anchors.fill: parent
                     kind: "music"
-                    iconColor: Bridge.accentColor
+                    iconColor: root.accentCol
                     visible: cmpAppImg.status !== Image.Ready
                 }
             }
@@ -3197,11 +3224,11 @@ Window {
                         width: 2.5 * root.s
                         height: Bridge.isPlaying ? (6 + (index * 3) % 10) * root.s : 4 * root.s
                         radius: 1.5
-                        color: Bridge.accentColor
+                        color: root.accentCol
                         anchors.verticalCenter: parent.verticalCenter
 
                         SequentialAnimation on height {
-                            running: Bridge.isPlaying && root.mode === "media_compact" && !root.isSearching && (!root.fsHidden || root.fsPeek || Bridge.cursorPeek)
+                            running: root.effectsVisible && Bridge.isPlaying && root.mode === "media_compact" && !root.isSearching && (!root.fsHidden || root.fsPeek || Bridge.cursorPeek)
                             loops: Animation.Infinite
                             NumberAnimation { to: (12 - (index * 2)) * root.s; duration: 240 + index * 70 }
                             NumberAnimation { to: (4 + index * 2) * root.s; duration: 240 + index * 60 }
@@ -3212,7 +3239,7 @@ Window {
         }
 
         // 3. EXPANDED MEDIA & CLOCK VIEW (seek bar + wheel task cycling + stacked cards behind island!)
-        Item {
+        Loader {
             anchors.centerIn: parent
             width: 296 * root.s
             height: 78 * root.s
@@ -3223,207 +3250,188 @@ Window {
                 enabled: !Bridge.reduceMotion
                 NumberAnimation { duration: 95; easing.type: Easing.OutQuad }
             }
+            asynchronous: false
+            active: enabled || opacity > 0.01
+            sourceComponent: Item {
 
-            MediaBgEffect {
-                cornerRadius: pill.radius
-                visible: !Bridge.expandedShowClock
-            }
-
-            MouseArea {
-                anchors.fill: parent
-                acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
-                onClicked: function(mouse) {
-                    if (mouse.button === Qt.RightButton) {
-                        Bridge.openGuiSettings();
-                    } else if (mouse.button === Qt.MiddleButton) {
-                        Bridge.mediaPlayPause();
-                    } else {
-                        Bridge.onPillClicked();
-                    }
+                MediaBgEffect {
+                    cornerRadius: pill.radius
+                    visible: !Bridge.expandedShowClock
                 }
-            }
 
-            Item {
-                id: expTaskStage
-                anchors.fill: parent
-                opacity: root.taskSwitchOpacity
-                transform: [
-                    Scale {
-                        origin.x: expTaskStage.width * 0.5
-                        origin.y: expTaskStage.height * 0.5
-                        xScale: root.taskSwitchScale
-                        yScale: root.taskSwitchScale
-                    },
-                    Translate {
-                        y: root.taskSwitchOffset
-                    }
-                ]
-
-            // Expanded Clock & Date Card (Shown when user cycles to the Clock task via Mouse Wheel!)
-            Item {
-                anchors.fill: parent
-                anchors.margins: 12 * root.s
-                visible: Bridge.expandedShowClock
-
-                Row {
-                    anchors.left: parent.left
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 10 * root.s
-
-                    Rectangle {
-                        width: 38 * root.s
-                        height: 38 * root.s
-                        radius: 19 * root.s
-                        color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.18)
-                        anchors.verticalCenter: parent.verticalCenter
-
-                        SysIcon {
-                            anchors.centerIn: parent
-                            kind: "clock"
-                            iconColor: Bridge.accentColor
-                            width: 19 * root.s
-                            height: 19 * root.s
-                        }
-                    }
-
-                    Column {
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: 2 * root.s
-
-                        Text {
-                            text: clockTxt.text
-                            color: Bridge.textColor
-                            font.family: root.activeClockFont !== "" ? root.activeClockFont : root.defaultFontFamily
-                            font.pixelSize: (Bridge.fontSize + 7) * root.s
-                            font.bold: true
-                        }
-
-                        Text {
-                            text: Bridge.todayDateStr
-                            color: "#cbd5e1"
-                            font.pixelSize: 10 * root.s
-                            font.bold: true
+                MouseArea {
+                    anchors.fill: parent
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+                    onClicked: function(mouse) {
+                        if (mouse.button === Qt.RightButton) {
+                            Bridge.openGuiSettings();
+                        } else if (mouse.button === Qt.MiddleButton) {
+                            Bridge.mediaPlayPause();
+                        } else {
+                            Bridge.onPillClicked();
                         }
                     }
                 }
-
-                Text {
-                    anchors.right: parent.right
-                    anchors.bottom: parent.bottom
-                    text: Bridge.compactStatusText
-                    color: "#94a3b8"
-                    font.pixelSize: 8.8 * root.s
-                    font.bold: true
-                    visible: Bridge.hasSystemStats
-                }
-            }
-
-            Item {
-                anchors.fill: parent
-                anchors.margins: 10 * root.s
-                visible: !Bridge.expandedShowClock
 
                 Item {
-                    id: expTop
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    height: 38 * root.s
-
-                    Rectangle {
-                        id: expArtBox
-                        width: 38 * root.s
-                        height: 38 * root.s
-                        radius: 10 * root.s
-                        color: Qt.rgba(1, 1, 1, 0.10)
-                        anchors.left: parent.left
-                        anchors.leftMargin: 5 * root.s
-                        anchors.verticalCenter: parent.verticalCenter
-
-                        Image {
-                            id: artImg
-                            anchors.fill: parent
-                            anchors.margins: 1
-                            source: Bridge.trackArt !== "" ? Bridge.trackArt : Bridge.playerIconUrl
-                            fillMode: Image.PreserveAspectCrop
-                            asynchronous: true
-                            cache: false
-                            sourceSize.width: 96
-                            sourceSize.height: 96
-                            visible: artImg.status === Image.Ready
+                    id: expTaskStage
+                    anchors.fill: parent
+                    opacity: root.taskSwitchOpacity
+                    transform: [
+                        Scale {
+                            origin.x: expTaskStage.width * 0.5
+                            origin.y: expTaskStage.height * 0.5
+                            xScale: root.taskSwitchScale
+                            yScale: root.taskSwitchScale
+                        },
+                        Translate {
+                            y: root.taskSwitchOffset
                         }
+                    ]
 
-                        SysIcon {
-                            anchors.centerIn: parent
-                            kind: "music"
-                            iconColor: Bridge.accentColor
-                            width: 18 * root.s
-                            height: 18 * root.s
-                            visible: artImg.status !== Image.Ready
-                        }
-                    }
+                // Expanded Clock & Date Card (Shown when user cycles to the Clock task via Mouse Wheel!)
+                Item {
+                    anchors.fill: parent
+                    anchors.margins: 12 * root.s
+                    visible: Bridge.expandedShowClock
 
                     Row {
-                        id: expBtnRow
-                        spacing: 5 * root.s
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 10 * root.s
+
+                        Rectangle {
+                            width: 38 * root.s
+                            height: 38 * root.s
+                            radius: 19 * root.s
+                            color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.18)
+                            anchors.verticalCenter: parent.verticalCenter
+
+                            SysIcon {
+                                anchors.centerIn: parent
+                                kind: "clock"
+                                iconColor: root.accentCol
+                                width: 19 * root.s
+                                height: 19 * root.s
+                            }
+                        }
+
+                        Column {
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 2 * root.s
+
+                            Text {
+                                text: clockTxt.text
+                                color: Bridge.textColor
+                                font.family: root.activeClockFont !== "" ? root.activeClockFont : root.defaultFontFamily
+                                font.pixelSize: (Bridge.fontSize + 7) * root.s
+                                font.bold: true
+                            }
+
+                            Text {
+                                text: Bridge.todayDateStr
+                                color: "#cbd5e1"
+                                font.pixelSize: 10 * root.s
+                                font.bold: true
+                            }
+                        }
+                    }
+
+                    Text {
                         anchors.right: parent.right
-                        anchors.rightMargin: 5 * root.s
-                        anchors.verticalCenter: parent.verticalCenter
-                        anchors.verticalCenterOffset: 3 * root.s
-
-                        Rectangle {
-                            width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
-                            color: Qt.rgba(0, 0, 0, 0.35)
-                            border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.16)
-                            MediaIcon { kind: "prev"; iconColor: Bridge.textColor; width: 11 * root.s; height: 11 * root.s }
-                            MouseArea { anchors.fill: parent; onClicked: Bridge.mediaPrev() }
-                        }
-                        Rectangle {
-                            width: 26 * root.s; height: 26 * root.s; radius: 13 * root.s
-                            color: Bridge.coverColor1
-                            Behavior on color { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 220 } }
-                            MediaIcon { kind: Bridge.isPlaying ? "pause" : "play"; iconColor: "#0d0e13"; width: 12 * root.s; height: 12 * root.s }
-                            MouseArea { anchors.fill: parent; onClicked: Bridge.mediaPlayPause() }
-                        }
-                        Rectangle {
-                            width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
-                            color: Qt.rgba(0, 0, 0, 0.35)
-                            border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.16)
-                            MediaIcon { kind: "next"; iconColor: Bridge.textColor; width: 11 * root.s; height: 11 * root.s }
-                            MouseArea { anchors.fill: parent; onClicked: Bridge.mediaNext() }
-                        }
-                    }
-
-                    Column {
-                        anchors.left: expArtBox.right
-                        anchors.right: expBtnRow.left
-                        anchors.leftMargin: 8 * root.s
-                        anchors.rightMargin: 8 * root.s
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: 2 * root.s
-
-                        MarqueeText {
-                            text: Bridge.trackTitle || "Medya"
-                            color: Bridge.textColor
-                            fontPixelSize: (Bridge.fontSize + 1) * root.s
-                            fontBold: true
-                            width: parent.width
-                        }
-
-                        MarqueeText {
-                            text: Bridge.trackArtist
-                            color: "#cbd5e1"
-                            fontPixelSize: Math.max(9, Bridge.fontSize - 1) * root.s
-                            width: parent.width
-                        }
+                        anchors.bottom: parent.bottom
+                        text: Bridge.compactStatusText
+                        color: "#94a3b8"
+                        font.pixelSize: 8.8 * root.s
+                        font.bold: true
+                        visible: Bridge.hasSystemStats
                     }
                 }
 
-                MediaSeekBar {
-                    anchors.bottom: parent.bottom
-                    visible: Bridge.trackLenSec > 0
+                Item {
+                    anchors.fill: parent
+                    anchors.margins: 10 * root.s
+                    visible: !Bridge.expandedShowClock
+
+                    Item {
+                        id: expTop
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        height: 38 * root.s
+
+                        MediaCover {
+                            id: expArtBox
+                            width: 38 * root.s
+                            height: width
+                            anchors.left: parent.left
+                            anchors.leftMargin: 5 * root.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            artInset: 1
+                            fallbackIconSize: 18 * root.s
+                        }
+
+                        Row {
+                            id: expBtnRow
+                            spacing: 5 * root.s
+                            anchors.right: parent.right
+                            anchors.rightMargin: 5 * root.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.verticalCenterOffset: 3 * root.s
+
+                            Rectangle {
+                                width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
+                                color: Qt.rgba(0, 0, 0, 0.35)
+                                border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.16)
+                                MediaIcon { kind: "prev"; iconColor: Bridge.textColor; width: 11 * root.s; height: 11 * root.s }
+                                MouseArea { anchors.fill: parent; onClicked: Bridge.mediaPrev() }
+                            }
+                            Rectangle {
+                                width: 26 * root.s; height: 26 * root.s; radius: 13 * root.s
+                                color: root.mediaColor1
+                                MediaIcon { kind: Bridge.isPlaying ? "pause" : "play"; iconColor: "#0d0e13"; width: 12 * root.s; height: 12 * root.s }
+                                MouseArea { anchors.fill: parent; onClicked: Bridge.mediaPlayPause() }
+                            }
+                            Rectangle {
+                                width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
+                                color: Qt.rgba(0, 0, 0, 0.35)
+                                border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.16)
+                                MediaIcon { kind: "next"; iconColor: Bridge.textColor; width: 11 * root.s; height: 11 * root.s }
+                                MouseArea { anchors.fill: parent; onClicked: Bridge.mediaNext() }
+                            }
+                        }
+
+                        Column {
+                            anchors.left: expArtBox.right
+                            anchors.right: expBtnRow.left
+                            anchors.leftMargin: 8 * root.s
+                            anchors.rightMargin: 8 * root.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 2 * root.s
+
+                            MarqueeText {
+                                text: Bridge.trackTitle || "Medya"
+                                color: Bridge.textColor
+                                fontPixelSize: (Bridge.fontSize + 1) * root.s
+                                fontBold: true
+                                width: parent.width
+                            }
+
+                            MarqueeText {
+                                text: Bridge.trackArtist
+                                color: "#cbd5e1"
+                                fontPixelSize: Math.max(9, Bridge.fontSize - 1) * root.s
+                                width: parent.width
+                            }
+                        }
+                    }
+
+                    MediaSeekBar {
+                        anchors.bottom: parent.bottom
+                        visible: Bridge.trackLenSec > 0
+                    }
                 }
-            }
+                }
             }
         }
 
@@ -3437,7 +3445,7 @@ Window {
             SysIcon {
                 id: sldIcon
                 kind: Bridge.sliderIcon
-                iconColor: Bridge.sliderIcon === "brightness" ? "#fbbf24" : Bridge.accentColor
+                iconColor: Bridge.sliderIcon === "brightness" ? "#fbbf24" : root.accentCol
                 width: 15 * root.s
                 height: 15 * root.s
                 anchors.left: parent.left
@@ -3477,13 +3485,13 @@ Window {
                     width: parent.width * parent.animFrac
                     height: parent.height
                     radius: parent.radius
-                    color: Bridge.sliderIcon === "brightness" ? "#fbbf24" : Bridge.accentColor
+                    color: Bridge.sliderIcon === "brightness" ? "#fbbf24" : root.accentCol
                 }
             }
         }
 
         // 5. NOTIFICATION VIEW
-        Item {
+        Loader {
             anchors.centerIn: parent
             width: ((Bridge.notifActions.length > 0 ? 300 : 276) - 22) * root.s
             height: (Bridge.notifActions.length > 0 ? 74 : 48) * root.s
@@ -3494,133 +3502,140 @@ Window {
                 enabled: !Bridge.reduceMotion
                 NumberAnimation { duration: 95; easing.type: Easing.OutQuad }
             }
+            asynchronous: false
+            active: enabled || opacity > 0.01
+            sourceComponent: Item {
 
-            Item {
-                id: notifTopRow
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                height: (Bridge.notifActions.length > 0 ? 44 : parent.height) * (Bridge.notifActions.length > 0 ? root.s : 1)
-
-                Rectangle {
-                    id: notifBadgeBox
-                    width: 26 * root.s
-                    height: 26 * root.s
-                    radius: 13 * root.s
-                    color: Qt.rgba(1, 1, 1, 0.1)
+                Item {
+                    id: notifTopRow
                     anchors.left: parent.left
-                    anchors.verticalCenter: parent.verticalCenter
-                    clip: true
-
-                    Image {
-                        id: notifAppImg
-                        anchors.fill: parent
-                        anchors.margins: 3 * root.s
-                        source: Bridge.notifIconUrl
-                        fillMode: Image.PreserveAspectFit
-                        smooth: true
-                        mipmap: true
-                        visible: Bridge.notifIconUrl !== "" && status === Image.Ready
-                    }
-
-                    SysIcon {
-                        anchors.centerIn: parent
-                        kind: "bell"
-                        iconColor: Bridge.accentColor
-                        width: 14 * root.s
-                        height: 14 * root.s
-                        visible: Bridge.notifIconUrl === "" || notifAppImg.status !== Image.Ready
-                    }
-                }
-
-                Column {
-                    anchors.left: notifBadgeBox.right
-                    anchors.right: notifCloseBtn.left
-                    anchors.leftMargin: 10 * root.s
-                    anchors.rightMargin: 6 * root.s
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 1
-
-                    MarqueeText {
-                        text: Bridge.notifTitle
-                        color: Bridge.textColor
-                        fontPixelSize: Bridge.fontSize * root.s
-                        fontBold: true
-                        width: parent.width
-                    }
-
-                    MarqueeText {
-                        text: Bridge.notifBody
-                        color: "#cbd5e1"
-                        fontPixelSize: Math.max(9, Bridge.fontSize - 1) * root.s
-                        width: parent.width
-                    }
-                }
-
-                Rectangle {
-                    id: notifCloseBtn
-                    width: 16 * root.s
-                    height: 16 * root.s
-                    radius: 8 * root.s
-                    anchors.top: parent.top
                     anchors.right: parent.right
-                    anchors.topMargin: 5 * root.s
-                    color: notifCloseMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.24) : Qt.rgba(1, 1, 1, 0.12)
+                    anchors.top: parent.top
+                    height: (Bridge.notifActions.length > 0 ? 44 : parent.height) * (Bridge.notifActions.length > 0 ? root.s : 1)
 
-                    Text {
-                        anchors.centerIn: parent
-                        text: "✕"
-                        color: Bridge.textColor
-                        font.pixelSize: 9 * root.s
-                        font.bold: true
-                    }
-
-                    MouseArea {
-                        id: notifCloseMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        onClicked: Bridge.dismissNotification()
-                    }
-                }
-            }
-
-            Row {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                anchors.bottomMargin: 6 * root.s
-                height: 22 * root.s
-                spacing: 6 * root.s
-                visible: Bridge.notifActions.length > 0
-
-                Repeater {
-                    model: Bridge.notifActions
                     Rectangle {
-                        property int acnt: Math.max(1, Bridge.notifActions.length)
-                        width: (parent.width - (acnt - 1) * 6 * root.s) / acnt
-                        height: 22 * root.s
-                        radius: 11 * root.s
-                        color: nActMouse.containsMouse
-                            ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.32)
-                            : Qt.rgba(1, 1, 1, 0.12)
-                        border.width: 1
-                        border.color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.45)
+                        id: notifBadgeBox
+                        width: 26 * root.s
+                        height: 26 * root.s
+                        radius: 13 * root.s
+                        color: Qt.rgba(1, 1, 1, 0.1)
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        clip: true
+
+                        Image {
+                            id: notifAppImg
+                            anchors.fill: parent
+                            anchors.margins: 3 * root.s
+                            source: Bridge.notifIconUrl
+                            asynchronous: true
+                            sourceSize: Qt.size(Math.max(1, Math.ceil(width * Screen.devicePixelRatio)),
+                                                Math.max(1, Math.ceil(height * Screen.devicePixelRatio)))
+                            cache: false
+                            fillMode: Image.PreserveAspectFit
+                            smooth: true
+                            visible: Bridge.notifIconUrl !== "" && status === Image.Ready
+                        }
+
+                        SysIcon {
+                            anchors.centerIn: parent
+                            kind: "bell"
+                            iconColor: root.accentCol
+                            width: 14 * root.s
+                            height: 14 * root.s
+                            visible: Bridge.notifIconUrl === "" || notifAppImg.status !== Image.Ready
+                        }
+                    }
+
+                    Column {
+                        anchors.left: notifBadgeBox.right
+                        anchors.right: notifCloseBtn.left
+                        anchors.leftMargin: 10 * root.s
+                        anchors.rightMargin: 6 * root.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 1
 
                         MarqueeText {
-                            anchors.centerIn: parent
-                            width: parent.width - 10 * root.s
-                            text: modelData.label || ""
+                            text: Bridge.notifTitle
                             color: Bridge.textColor
-                            fontPixelSize: 9.5 * root.s
+                            fontPixelSize: Bridge.fontSize * root.s
                             fontBold: true
-                            horizontalAlignment: Text.AlignHCenter
+                            width: parent.width
+                        }
+
+                        MarqueeText {
+                            text: Bridge.notifBody
+                            color: "#cbd5e1"
+                            fontPixelSize: Math.max(9, Bridge.fontSize - 1) * root.s
+                            width: parent.width
+                        }
+                    }
+
+                    Rectangle {
+                        id: notifCloseBtn
+                        width: 16 * root.s
+                        height: 16 * root.s
+                        radius: 8 * root.s
+                        anchors.top: parent.top
+                        anchors.right: parent.right
+                        anchors.topMargin: 5 * root.s
+                        color: notifCloseMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.24) : Qt.rgba(1, 1, 1, 0.12)
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "✕"
+                            color: Bridge.textColor
+                            font.pixelSize: 9 * root.s
+                            font.bold: true
                         }
 
                         MouseArea {
-                            id: nActMouse
+                            id: notifCloseMouse
                             anchors.fill: parent
                             hoverEnabled: true
-                            onClicked: Bridge.invokeCurrentNotificationAction(modelData.key)
+                            onClicked: Bridge.dismissNotification()
+                        }
+                    }
+                }
+
+                Row {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 6 * root.s
+                    height: 22 * root.s
+                    spacing: 6 * root.s
+                    visible: Bridge.notifActions.length > 0
+
+                    Repeater {
+                        model: Bridge.notifActions
+                        Rectangle {
+                            property int acnt: Math.max(1, Bridge.notifActions.length)
+                            width: (parent.width - (acnt - 1) * 6 * root.s) / acnt
+                            height: 22 * root.s
+                            radius: 11 * root.s
+                            color: nActMouse.containsMouse
+                                ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.32)
+                                : Qt.rgba(1, 1, 1, 0.12)
+                            border.width: 1
+                            border.color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.45)
+
+                            MarqueeText {
+                                anchors.centerIn: parent
+                                width: parent.width - 10 * root.s
+                                text: modelData.label || ""
+                                color: Bridge.textColor
+                                fontPixelSize: 9.5 * root.s
+                                fontBold: true
+                                horizontalAlignment: Text.AlignHCenter
+                            }
+
+                            MouseArea {
+                                id: nActMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                onClicked: Bridge.invokeCurrentNotificationAction(modelData.key)
+                            }
                         }
                     }
                 }
@@ -3628,12 +3643,11 @@ Window {
         }
 
         // 6. CONTROL CENTER MAIN VIEW (page 1 = controls, page 2 = apps and extra toggles)
-        Column {
+        Loader {
             id: ccMainCol
             anchors.horizontalCenter: parent.horizontalCenter
             y: 12 * root.s
             width: root.ccContentW
-            spacing: 8 * root.s
             opacity: (root.mode === "control_center" && root.subMenu === "") ? 1.0 : 0.0
             visible: (root.mode === "control_center" && root.subMenu === "") || opacity > 0.02
             enabled: root.mode === "control_center" && root.subMenu === ""
@@ -3641,2704 +3655,22 @@ Window {
                 enabled: !Bridge.reduceMotion
                 NumberAnimation { duration: 90; easing.type: Easing.OutQuad }
             }
-
-            // Top Header: stats (or the search box when every stat is hidden) + Power + Settings
-            Item {
-                id: ccHeader
-                width: parent.width
-                height: 28 * root.s
-
-                WheelHandler {
-                    target: null
-                    acceptedDevices: PointerDevice.AllDevices
-                    orientation: Qt.Vertical | Qt.Horizontal
-                    onWheel: function(event) {
-                        root.switchPageByWheel(event);
-                        event.accepted = true;
-                    }
-                }
-
-                CcSearchBar {
-                    id: ccSearchTop
-                    anchors.left: parent.left
-                    anchors.right: topActionBtns.left
-                    anchors.rightMargin: 8 * root.s
-                    anchors.verticalCenter: parent.verticalCenter
-                    height: 28 * root.s
-                }
-
-                Row {
-                    id: topActionBtns
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 6 * root.s
-
-                    Rectangle {
-                        width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
-                        color: root.powerMenuOpen ? "#ef4444" : Qt.rgba(239/255, 68/255, 68/255, 0.22)
-                        visible: Bridge.powerButtons.length > 0
-                        SysIcon {
-                            anchors.centerIn: parent
-                            kind: "power"
-                            iconColor: "#ffffff"
-                            width: 12 * root.s
-                            height: 12 * root.s
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            onClicked: root.powerMenuOpen = !root.powerMenuOpen
-                        }
-                    }
-
-                    Rectangle {
-                        width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
-                        color: root.ccEditMode ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.1)
-                        visible: root.activeTabId === "controls" || root.activeTabId === "apps" || root.ccEditMode
-                        SysIcon {
-                            anchors.centerIn: parent
-                            kind: "edit"
-                            iconColor: root.ccEditMode ? "#0d0e13" : Bridge.textColor
-                            width: 12 * root.s
-                            height: 12 * root.s
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            onClicked: {
-                                root.ctxAppIdx = -1;
-                                if (root.ccEditMode) {
-                                    var kt = root.activeTabId;
-                                    Bridge.cancelCcEdit();
-                                    root.ccEditMode = false;
-                                    root.ccPage = root.tabIndexOf(kt);
-                                } else {
-                                    Bridge.beginCcEdit();
-                                    root.ccEditMode = true;
-                                }
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
-                        color: Qt.rgba(1, 1, 1, 0.1)
-                        SysIcon {
-                            anchors.centerIn: parent
-                            kind: "settings"
-                            iconColor: Bridge.textColor
-                            width: 12 * root.s
-                            height: 12 * root.s
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            onClicked: Bridge.openGuiSettings()
-                        }
-                    }
-                }
+            asynchronous: false
+            active: enabled || opacity > 0.01
+            focus: true
+            onLoaded: {
+                if (root.pendingCcFocus && root.activeTabId !== "calendar") root.focusCcSearch();
             }
-
-            // Customizable Dynamic Power Menu Row
-            Row {
-                width: parent.width
-                height: (Bridge.powerCompact ? 32 : 40) * root.s
-                spacing: 6 * root.s
-                visible: root.powerMenuOpen && Bridge.powerButtons.length > 0
-
-                Repeater {
-                    model: Bridge.powerButtons
-                    Rectangle {
-                        id: pwrBtnItem
-                        property int cnt: Math.max(1, Bridge.powerButtons.length)
-                        width: (parent.width - (cnt - 1) * 6 * root.s) / cnt
-                        height: (Bridge.powerCompact ? 32 : 40) * root.s
-                        radius: 9 * root.s
-                        color: modelData.tone === "danger"
-                            ? Qt.rgba(239/255, 68/255, 68/255, 0.25)
-                            : (modelData.tone === "warn" ? Qt.rgba(245/255, 158/255, 11/255, 0.22) : Qt.rgba(1, 1, 1, 0.09))
-                        border.width: (modelData.tone === "danger" || modelData.tone === "warn") ? 1 : 0
-                        border.color: modelData.tone === "danger"
-                            ? Qt.rgba(239/255, 68/255, 68/255, 0.5)
-                            : Qt.rgba(245/255, 158/255, 11/255, 0.45)
-
-                        property color itemFg: modelData.tone === "danger"
-                            ? "#f87171"
-                            : (modelData.tone === "warn" ? "#fbbf24" : Bridge.textColor)
-
-                        SysIcon {
-                            anchors.centerIn: parent
-                            kind: modelData.icon
-                            iconColor: pwrBtnItem.itemFg
-                            width: 14 * root.s
-                            height: 14 * root.s
-                            visible: Bridge.powerCompact
-                        }
-
-                        Column {
-                            anchors.centerIn: parent
-                            width: parent.width - 6 * root.s
-                            spacing: 3 * root.s
-                            visible: !Bridge.powerCompact
-
-                            SysIcon {
-                                kind: modelData.icon
-                                iconColor: pwrBtnItem.itemFg
-                                width: 12 * root.s
-                                height: 12 * root.s
-                                anchors.horizontalCenter: parent.horizontalCenter
-                            }
-                            Text {
-                                width: parent.width
-                                text: modelData.label
-                                color: pwrBtnItem.itemFg
-                                font.pixelSize: 8.5 * root.s
-                                font.bold: true
-                                horizontalAlignment: Text.AlignHCenter
-                                elide: Text.ElideRight
-                            }
-                        }
-
-                        MouseArea {
-                            anchors.fill: parent
-                            onClicked: Bridge.powerAction(modelData.action)
-                        }
-                    }
-                }
-            }
-
-            SearchResultsList {
-                visible: Bridge.searchResults.length > 0
-            }
-
-            // Android-Style In-Island Layout & Menu Customizer Toolbar
-            Rectangle {
-                width: parent.width
-                height: editToolbarCol.implicitHeight + 14 * root.s
-                radius: 11 * root.s
-                color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.09)
-                border.width: 1
-                border.color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.38)
-                visible: root.ccEditMode
-
-                Column {
-                    id: editToolbarCol
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    anchors.margins: 7 * root.s
-                    spacing: 6 * root.s
-
-                    // Row 1: Title + Reset + Done
-                    Item {
-                        width: parent.width
-                        height: 20 * root.s
-
-                        Row {
-                            anchors.left: parent.left
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: 5 * root.s
-                            SysIcon {
-                                kind: "edit"
-                                iconColor: Bridge.accentColor
-                                width: 11 * root.s
-                                height: 11 * root.s
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-                            Text {
-                                text: Bridge.tr.edit_mode_title || "Düzenleme Modu"
-                                color: Bridge.accentColor
-                                font.pixelSize: 9.8 * root.s
-                                font.bold: true
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-                        }
-
-                        Row {
-                            anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: 4 * root.s
-
-                            Rectangle {
-                                width: rstEditTxt.implicitWidth + 11 * root.s
-                                height: 19 * root.s
-                                radius: 9.5 * root.s
-                                color: Qt.rgba(1, 1, 1, 0.11)
-                                Text {
-                                    id: rstEditTxt
-                                    anchors.centerIn: parent
-                                    text: Bridge.tr.btn_reset_layout || "Sıfırla"
-                                    color: Bridge.textColor
-                                    font.pixelSize: 8.3 * root.s
-                                    font.bold: true
-                                }
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: {
-                                        var keepTab = root.activeTabId;
-                                        Bridge.resetCcLayout();
-                                        root.ccPage = root.tabIndexOf(keepTab);
-                                    }
-                                }
-                            }
-
-                            Rectangle {
-                                width: cancelEditTxt.implicitWidth + 11 * root.s
-                                height: 19 * root.s
-                                radius: 9.5 * root.s
-                                color: Qt.rgba(239/255, 68/255, 68/255, 0.24)
-                                Text {
-                                    id: cancelEditTxt
-                                    anchors.centerIn: parent
-                                    text: Bridge.tr.btn_cancel_edit || "İptal"
-                                    color: "#f87171"
-                                    font.pixelSize: 8.3 * root.s
-                                    font.bold: true
-                                }
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: {
-                                        var keepTab = root.activeTabId;
-                                        Bridge.cancelCcEdit();
-                                        root.ccEditMode = false;
-                                        root.ccPage = root.tabIndexOf(keepTab);
-                                    }
-                                }
-                            }
-
-                            Rectangle {
-                                width: saveEditTxt.implicitWidth + 13 * root.s
-                                height: 19 * root.s
-                                radius: 9.5 * root.s
-                                color: Bridge.accentColor
-                                Text {
-                                    id: saveEditTxt
-                                    anchors.centerIn: parent
-                                    text: Bridge.tr.btn_save_edit || "Kaydet"
-                                    color: "#0d0e13"
-                                    font.pixelSize: 8.6 * root.s
-                                    font.bold: true
-                                }
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: {
-                                        var keepTab = root.activeTabId;
-                                        Bridge.saveCcEdit();
-                                        root.ccEditMode = false;
-                                        root.ccPage = root.tabIndexOf(keepTab);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Row 2: Reorder Menus / Tabs
-                    Column {
-                        width: parent.width
-                        spacing: 3 * root.s
-
-                        Text {
-                            text: Bridge.tr.lbl_menu_order || "Menü Sırası"
-                            color: "#94a3b8"
-                            font.pixelSize: 8.2 * root.s
-                            font.bold: true
-                        }
-
-                        Row {
-                            width: parent.width
-                            spacing: 4 * root.s
-                            Repeater {
-                                model: Bridge.ccTabOrder
-                                Rectangle {
-                                    readonly property bool isCur: modelData === root.activeTabId
-                                    width: (parent.width - 16 * root.s) / 5
-                                    height: 22 * root.s
-                                    radius: 7 * root.s
-                                    color: isCur ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.26) : Qt.rgba(1, 1, 1, 0.08)
-                                    border.width: isCur ? 1 : 0
-                                    border.color: Bridge.accentColor
-
-                                    Text {
-                                        anchors.left: parent.left
-                                        anchors.leftMargin: 3 * root.s
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: "‹"
-                                        color: index > 0 ? Bridge.textColor : "#475569"
-                                        font.pixelSize: 10 * root.s
-                                        font.bold: true
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            anchors.margins: -3
-                                            onClicked: {
-                                                if (index > 0) {
-                                                    var keepTab = root.activeTabId;
-                                                    Bridge.moveCcTab(index, -1);
-                                                    root.ccPage = root.tabIndexOf(keepTab);
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    Text {
-                                        anchors.centerIn: parent
-                                        width: parent.width - 20 * root.s
-                                        horizontalAlignment: Text.AlignHCenter
-                                        elide: Text.ElideRight
-                                        text: root.tabShortLabel(modelData)
-                                        color: Bridge.textColor
-                                        font.pixelSize: 7.8 * root.s
-                                        font.bold: true
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            onClicked: {
-                                                if (modelData === "controls" || modelData === "apps") {
-                                                    root.ccPage = index;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    Text {
-                                        anchors.right: parent.right
-                                        anchors.rightMargin: 3 * root.s
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: "›"
-                                        color: index < 4 ? Bridge.textColor : "#475569"
-                                        font.pixelSize: 10 * root.s
-                                        font.bold: true
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            anchors.margins: -3
-                                            onClicked: {
-                                                if (index < 4) {
-                                                    var keepTab = root.activeTabId;
-                                                    Bridge.moveCcTab(index, 1);
-                                                    root.ccPage = root.tabIndexOf(keepTab);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Row 3: Tile Size Selector for Current Page
-                    Row {
-                        width: parent.width
-                        height: 20 * root.s
-                        spacing: 5 * root.s
-
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: (Bridge.tr.lbl_tile_size || "Buton Boyutu") + ":"
-                            color: "#cbd5e1"
-                            font.pixelSize: 8.6 * root.s
-                            font.bold: true
-                        }
-
-                        Repeater {
-                            model: [
-                                { k: "compact", lbl: Bridge.tr.size_compact || "Küçük" },
-                                { k: "normal", lbl: Bridge.tr.size_normal || "Normal" },
-                                { k: "large", lbl: Bridge.tr.size_large || "Geniş" }
-                            ]
-                            Rectangle {
-                                readonly property string curStyle: root.activeTabId === "controls" ? Bridge.ccControlsTileStyle : Bridge.ccAppsTileStyle
-                                readonly property bool sel: curStyle === modelData.k
-                                width: szTxt.implicitWidth + 14 * root.s
-                                height: 19 * root.s
-                                radius: 9.5 * root.s
-                                anchors.verticalCenter: parent.verticalCenter
-                                color: sel ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.10)
-
-                                Text {
-                                    id: szTxt
-                                    anchors.centerIn: parent
-                                    text: modelData.lbl
-                                    color: sel ? "#0d0e13" : Bridge.textColor
-                                    font.pixelSize: 8.4 * root.s
-                                    font.bold: true
-                                }
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: Bridge.setCcTileStyle(root.activeTabId === "controls" ? "controls" : "apps", modelData.k)
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            width: tileLblToggleTxt.implicitWidth + 12 * root.s
-                            height: 19 * root.s
-                            radius: 9.5 * root.s
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: Bridge.showCcTileLabels ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.25) : Qt.rgba(1, 1, 1, 0.10)
-                            Text {
-                                id: tileLblToggleTxt
-                                anchors.centerIn: parent
-                                text: Bridge.tr.btn_sc_labels || "İsimler"
-                                color: Bridge.showCcTileLabels ? Bridge.accentColor : "#94a3b8"
-                                font.pixelSize: 8.2 * root.s
-                                font.bold: true
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                onClicked: Bridge.toggleCcTileLabels()
-                            }
-                        }
-                    }
-
-                    // Row 4 (Apps Page Only): Shortcut Size & Label Toggle
-                    Row {
-                        width: parent.width
-                        height: 20 * root.s
-                        spacing: 5 * root.s
-                        visible: root.activeTabId === "apps"
-
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: (Bridge.tr.lbl_sc_size || "Kısayol Boyutu") + ":"
-                            color: "#cbd5e1"
-                            font.pixelSize: 8.6 * root.s
-                            font.bold: true
-                        }
-
-                        Repeater {
-                            model: [
-                                { k: "compact", lbl: Bridge.tr.size_compact || "Küçük" },
-                                { k: "normal", lbl: Bridge.tr.size_normal || "Normal" },
-                                { k: "large", lbl: Bridge.tr.size_large || "Geniş" }
-                            ]
-                            Rectangle {
-                                readonly property bool sel: Bridge.ccShortcutSize === modelData.k
-                                width: scSzTxt.implicitWidth + 12 * root.s
-                                height: 19 * root.s
-                                radius: 9.5 * root.s
-                                anchors.verticalCenter: parent.verticalCenter
-                                color: sel ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.10)
-
-                                Text {
-                                    id: scSzTxt
-                                    anchors.centerIn: parent
-                                    text: modelData.lbl
-                                    color: sel ? "#0d0e13" : Bridge.textColor
-                                    font.pixelSize: 8.4 * root.s
-                                    font.bold: true
-                                }
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: Bridge.setCcShortcutSize(modelData.k)
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            width: scLblToggleTxt.implicitWidth + 12 * root.s
-                            height: 19 * root.s
-                            radius: 9.5 * root.s
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: Bridge.showShortcutLabels ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.28) : Qt.rgba(1, 1, 1, 0.10)
-                            border.width: Bridge.showShortcutLabels ? 1 : 0
-                            border.color: Bridge.accentColor
-
-                            Text {
-                                id: scLblToggleTxt
-                                anchors.centerIn: parent
-                                text: Bridge.tr.sc_labels_short || "İsimler"
-                                color: Bridge.showShortcutLabels ? Bridge.accentColor : Bridge.textColor
-                                font.pixelSize: 8.4 * root.s
-                                font.bold: true
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                onClicked: Bridge.toggleShortcutLabels()
-                            }
-                        }
-                    }
-                }
-            }
-
-            Item {
-                id: ccPagesBox
-                width: parent.width
-                height: root.activeTabId === "calendar" ? ccCalPage.implicitHeight
-                      : (root.activeTabId === "tasks" ? ccPage0.implicitHeight
-                      : (root.activeTabId === "controls" ? ccPage1.implicitHeight
-                      : (root.activeTabId === "apps" ? ccPage2.implicitHeight : ccPage3.implicitHeight)))
-                clip: true
-
-                // CALENDAR & PLANNER PAGE
-                Column {
-                    id: ccCalPage
-                    width: parent.width
-                    spacing: 6 * root.s
-                    x: (root.idxCalendar - root.ccPage) * (width + 24 * root.s)
-                    opacity: root.ccPage === root.idxCalendar ? 1.0 : 0.0
-                    visible: opacity > 0.01
-                    enabled: root.ccPage === root.idxCalendar
-                    Behavior on x { enabled: !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
-                    Behavior on opacity { NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
-
-                    Row {
-                        width: parent.width
-                        height: 194 * root.s
-                        spacing: 8 * root.s
-
-                        // Left Column: Interactive Month Calendar Grid
-                        Column {
-                            width: 172 * root.s
-                            height: parent.height
-                            spacing: 4 * root.s
-
-                            // Month Header Bar
-                            Item {
-                                width: parent.width
-                                height: 22 * root.s
-
-                                Rectangle {
-                                    width: 20 * root.s
-                                    height: 20 * root.s
-                                    radius: 10 * root.s
-                                    color: calPrevMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.08)
-                                    anchors.left: parent.left
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    Text {
-                                        anchors.centerIn: parent
-                                        text: "‹"
-                                        color: Bridge.textColor
-                                        font.pixelSize: 12 * root.s
-                                        font.bold: true
-                                    }
-                                    MouseArea {
-                                        id: calPrevMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        onClicked: Bridge.calChangeMonth(-1)
-                                    }
-                                }
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: Bridge.calMonthTitle
-                                    color: Bridge.textColor
-                                    font.pixelSize: 10 * root.s
-                                    font.bold: true
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        onClicked: Bridge.calChangeMonth(0)
-                                    }
-                                }
-
-                                Rectangle {
-                                    width: 20 * root.s
-                                    height: 20 * root.s
-                                    radius: 10 * root.s
-                                    color: calNextMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.08)
-                                    anchors.right: parent.right
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    Text {
-                                        anchors.centerIn: parent
-                                        text: "›"
-                                        color: Bridge.textColor
-                                        font.pixelSize: 12 * root.s
-                                        font.bold: true
-                                    }
-                                    MouseArea {
-                                        id: calNextMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        onClicked: Bridge.calChangeMonth(1)
-                                    }
-                                }
-                            }
-
-                            // Weekday Headers Row
-                            Row {
-                                width: parent.width
-                                height: 14 * root.s
-                                spacing: 1.5 * root.s
-                                Repeater {
-                                    model: Bridge.calWeekdayHeaders
-                                    Text {
-                                        width: 23 * root.s
-                                        height: 14 * root.s
-                                        text: modelData
-                                        color: "#94a3b8"
-                                        font.pixelSize: 8 * root.s
-                                        font.bold: true
-                                        horizontalAlignment: Text.AlignHCenter
-                                        verticalAlignment: Text.AlignVCenter
-                                    }
-                                }
-                            }
-
-                            // 42-Cell Days Grid (6 rows x 7 cols)
-                            Grid {
-                                width: parent.width
-                                columns: 7
-                                columnSpacing: 1.5 * root.s
-                                rowSpacing: 2 * root.s
-
-                                Repeater {
-                                    model: Bridge.calDays
-                                    Rectangle {
-                                        width: 23 * root.s
-                                        height: 22 * root.s
-                                        radius: 6 * root.s
-                                        color: modelData.isSelected
-                                            ? Bridge.accentColor
-                                            : (calDayMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : (modelData.isToday ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.22) : Qt.rgba(1, 1, 1, 0.04)))
-                                        border.width: modelData.isToday && !modelData.isSelected ? 1 : 0
-                                        border.color: Bridge.accentColor
-                                        opacity: modelData.inMonth ? 1.0 : 0.38
-
-                                        Text {
-                                            anchors.centerIn: parent
-                                            anchors.verticalCenterOffset: modelData.eventCount > 0 ? (-2 * root.s) : 0
-                                            text: String(modelData.dayNum || "")
-                                            color: modelData.isSelected ? "#0d0e13" : Bridge.textColor
-                                            font.pixelSize: 8.8 * root.s
-                                            font.bold: modelData.isSelected || modelData.isToday
-                                        }
-
-                                        // Event Indicator Dot
-                                        Rectangle {
-                                            width: 4 * root.s
-                                            height: 4 * root.s
-                                            radius: 2 * root.s
-                                            anchors.horizontalCenter: parent.horizontalCenter
-                                            anchors.bottom: parent.bottom
-                                            anchors.bottomMargin: 2 * root.s
-                                            color: modelData.isSelected ? "#0d0e13" : Bridge.accentColor
-                                            visible: modelData.eventCount > 0
-                                        }
-
-                                        MouseArea {
-                                            id: calDayMouse
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            onClicked: Bridge.calSelectDate(modelData.dateStr)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Right Column: Selected Day Plans & Add Plan Form
-                        Column {
-                            width: parent.width - 180 * root.s
-                            height: parent.height
-                            spacing: 5 * root.s
-
-                            // Selected Date Title + Today Button
-                            Item {
-                                width: parent.width
-                                height: 22 * root.s
-
-                                Text {
-                                    anchors.left: parent.left
-                                    anchors.right: calTodayBtn.left
-                                    anchors.rightMargin: 4 * root.s
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: Bridge.calSelectedDateText
-                                    color: Bridge.textColor
-                                    font.pixelSize: 10 * root.s
-                                    font.bold: true
-                                    elide: Text.ElideRight
-                                }
-
-                                Rectangle {
-                                    id: calTodayBtn
-                                    width: 44 * root.s
-                                    height: 19 * root.s
-                                    radius: 9.5 * root.s
-                                    color: calTodayMouse.containsMouse ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.28) : Qt.rgba(1, 1, 1, 0.10)
-                                    anchors.right: parent.right
-                                    anchors.verticalCenter: parent.verticalCenter
-
-                                    Text {
-                                        anchors.centerIn: parent
-                                        text: Bridge.tr.cal_today || "Bugün"
-                                        color: Bridge.accentColor
-                                        font.pixelSize: 8.5 * root.s
-                                        font.bold: true
-                                    }
-
-                                    MouseArea {
-                                        id: calTodayMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        onClicked: Bridge.calChangeMonth(0)
-                                    }
-                                }
-                            }
-
-                            // Add Plan / Event Bar (Time + Title + '+' Button)
-                            Row {
-                                width: parent.width
-                                height: 26 * root.s
-                                spacing: 4 * root.s
-
-                                Rectangle {
-                                    width: 42 * root.s
-                                    height: parent.height
-                                    radius: 7 * root.s
-                                    color: Qt.rgba(1, 1, 1, 0.09)
-                                    border.width: calTimeInput.activeFocus ? 1 : 0
-                                    border.color: Bridge.accentColor
-
-                                    TextInput {
-                                        id: calTimeInput
-                                        property bool _fmtGuard: false
-                                        property string _prevVal: ""
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 4 * root.s
-                                        anchors.rightMargin: 4 * root.s
-                                        verticalAlignment: TextInput.AlignVCenter
-                                        horizontalAlignment: TextInput.AlignHCenter
-                                        color: Bridge.textColor
-                                        font.pixelSize: 9 * root.s
-                                        clip: true
-                                        maximumLength: 5
-                                        onActiveFocusChanged: {
-                                            if (!activeFocus && text !== "") {
-                                                var d = text.replace(/[^0-9]/g, "");
-                                                if (d.length === 1) {
-                                                    text = "0" + d + ":00";
-                                                } else if (d.length === 2) {
-                                                    text = d + ":00";
-                                                } else if (d.length === 3) {
-                                                    text = d.substring(0, 2) + ":0" + d.charAt(2);
-                                                }
-                                            }
-                                            Bridge.setCalInputActive(activeFocus || calTitleInput.activeFocus || text !== "" || calTitleInput.text !== "");
-                                        }
-                                        onTextChanged: {
-                                            if (_fmtGuard) return;
-                                            _fmtGuard = true;
-                                            var isDeleting = text.length < _prevVal.length;
-                                            var raw = text;
-                                            if (isDeleting && _prevVal.length === 3 && _prevVal.charAt(2) === ":" && raw.length === 2) {
-                                                raw = raw.substring(0, 1);
-                                            }
-                                            var digits = raw.replace(/[^0-9]/g, "");
-                                            var valid = "";
-                                            for (var i = 0; i < digits.length && valid.length < 4; i++) {
-                                                var c = digits.charCodeAt(i) - 48;
-                                                var pos = valid.length;
-                                                if (pos === 0) {
-                                                    if (c <= 2) {
-                                                        valid += digits.charAt(i);
-                                                    } else {
-                                                        valid += "0" + digits.charAt(i);
-                                                    }
-                                                } else if (pos === 1) {
-                                                    var h0 = valid.charCodeAt(0) - 48;
-                                                    if (h0 < 2 || c <= 3) {
-                                                        valid += digits.charAt(i);
-                                                    }
-                                                } else if (pos === 2) {
-                                                    if (c <= 5) {
-                                                        valid += digits.charAt(i);
-                                                    }
-                                                } else if (pos === 3) {
-                                                    valid += digits.charAt(i);
-                                                }
-                                            }
-                                            var out = "";
-                                            if (valid.length === 0) {
-                                                out = "";
-                                            } else if (valid.length === 1) {
-                                                out = valid;
-                                            } else if (valid.length === 2) {
-                                                out = isDeleting ? valid : (valid + ":");
-                                            } else {
-                                                out = valid.substring(0, 2) + ":" + valid.substring(2, 4);
-                                            }
-                                            if (text !== out) {
-                                                text = out;
-                                                cursorPosition = out.length;
-                                            }
-                                            _prevVal = text;
-                                            _fmtGuard = false;
-                                            Bridge.setCalInputActive(activeFocus || calTitleInput.activeFocus || text !== "" || calTitleInput.text !== "");
-                                        }
-                                        onAccepted: calTitleInput.forceActiveFocus()
-
-                                        Text {
-                                            anchors.centerIn: parent
-                                            text: Bridge.tr.cal_time_hint || "SS:DD"
-                                            color: "#64748b"
-                                            font.pixelSize: 8.2 * root.s
-                                            visible: !calTimeInput.text && !calTimeInput.activeFocus
-                                        }
-                                    }
-                                }
-
-                                Rectangle {
-                                    width: parent.width - 74 * root.s
-                                    height: parent.height
-                                    radius: 7 * root.s
-                                    color: Qt.rgba(1, 1, 1, 0.09)
-                                    border.width: calTitleInput.activeFocus ? 1 : 0
-                                    border.color: Bridge.accentColor
-
-                                    TextInput {
-                                        id: calTitleInput
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 7 * root.s
-                                        anchors.rightMargin: 7 * root.s
-                                        verticalAlignment: TextInput.AlignVCenter
-                                        color: Bridge.textColor
-                                        font.pixelSize: 9.2 * root.s
-                                        clip: true
-                                        onActiveFocusChanged: Bridge.setCalInputActive(activeFocus || calTimeInput.activeFocus || text !== "" || calTimeInput.text !== "")
-                                        onTextChanged: Bridge.setCalInputActive(activeFocus || calTimeInput.activeFocus || text !== "" || calTimeInput.text !== "")
-                                        onAccepted: {
-                                            if (calTitleInput.text.trim() !== "") {
-                                                Bridge.calAddEvent(calTimeInput.text, calTitleInput.text);
-                                                calTimeInput.text = "";
-                                                calTitleInput.text = "";
-                                            }
-                                        }
-
-                                        Text {
-                                            anchors.left: parent.left
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            text: Bridge.tr.cal_add_hint || "Plan / etkinlik ekle..."
-                                            color: "#64748b"
-                                            font.pixelSize: 8.8 * root.s
-                                            visible: !calTitleInput.text
-                                        }
-                                    }
-                                }
-
-                                Rectangle {
-                                    width: 24 * root.s
-                                    height: parent.height
-                                    radius: 7 * root.s
-                                    color: calAddBtnMouse.containsMouse ? Qt.lighter(Bridge.accentColor, 1.12) : Bridge.accentColor
-
-                                    Text {
-                                        anchors.centerIn: parent
-                                        text: "+"
-                                        color: "#0d0e13"
-                                        font.pixelSize: 14 * root.s
-                                        font.bold: true
-                                    }
-
-                                    MouseArea {
-                                        id: calAddBtnMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        onClicked: {
-                                            if (calTitleInput.text.trim() !== "") {
-                                                Bridge.calAddEvent(calTimeInput.text, calTitleInput.text);
-                                                calTimeInput.text = "";
-                                                calTitleInput.text = "";
-                                            } else {
-                                                calTitleInput.forceActiveFocus();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Empty State when no plans for selected date
-                            Rectangle {
-                                width: parent.width
-                                height: 136 * root.s
-                                radius: 9 * root.s
-                                color: Qt.rgba(1, 1, 1, 0.04)
-                                visible: Bridge.calSelectedEvents.length === 0
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    width: parent.width - 16 * root.s
-                                    text: Bridge.tr.cal_no_events || "Bu gün için plan yok"
-                                    color: "#94a3b8"
-                                    font.pixelSize: 9.5 * root.s
-                                    horizontalAlignment: Text.AlignHCenter
-                                    wrapMode: Text.WordWrap
-                                }
-                            }
-
-                            // Plans / Events ListView for Selected Date
-                            ListView {
-                                id: calEventsListView
-                                width: parent.width
-                                height: 136 * root.s
-                                clip: true
-                                spacing: 4 * root.s
-                                boundsBehavior: Flickable.StopAtBounds
-                                interactive: contentHeight > height && !root.wheelPagingActive
-                                visible: Bridge.calSelectedEvents.length > 0
-                                model: Bridge.calSelectedEvents
-
-                                WheelHandler {
-                                    target: null
-                                    acceptedDevices: PointerDevice.AllDevices
-                                    orientation: Qt.Vertical
-                                    onWheel: function(event) {
-                                        root.handleListWheel(calEventsListView, event);
-                                    }
-                                }
-                                WheelHandler {
-                                    target: null
-                                    acceptedDevices: PointerDevice.AllDevices
-                                    orientation: Qt.Horizontal
-                                    onWheel: function(event) {
-                                        root.handleListWheel(calEventsListView, event);
-                                    }
-                                }
-
-                                delegate: Rectangle {
-                                    width: calEventsListView.width
-                                    height: 28 * root.s
-                                    radius: 7 * root.s
-                                    color: Qt.rgba(1, 1, 1, 0.07)
-
-                                    // Check / Toggle Done Circle
-                                    Rectangle {
-                                        id: calDoneCheck
-                                        width: 15 * root.s
-                                        height: 15 * root.s
-                                        radius: 7.5 * root.s
-                                        anchors.left: parent.left
-                                        anchors.leftMargin: 7 * root.s
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        color: modelData.done ? Bridge.accentColor : "transparent"
-                                        border.width: 1.5
-                                        border.color: modelData.done ? Bridge.accentColor : "#94a3b8"
-
-                                        Text {
-                                            anchors.centerIn: parent
-                                            text: "✓"
-                                            color: "#0d0e13"
-                                            font.pixelSize: 9 * root.s
-                                            font.bold: true
-                                            visible: modelData.done
-                                        }
-
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            anchors.margins: -4
-                                            onClicked: Bridge.calToggleEventDone(modelData.id)
-                                        }
-                                    }
-
-                                    // Time Badge (optional) + Title
-                                    Row {
-                                        anchors.left: calDoneCheck.right
-                                        anchors.right: calDelBtn.left
-                                        anchors.leftMargin: 6 * root.s
-                                        anchors.rightMargin: 5 * root.s
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        spacing: 5 * root.s
-
-                                        Rectangle {
-                                            width: calEvTimeTxt.implicitWidth + 8 * root.s
-                                            height: 16 * root.s
-                                            radius: 5 * root.s
-                                            color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.20)
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            visible: (modelData.time || "") !== ""
-
-                                            Text {
-                                                id: calEvTimeTxt
-                                                anchors.centerIn: parent
-                                                text: modelData.time || ""
-                                                color: Bridge.accentColor
-                                                font.pixelSize: 8.2 * root.s
-                                                font.bold: true
-                                            }
-                                        }
-
-                                        MarqueeText {
-                                            width: parent.width - ((modelData.time || "") !== "" ? (calEvTimeTxt.implicitWidth + 14 * root.s) : 0)
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            text: modelData.title || ""
-                                            color: modelData.done ? "#64748b" : Bridge.textColor
-                                            fontPixelSize: 9.3 * root.s
-                                            fontStrikeout: Boolean(modelData.done)
-
-                                            MouseArea {
-                                                anchors.fill: parent
-                                                onClicked: Bridge.calToggleEventDone(modelData.id)
-                                            }
-                                        }
-                                    }
-
-                                    // Delete Plan Button
-                                    Rectangle {
-                                        id: calDelBtn
-                                        width: 17 * root.s
-                                        height: 17 * root.s
-                                        radius: 8.5 * root.s
-                                        anchors.right: parent.right
-                                        anchors.rightMargin: 6 * root.s
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        color: calDelMouse.containsMouse ? Qt.rgba(239/255, 68/255, 68/255, 0.30) : Qt.rgba(1, 1, 1, 0.08)
-
-                                        Text {
-                                            anchors.centerIn: parent
-                                            text: "✕"
-                                            color: calDelMouse.containsMouse ? "#f87171" : "#94a3b8"
-                                            font.pixelSize: 8.5 * root.s
-                                            font.bold: true
-                                        }
-
-                                        MouseArea {
-                                            id: calDelMouse
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            onClicked: Bridge.calRemoveEvent(modelData.id)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // WINDOWS-STYLE TASK MANAGER (CPU, RAM, DISK, NETWORK + RIGHT-CLICK ACTIONS)
-                Column {
-                    id: ccPage0
-                    width: parent.width
-                    spacing: 6 * root.s
-                    x: (root.idxTasks - root.ccPage) * (width + 24 * root.s)
-                    opacity: root.ccPage === root.idxTasks ? 1.0 : 0.0
-                    visible: opacity > 0.01
-                    enabled: root.ccPage === root.idxTasks
-                    Behavior on x { enabled: !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
-                    Behavior on opacity { NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
-
-                    // Task Manager Title + Total Network + Settings Shortcut
-                    Item {
-                        width: parent.width
-                        height: 20 * root.s
-
-                        Text {
-                            anchors.left: parent.left
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: Bridge.tr.task_manager || "Görev Yöneticisi"
-                            color: Bridge.textColor
-                            font.pixelSize: 10.5 * root.s
-                            font.bold: true
-                        }
-
-                        Row {
-                            anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: 6 * root.s
-
-                            Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: (Bridge.tr.net_prefix || "Ağ") + ": " + Bridge.netTotalText
-                                color: Bridge.accentColor
-                                font.pixelSize: 9 * root.s
-                                font.bold: true
-                            }
-
-                            Rectangle {
-                                width: 46 * root.s
-                                height: 18 * root.s
-                                radius: 9 * root.s
-                                color: Qt.rgba(1, 1, 1, 0.10)
-                                Text { anchors.centerIn: parent; text: Bridge.tr.refresh || "Yenile"; color: Bridge.textColor; font.pixelSize: 8.5 * root.s; font.bold: true }
-                                MouseArea { anchors.fill: parent; onClicked: Bridge.refreshTaskManager() }
-                            }
-                        }
-                    }
-
-                    // Sortable Column Headers
-                    Rectangle {
-                        width: parent.width
-                        height: 20 * root.s
-                        radius: 6 * root.s
-                        color: Qt.rgba(1, 1, 1, 0.07)
-
-                        Row {
-                            anchors.fill: parent
-                            anchors.leftMargin: 8 * root.s
-                            anchors.rightMargin: 8 * root.s
-
-                            Text {
-                                width: parent.width - 198 * root.s
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: Bridge.tr.app_col || "Uygulama"
-                                color: "#94a3b8"
-                                font.pixelSize: 8.5 * root.s
-                                font.bold: true
-                            }
-
-                            Repeater {
-                                model: [
-                                    { key: "cpu", label: Bridge.tr.cpu_col || "CPU", w: 44 },
-                                    { key: "mem", label: Bridge.tr.mem_col || "Bellek", w: 50 },
-                                    { key: "disk", label: Bridge.tr.disk_col || "Disk", w: 54 },
-                                    { key: "net", label: Bridge.tr.net_col || "Ağ", w: 50 }
-                                ]
-                                Text {
-                                    width: modelData.w * root.s
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    horizontalAlignment: Text.AlignRight
-                                    text: Bridge.taskSort === modelData.key ? (modelData.label + " ▾") : modelData.label
-                                    color: Bridge.taskSort === modelData.key ? Bridge.accentColor : "#94a3b8"
-                                    font.pixelSize: 8.5 * root.s
-                                    font.bold: true
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        onClicked: Bridge.setTaskSort(modelData.key)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Scrollable Process List (In-place ListModel sync so scroll position NEVER resets!)
-                    ListModel {
-                        id: tmListModel
-                        Component.onCompleted: syncFromBridge()
-                        function syncFromBridge() {
-                            var rows = Bridge.taskList;
-                            if (!rows) return;
-                            var i = 0;
-                            for (i = 0; i < rows.length; i++) {
-                                if (i < count) {
-                                    set(i, rows[i]);
-                                } else {
-                                    append(rows[i]);
-                                }
-                            }
-                            while (count > rows.length) {
-                                remove(count - 1);
-                            }
-                        }
-                    }
-
-                    Connections {
-                        target: Bridge
-                        function onTaskListChanged() {
-                            tmListModel.syncFromBridge();
-                        }
-                    }
-
-                    ListView {
-                        id: tmListView
-                        width: parent.width
-                        height: 158 * root.s
-                        clip: true
-                        spacing: 3 * root.s
-                        boundsBehavior: Flickable.StopAtBounds
-                        interactive: contentHeight > height && !root.wheelPagingActive
-                        model: tmListModel
-
-                        WheelHandler {
-                            target: null
-                            acceptedDevices: PointerDevice.AllDevices
-                            orientation: Qt.Vertical
-                            onWheel: function(event) {
-                                root.handleListWheel(tmListView, event);
-                            }
-                        }
-                        WheelHandler {
-                            target: null
-                            acceptedDevices: PointerDevice.AllDevices
-                            orientation: Qt.Horizontal
-                            onWheel: function(event) {
-                                root.handleListWheel(tmListView, event);
-                            }
-                        }
-
-                        delegate: Rectangle {
-                            width: tmListView.width
-                            height: 26 * root.s
-                            radius: 7 * root.s
-                            property bool isSel: root.ctxTaskIdx === index
-                            color: isSel
-                                ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.22)
-                                : (tmHover.containsMouse ? Qt.rgba(1, 1, 1, 0.10) : Qt.rgba(1, 1, 1, 0.05))
-                            border.width: isSel ? 1 : 0
-                            border.color: Bridge.accentColor
-
-                            Row {
-                                anchors.fill: parent
-                                anchors.leftMargin: 6 * root.s
-                                anchors.rightMargin: 8 * root.s
-
-                                Item {
-                                    width: parent.width - 198 * root.s
-                                    height: parent.height
-
-                                    Image {
-                                        id: tmIcon
-                                        width: 14 * root.s
-                                        height: 14 * root.s
-                                        anchors.left: parent.left
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        source: model.iconUrl || ""
-                                        fillMode: Image.PreserveAspectFit
-                                        smooth: true
-                                        asynchronous: true
-                                        sourceSize.width: 36
-                                        sourceSize.height: 36
-                                        visible: status === Image.Ready && String(model.iconUrl || "") !== ""
-                                    }
-
-                                    MarqueeText {
-                                        anchors.left: tmIcon.right
-                                        anchors.right: parent.right
-                                        anchors.leftMargin: 5 * root.s
-                                        anchors.rightMargin: 4 * root.s
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: model.procCount > 1 ? (model.name + " (" + model.procCount + ")") : model.name
-                                        color: Bridge.textColor
-                                        fontPixelSize: 9.2 * root.s
-                                        fontBold: true
-                                    }
-                                }
-
-                                Text {
-                                    width: 44 * root.s
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    horizontalAlignment: Text.AlignRight
-                                    text: model.cpuText
-                                    color: Bridge.textColor
-                                    font.pixelSize: 8.8 * root.s
-                                }
-                                Text {
-                                    width: 50 * root.s
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    horizontalAlignment: Text.AlignRight
-                                    text: model.memText
-                                    color: Bridge.textColor
-                                    font.pixelSize: 8.8 * root.s
-                                }
-                                Text {
-                                    width: 54 * root.s
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    horizontalAlignment: Text.AlignRight
-                                    text: model.diskText
-                                    color: "#cbd5e1"
-                                    font.pixelSize: 8.4 * root.s
-                                }
-                                Text {
-                                    width: 50 * root.s
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    horizontalAlignment: Text.AlignRight
-                                    text: model.netText
-                                    color: model.netText !== "0 B/s" ? Bridge.accentColor : "#94a3b8"
-                                    font.pixelSize: 8.4 * root.s
-                                }
-                            }
-
-                            MouseArea {
-                                id: tmHover
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                acceptedButtons: Qt.LeftButton | Qt.RightButton
-                                pressAndHoldInterval: 320
-                                onClicked: function(mouse) {
-                                    if (mouse.button === Qt.RightButton || root.ctxTaskIdx === index) {
-                                        if (root.ctxTaskIdx === index) {
-                                            root.ctxTaskIdx = -1;
-                                        } else {
-                                            root.ctxTaskIdx = index;
-                                            root.ctxTaskData = { name: model.name, pidsCsv: model.pidsCsv };
-                                        }
-                                    } else {
-                                        root.ctxTaskIdx = index;
-                                        root.ctxTaskData = { name: model.name, pidsCsv: model.pidsCsv };
-                                    }
-                                }
-                                onPressAndHold: {
-                                    root.ctxTaskIdx = index;
-                                    root.ctxTaskData = { name: model.name, pidsCsv: model.pidsCsv };
-                                }
-                            }
-                        }
-                    }
-
-                    // Right-Click Task Context Menu (Görevi Sonlandır, Zorla Sonlandır, Duraklat, Devam Ettir, Ayarlar)
-                    Rectangle {
-                        width: parent.width
-                        height: 62 * root.s
-                        radius: 10 * root.s
-                        color: Qt.rgba(1, 1, 1, 0.09)
-                        border.width: 1
-                        border.color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.42)
-                        visible: root.ctxTaskIdx >= 0
-
-                        Column {
-                            anchors.fill: parent
-                            anchors.margins: 6 * root.s
-                            spacing: 5 * root.s
-
-                            Item {
-                                width: parent.width
-                                height: 18 * root.s
-                                Text {
-                                    anchors.left: parent.left
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: (root.ctxTaskData.name || "Görev") + " İşlemleri"
-                                    color: Bridge.accentColor
-                                    font.pixelSize: 9.2 * root.s
-                                    font.bold: true
-                                }
-                                Rectangle {
-                                    width: 16 * root.s; height: 16 * root.s; radius: 8 * root.s
-                                    color: Qt.rgba(1, 1, 1, 0.12)
-                                    anchors.right: parent.right
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    SysIcon { anchors.centerIn: parent; kind: "close"; iconColor: Bridge.textColor; width: 8.5 * root.s; height: 8.5 * root.s }
-                                    MouseArea { anchors.fill: parent; onClicked: root.ctxTaskIdx = -1 }
-                                }
-                            }
-
-                            Row {
-                                width: parent.width
-                                spacing: 5 * root.s
-
-                                Repeater {
-                                    model: [
-                                        { label: Bridge.tr.end_task || "Sonlandır", act: "term", danger: true },
-                                        { label: Bridge.tr.force_kill || "Zorla", act: "kill", danger: true },
-                                        { label: Bridge.tr.pause_task || "Duraklat", act: "pause", danger: false },
-                                        { label: Bridge.tr.resume_task || "Devam", act: "resume", danger: false },
-                                        { label: Bridge.tr.settings || "Ayarlar", act: "settings", danger: false }
-                                    ]
-                                    Rectangle {
-                                        width: (parent.width - 20 * root.s) / 5
-                                        height: 25 * root.s
-                                        radius: 7 * root.s
-                                        color: modelData.danger ? Qt.rgba(239/255, 68/255, 68/255, 0.25) : Qt.rgba(1, 1, 1, 0.08)
-                                        border.width: modelData.danger ? 1 : 0
-                                        border.color: Qt.rgba(239/255, 68/255, 68/255, 0.45)
-
-                                        Text {
-                                            anchors.centerIn: parent
-                                            text: modelData.label
-                                            color: modelData.danger ? "#f87171" : Bridge.textColor
-                                            font.pixelSize: 8.6 * root.s
-                                            font.bold: true
-                                        }
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            onClicked: {
-                                                if (modelData.act === "settings") {
-                                                    root.ctxTaskIdx = -1;
-                                                    Bridge.openGuiSettings();
-                                                } else {
-                                                    var pcsv = String(root.ctxTaskData.pidsCsv || "");
-                                                    root.ctxTaskIdx = -1;
-                                                    Bridge.taskAction(pcsv, modelData.act);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // MAIN CONTROLS + SLIDERS + INTEGRATED MEDIA PLAYER (CUSTOMIZABLE ORDER & SIZES!)
-                Column {
-                    id: ccPage1
-                    width: parent.width
-                    spacing: 8 * root.s
-                    x: (root.idxControls - root.ccPage) * (width + 24 * root.s)
-                    opacity: root.ccPage === root.idxControls ? 1.0 : 0.0
-                    visible: opacity > 0.01
-                    enabled: root.ccPage === root.idxControls
-                    Behavior on x { enabled: !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
-                    Behavior on opacity { NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
-
-                    Repeater {
-                        model: Bridge.ccControlsSections
-                        Column {
-                            id: ctrlSecCol
-                            readonly property string secId: modelData.id
-                            readonly property bool secVis: Boolean(modelData.visible)
-                            width: ccPage1.width
-                            spacing: 4 * root.s
-                            opacity: (!secVis && root.ccEditMode) ? 0.48 : 1.0
-                            visible: root.ccEditMode || (secVis && (secId !== "media" || Bridge.hasMedia))
-
-                            SectionEditHeader {
-                                pageKey: "controls"
-                                secId: ctrlSecCol.secId
-                                secLabel: modelData.label || ""
-                                secVisible: ctrlSecCol.secVis
-                                secIndex: index
-                                secCount: Bridge.ccControlsSections.length
-                            }
-
-                            // 1. Quick Toggle Tiles Grid
-                            Grid {
-                                id: ctrlTilesGrid
-                                width: parent.width
-                                readonly property int tCount: Math.max(1, Bridge.ccControlsTiles.length)
-                                columns: Bridge.ccControlsTileStyle === "large" ? Math.min(2, tCount) : Math.min(4, tCount)
-                                columnSpacing: 8 * root.s
-                                rowSpacing: 8 * root.s
-                                visible: ctrlSecCol.secId === "tiles" && Bridge.ccControlsTiles.length > 0
-
-                                Repeater {
-                                    model: Bridge.ccControlsTiles
-                                    DynamicQuickTile {
-                                        tileId: modelData
-                                        tileStyle: Bridge.ccControlsTileStyle
-                                        pageKey: "controls"
-                                        tileIndex: index
-                                        tileCount: Bridge.ccControlsTiles.length
-                                        gridCols: ctrlTilesGrid.columns
-                                        cellW: (ctrlTilesGrid.width - (ctrlTilesGrid.columns - 1) * 8 * root.s) / Math.max(1, ctrlTilesGrid.columns)
-                                    }
-                                }
-                            }
-
-                            // 2. Interactive Volume Slider + Audio Devices Button
-                            Rectangle {
-                                width: parent.width
-                                height: 30 * root.s
-                                radius: 10 * root.s
-                                color: Qt.rgba(1, 1, 1, 0.07)
-                                visible: ctrlSecCol.secId === "volume"
-
-                                Row {
-                                    anchors.fill: parent
-                                    anchors.leftMargin: 8 * root.s
-                                    anchors.rightMargin: 6 * root.s
-                                    spacing: 6 * root.s
-
-                                    Item {
-                                        width: 22 * root.s
-                                        height: 22 * root.s
-                                        anchors.verticalCenter: parent.verticalCenter
-
-                                        SysIcon {
-                                            anchors.centerIn: parent
-                                            kind: Bridge.volMuted ? "mute" : "volume"
-                                            iconColor: Bridge.volMuted ? "#f43f5e" : Bridge.accentColor
-                                            width: 14 * root.s
-                                            height: 14 * root.s
-                                        }
-
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            enabled: !root.ccEditMode
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: Bridge.toggleMute()
-                                        }
-                                    }
-
-                                    Item {
-                                        width: parent.width - 96 * root.s
-                                        height: parent.height
-                                        anchors.verticalCenter: parent.verticalCenter
-
-                                        Rectangle {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            width: parent.width
-                                            height: 6 * root.s
-                                            radius: 3 * root.s
-                                            color: Qt.rgba(1, 1, 1, 0.16)
-
-                                            Rectangle {
-                                                width: parent.width * (Bridge.volMuted ? 0 : (Bridge.volPct / 100.0))
-                                                height: parent.height
-                                                radius: parent.radius
-                                                color: Bridge.accentColor
-                                            }
-                                        }
-
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            enabled: !root.ccEditMode
-                                            onPressed: function(mouse) {
-                                                Bridge.setSystemVolume(Math.round((mouse.x / width) * 100));
-                                            }
-                                            onPositionChanged: function(mouse) {
-                                                if (pressed) {
-                                                    Bridge.setSystemVolume(Math.round((mouse.x / width) * 100));
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    Text {
-                                        text: Bridge.volMuted ? "0%" : (Bridge.volPct + "%")
-                                        color: Bridge.textColor
-                                        font.pixelSize: 10.5 * root.s
-                                        font.bold: true
-                                        width: 30 * root.s
-                                        horizontalAlignment: Text.AlignRight
-                                        anchors.verticalCenter: parent.verticalCenter
-                                    }
-
-                                    Rectangle {
-                                        width: 22 * root.s
-                                        height: 22 * root.s
-                                        radius: 7 * root.s
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        color: audioBtnMa.containsMouse ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.24) : Qt.rgba(1, 1, 1, 0.10)
-
-                                        Text {
-                                            anchors.centerIn: parent
-                                            text: "›"
-                                            color: audioBtnMa.containsMouse ? Bridge.accentColor : Bridge.textColor
-                                            font.pixelSize: 14 * root.s
-                                            font.bold: true
-                                        }
-
-                                        MouseArea {
-                                            id: audioBtnMa
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            enabled: !root.ccEditMode
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: Bridge.openSubMenu("audio")
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 3. Interactive Brightness Slider + Display & Theme Submenu Button
-                            Rectangle {
-                                width: parent.width
-                                height: 30 * root.s
-                                radius: 10 * root.s
-                                color: Qt.rgba(1, 1, 1, 0.07)
-                                visible: ctrlSecCol.secId === "brightness"
-
-                                Row {
-                                    anchors.fill: parent
-                                    anchors.leftMargin: 10 * root.s
-                                    anchors.rightMargin: 10 * root.s
-                                    spacing: 8 * root.s
-
-                                    Item {
-                                        width: 22 * root.s
-                                        height: 22 * root.s
-                                        anchors.verticalCenter: parent.verticalCenter
-
-                                        SysIcon {
-                                            anchors.centerIn: parent
-                                            kind: Bridge.nightLightOn ? "nightlight" : "brightness"
-                                            iconColor: Bridge.nightLightOn ? "#f59e0b" : "#fbbf24"
-                                            width: 14 * root.s
-                                            height: 14 * root.s
-                                        }
-
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            enabled: !root.ccEditMode
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: Bridge.toggleNightLight()
-                                        }
-                                    }
-
-                                    Item {
-                                        width: parent.width - 96 * root.s
-                                        height: parent.height
-                                        anchors.verticalCenter: parent.verticalCenter
-
-                                        Rectangle {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            width: parent.width
-                                            height: 6 * root.s
-                                            radius: 3 * root.s
-                                            color: Qt.rgba(1, 1, 1, 0.16)
-
-                                            Rectangle {
-                                                width: parent.width * (Bridge.briPct / 100.0)
-                                                height: parent.height
-                                                radius: parent.radius
-                                                color: "#fbbf24"
-                                            }
-                                        }
-
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            enabled: !root.ccEditMode
-                                            onPressed: function(mouse) {
-                                                Bridge.setSystemBrightness(Math.round((mouse.x / width) * 100));
-                                            }
-                                            onPositionChanged: function(mouse) {
-                                                if (pressed) {
-                                                    Bridge.setSystemBrightness(Math.round((mouse.x / width) * 100));
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    Text {
-                                        text: Bridge.briPct + "%"
-                                        color: Bridge.textColor
-                                        font.pixelSize: 10.5 * root.s
-                                        font.bold: true
-                                        width: 30 * root.s
-                                        horizontalAlignment: Text.AlignRight
-                                        anchors.verticalCenter: parent.verticalCenter
-                                    }
-
-                                    Rectangle {
-                                        width: 22 * root.s
-                                        height: 22 * root.s
-                                        radius: 7 * root.s
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        color: dispBtnMa.containsMouse ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.24) : Qt.rgba(1, 1, 1, 0.10)
-
-                                        Text {
-                                            anchors.centerIn: parent
-                                            text: "›"
-                                            color: dispBtnMa.containsMouse ? Bridge.accentColor : Bridge.textColor
-                                            font.pixelSize: 14 * root.s
-                                            font.bold: true
-                                        }
-
-                                        MouseArea {
-                                            id: dispBtnMa
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            enabled: !root.ccEditMode
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: Bridge.openSubMenu("display")
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 4. Media Player Card (With Integrated MediaSeekBar Inside!)
-                            Rectangle {
-                                width: parent.width
-                                height: Bridge.hasMedia ? ((Bridge.trackLenSec > 0 ? 68 : 48) * root.s) : (32 * root.s)
-                                radius: 11 * root.s
-                                color: Qt.rgba(1, 1, 1, 0.07)
-                                visible: ctrlSecCol.secId === "media" && (Bridge.hasMedia || root.ccEditMode)
-                                clip: true
-
-                                MediaBgEffect {
-                                    cornerRadius: 11 * root.s
-                                    visible: Bridge.hasMedia
-                                }
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: Bridge.tr.media_edit_placeholder || "Medya Oynatıcı (Müzik çaldığında görünür)"
-                                    color: "#94a3b8"
-                                    font.pixelSize: 9 * root.s
-                                    visible: !Bridge.hasMedia && root.ccEditMode
-                                }
-
-                                Item {
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.top: parent.top
-                                    anchors.topMargin: Bridge.trackLenSec > 0 ? (7 * root.s) : (9 * root.s)
-                                    anchors.leftMargin: 10 * root.s
-                                    anchors.rightMargin: 10 * root.s
-                                    height: 30 * root.s
-                                    visible: Bridge.hasMedia
-
-                                    Rectangle {
-                                        id: ccMusicIcon
-                                        width: 30 * root.s
-                                        height: 30 * root.s
-                                        radius: 7 * root.s
-                                        color: Qt.rgba(1, 1, 1, 0.10)
-                                        anchors.left: parent.left
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        clip: true
-
-                                        Image {
-                                            id: ccArtImg
-                                            anchors.fill: parent
-                                            source: Bridge.trackArt !== "" ? Bridge.trackArt : Bridge.playerIconUrl
-                                            fillMode: Image.PreserveAspectCrop
-                                            asynchronous: true
-                                            sourceSize.width: 80
-                                            sourceSize.height: 80
-                                            visible: status === Image.Ready
-                                        }
-
-                                        SysIcon {
-                                            anchors.centerIn: parent
-                                            kind: "music"
-                                            iconColor: Bridge.accentColor
-                                            width: 14 * root.s
-                                            height: 14 * root.s
-                                            visible: ccArtImg.status !== Image.Ready
-                                        }
-                                    }
-
-                                    Row {
-                                        id: ccMediaBtns
-                                        spacing: 5 * root.s
-                                        anchors.right: parent.right
-                                        anchors.verticalCenter: parent.verticalCenter
-
-                                        Rectangle {
-                                            width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
-                                            color: Qt.rgba(0, 0, 0, 0.35)
-                                            border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.15)
-                                            MediaIcon { kind: "prev"; iconColor: Bridge.textColor; width: 10.5 * root.s; height: 10.5 * root.s }
-                                            MouseArea { anchors.fill: parent; enabled: !root.ccEditMode; onClicked: Bridge.mediaPrev() }
-                                        }
-                                        Rectangle {
-                                            width: 26 * root.s; height: 26 * root.s; radius: 13 * root.s
-                                            color: Bridge.coverColor1
-                                            MediaIcon { kind: Bridge.isPlaying ? "pause" : "play"; iconColor: "#0d0e13"; width: 11.5 * root.s; height: 11.5 * root.s }
-                                            MouseArea { anchors.fill: parent; enabled: !root.ccEditMode; onClicked: Bridge.mediaPlayPause() }
-                                        }
-                                        Rectangle {
-                                            width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
-                                            color: Qt.rgba(0, 0, 0, 0.35)
-                                            border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.15)
-                                            MediaIcon { kind: "next"; iconColor: Bridge.textColor; width: 10.5 * root.s; height: 10.5 * root.s }
-                                            MouseArea { anchors.fill: parent; enabled: !root.ccEditMode; onClicked: Bridge.mediaNext() }
-                                        }
-                                    }
-
-                                    Column {
-                                        anchors.left: ccMusicIcon.right
-                                        anchors.right: ccMediaBtns.left
-                                        anchors.leftMargin: 8 * root.s
-                                        anchors.rightMargin: 8 * root.s
-                                        anchors.verticalCenter: parent.verticalCenter
-
-                                        MarqueeText {
-                                            text: Bridge.trackTitle || "Medya"
-                                            color: Bridge.textColor
-                                            fontPixelSize: 11 * root.s
-                                            fontBold: true
-                                            width: parent.width
-                                        }
-                                        MarqueeText {
-                                            text: Bridge.trackArtist
-                                            color: "#cbd5e1"
-                                            fontPixelSize: 9.5 * root.s
-                                            width: parent.width
-                                        }
-                                    }
-                                }
-
-                                Item {
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.bottom: parent.bottom
-                                    anchors.leftMargin: 5 * root.s
-                                    anchors.rightMargin: 5 * root.s
-                                    anchors.bottomMargin: 6 * root.s
-                                    height: 14 * root.s
-                                    visible: Bridge.hasMedia && Bridge.trackLenSec > 0
-                                    MediaSeekBar {}
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // EXTRA TOGGLES + APP SHORTCUTS PAGE (CUSTOMIZABLE ORDER & SIZES!)
-                Column {
-                    id: ccPage2
-                    width: parent.width
-                    spacing: 8 * root.s
-                    x: (root.idxApps - root.ccPage) * (width + 24 * root.s)
-                    opacity: root.ccPage === root.idxApps ? 1.0 : 0.0
-                    visible: opacity > 0.01
-                    enabled: root.ccPage === root.idxApps
-                    Behavior on x { enabled: !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
-                    Behavior on opacity { NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
-
-                    Repeater {
-                        model: Bridge.ccAppsSections
-                        Column {
-                            id: appsSecCol
-                            readonly property string secId: modelData.id
-                            readonly property bool secVis: Boolean(modelData.visible)
-                            width: ccPage2.width
-                            spacing: 4 * root.s
-                            opacity: (!secVis && root.ccEditMode) ? 0.48 : 1.0
-                            visible: root.ccEditMode || secVis
-
-                            SectionEditHeader {
-                                pageKey: "apps"
-                                secId: appsSecCol.secId
-                                secLabel: modelData.label || ""
-                                secVisible: appsSecCol.secVis
-                                secIndex: index
-                                secCount: Bridge.ccAppsSections.length
-                            }
-
-                            // Extra Quick Toggles Grid
-                            Grid {
-                                id: appsTilesGrid
-                                width: parent.width
-                                readonly property int tCount: Math.max(1, Bridge.ccAppsTiles.length)
-                                columns: Bridge.ccAppsTileStyle === "large" ? Math.min(2, tCount) : Math.min(4, tCount)
-                                columnSpacing: 8 * root.s
-                                rowSpacing: 8 * root.s
-                                visible: appsSecCol.secId === "tiles" && Bridge.ccAppsTiles.length > 0
-
-                                Repeater {
-                                    model: Bridge.ccAppsTiles
-                                    DynamicQuickTile {
-                                        tileId: modelData
-                                        tileStyle: Bridge.ccAppsTileStyle
-                                        pageKey: "apps"
-                                        tileIndex: index
-                                        tileCount: Bridge.ccAppsTiles.length
-                                        gridCols: appsTilesGrid.columns
-                                        cellW: (appsTilesGrid.width - (appsTilesGrid.columns - 1) * 8 * root.s) / Math.max(1, appsTilesGrid.columns)
-                                    }
-                                }
-                            }
-
-                            // Customizable Quick Application Shortcuts Row
-                            Row {
-                                width: parent.width
-                                readonly property real baseScH: Bridge.ccShortcutSize === "compact"
-                                    ? (Bridge.showShortcutLabels ? 36 : 30)
-                                    : (Bridge.ccShortcutSize === "large" ? (Bridge.showShortcutLabels ? 54 : 46) : (Bridge.showShortcutLabels ? 44 : 38))
-                                height: (baseScH + (root.ccEditMode ? 14 : 0)) * root.s
-                                spacing: 6 * root.s
-                                visible: appsSecCol.secId === "shortcuts" && Bridge.shortcuts.length > 0
-
-                                Repeater {
-                                    model: Bridge.shortcuts
-                                    Rectangle {
-                                        id: scItemRect
-                                        property int count: Math.max(1, Bridge.shortcuts.length)
-                                        property bool isCtxOpen: root.ctxAppIdx === index
-                                        readonly property real icSz: Bridge.ccShortcutSize === "compact"
-                                            ? (Bridge.showShortcutLabels ? 16 : 18)
-                                            : (Bridge.ccShortcutSize === "large" ? (Bridge.showShortcutLabels ? 25 : 28) : (Bridge.showShortcutLabels ? 20 : 23))
-                                        width: (parent.width - (count - 1) * 6 * root.s) / count
-                                        height: parent.height
-                                        radius: 10 * root.s
-                                        color: isCtxOpen ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.24) : Qt.rgba(1, 1, 1, 0.08)
-                                        border.width: 1
-                                        border.color: root.ccEditMode
-                                            ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.45)
-                                            : (isCtxOpen ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.08))
-
-                                        Column {
-                                            anchors.horizontalCenter: parent.horizontalCenter
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            anchors.verticalCenterOffset: root.ccEditMode ? (-7 * root.s) : 0
-                                            spacing: 2 * root.s
-
-                                            Image {
-                                                anchors.horizontalCenter: parent.horizontalCenter
-                                                source: modelData.iconUrl || ""
-                                                width: scItemRect.icSz * root.s
-                                                height: scItemRect.icSz * root.s
-                                                fillMode: Image.PreserveAspectFit
-                                                smooth: true
-                                                mipmap: true
-                                            }
-
-                                            MarqueeText {
-                                                anchors.horizontalCenter: parent.horizontalCenter
-                                                text: modelData.name || "Uygulama"
-                                                color: Bridge.textColor
-                                                fontPixelSize: (Bridge.ccShortcutSize === "compact" ? 8.2 : 9) * root.s
-                                                fontBold: true
-                                                width: scItemRect.width - 6 * root.s
-                                                horizontalAlignment: Text.AlignHCenter
-                                                visible: Bridge.showShortcutLabels
-                                            }
-                                        }
-
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            enabled: !root.ccEditMode
-                                            acceptedButtons: Qt.LeftButton | Qt.RightButton
-                                            pressAndHoldInterval: 320
-                                            onClicked: function(mouse) {
-                                                if (mouse.button === Qt.RightButton) {
-                                                    if (root.ctxAppIdx === index) {
-                                                        root.ctxAppIdx = -1;
-                                                    } else {
-                                                        root.ctxAppIdx = index;
-                                                        root.ctxAppActions = modelData.actions || [];
-                                                        root.ctxAppName = modelData.name || "Uygulama";
-                                                        root.ctxAppIconUrl = modelData.iconUrl || "";
-                                                    }
-                                                } else {
-                                                    root.ctxAppIdx = -1;
-                                                    Bridge.launchShortcut(modelData.cmd);
-                                                }
-                                            }
-                                            onPressAndHold: {
-                                                root.ctxAppIdx = index;
-                                                root.ctxAppActions = modelData.actions || [];
-                                                root.ctxAppName = modelData.name || "Uygulama";
-                                                root.ctxAppIconUrl = modelData.iconUrl || "";
-                                            }
-                                        }
-
-                                        // Reorder App Shortcuts ‹ › in Edit Mode
-                                        Rectangle {
-                                            anchors.left: parent.left
-                                            anchors.right: parent.right
-                                            anchors.bottom: parent.bottom
-                                            height: 14 * root.s
-                                            radius: 6 * root.s
-                                            color: Qt.rgba(0, 0, 0, 0.55)
-                                            visible: root.ccEditMode
-
-                                            Row {
-                                                anchors.centerIn: parent
-                                                spacing: 8 * root.s
-                                                Text {
-                                                    text: "‹"
-                                                    color: index > 0 ? "#ffffff" : "#64748b"
-                                                    font.pixelSize: 10.5 * root.s
-                                                    font.bold: true
-                                                    MouseArea {
-                                                        anchors.fill: parent
-                                                        anchors.margins: -4
-                                                        onClicked: if (index > 0) Bridge.moveAppShortcut(index, -1)
-                                                    }
-                                                }
-                                                Text {
-                                                    text: "›"
-                                                    color: index < scItemRect.count - 1 ? "#ffffff" : "#64748b"
-                                                    font.pixelSize: 10.5 * root.s
-                                                    font.bold: true
-                                                    MouseArea {
-                                                        anchors.fill: parent
-                                                        anchors.margins: -4
-                                                        onClicked: if (index < scItemRect.count - 1) Bridge.moveAppShortcut(index, 1)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-            // In-Island Right-Click Application Context Menu (e.g. Chrome: Yeni Sekme Aç, Yeni Pencere Aç, Yeni Gizli Pencere Aç)
-            Rectangle {
-                width: parent.width
-                height: (root.ctxAppActions.length * 30 + 30) * root.s
-                radius: 11 * root.s
-                color: Qt.rgba(1, 1, 1, 0.08)
-                border.width: 1
-                border.color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.38)
-                visible: root.ctxAppIdx >= 0 && root.ctxAppActions.length > 0
-                clip: true
-
-                Column {
-                    anchors.fill: parent
-                    anchors.margins: 6 * root.s
-                    spacing: 4 * root.s
-
-                    // Context Menu Header
-                    Item {
-                        width: parent.width
-                        height: 20 * root.s
-
-                        Row {
-                            anchors.left: parent.left
-                            anchors.leftMargin: 4 * root.s
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: 6 * root.s
-
-                            Image {
-                                width: 14 * root.s
-                                height: 14 * root.s
-                                source: root.ctxAppIconUrl
-                                fillMode: Image.PreserveAspectFit
-                                smooth: true
-                                mipmap: true
-                                anchors.verticalCenter: parent.verticalCenter
-                                visible: status === Image.Ready && root.ctxAppIconUrl !== ""
-                            }
-
-                            Text {
-                                text: root.ctxAppName + " Seçenekleri"
-                                color: Bridge.accentColor
-                                font.pixelSize: 9.5 * root.s
-                                font.bold: true
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-                        }
-
-                        Rectangle {
-                            width: 18 * root.s
-                            height: 18 * root.s
-                            radius: 9 * root.s
-                            color: Qt.rgba(1, 1, 1, 0.12)
-                            anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
-                            SysIcon {
-                                anchors.centerIn: parent
-                                kind: "close"
-                                iconColor: Bridge.textColor
-                                width: 9 * root.s
-                                height: 9 * root.s
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                onClicked: root.ctxAppIdx = -1
-                            }
-                        }
-                    }
-
-                    // Context Action Items
-                    Repeater {
-                        model: root.ctxAppActions
-                        Rectangle {
-                            width: parent.width
-                            height: 26 * root.s
-                            radius: 7 * root.s
-                            color: actHover.containsMouse
-                                ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.24)
-                                : Qt.rgba(1, 1, 1, 0.05)
-
-                            MarqueeText {
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.leftMargin: 10 * root.s
-                                anchors.rightMargin: 10 * root.s
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: modelData.label
-                                color: Bridge.textColor
-                                fontPixelSize: 10 * root.s
-                                fontBold: actHover.containsMouse
-                            }
-
-                            MouseArea {
-                                id: actHover
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                onClicked: {
-                                    var targetCmd = modelData.cmd;
-                                    root.ctxAppIdx = -1;
-                                    Bridge.launchShortcut(targetCmd);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-                }
-
-                // NOTIFICATIONS PANEL PAGE
-                Column {
-                    id: ccPage3
-                    width: parent.width
-                    x: (root.idxNotifications - root.ccPage) * (width + 24 * root.s)
-                    opacity: root.ccPage === root.idxNotifications ? 1.0 : 0.0
-                    visible: opacity > 0.01
-                    enabled: root.ccPage === root.idxNotifications
-                    spacing: 8 * root.s
-
-                    Behavior on x {
-                        enabled: !Bridge.reduceMotion
-                        NumberAnimation { duration: Math.max(120, Bridge.animDuration); easing.type: Easing.OutCubic }
-                    }
-                    Behavior on opacity {
-                        enabled: !Bridge.reduceMotion
-                        NumberAnimation { duration: 150 }
-                    }
-
-                    Item {
-                        width: parent.width
-                        height: 24 * root.s
-
-                        Row {
-                            anchors.left: parent.left
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: 6 * root.s
-
-                            SysIcon {
-                                kind: "bell"
-                                iconColor: Bridge.accentColor
-                                width: 13 * root.s
-                                height: 13 * root.s
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-
-                            Text {
-                                text: (Bridge.tr.notifications_title || "Bildirimler") + " (" + Bridge.notifHistory.length + ")"
-                                color: Bridge.textColor
-                                font.pixelSize: 11 * root.s
-                                font.bold: true
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-                        }
-
-                        Row {
-                            anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: 5 * root.s
-
-                            Rectangle {
-                                width: 22 * root.s
-                                height: 22 * root.s
-                                radius: 11 * root.s
-                                color: root.notifMutedOpen
-                                    ? Bridge.accentColor
-                                    : (mutedBtnMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(1, 1, 1, 0.10))
-                                visible: Bridge.mutedNotifApps.length > 0 || root.notifMutedOpen
-
-                                SysIcon {
-                                    anchors.centerIn: parent
-                                    kind: "mute"
-                                    iconColor: root.notifMutedOpen ? "#0d0e13" : Bridge.accentColor
-                                    width: 11 * root.s
-                                    height: 11 * root.s
-                                }
-
-                                MouseArea {
-                                    id: mutedBtnMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    onClicked: {
-                                        root.ctxNotifId = -1;
-                                        root.notifMutedOpen = !root.notifMutedOpen;
-                                    }
-                                }
-                            }
-
-                            Rectangle {
-                                width: 60 * root.s
-                                height: 22 * root.s
-                                radius: 11 * root.s
-                                color: clearAllMouse.containsMouse ? Qt.rgba(239/255, 68/255, 68/255, 0.28) : Qt.rgba(1, 1, 1, 0.10)
-                                visible: Bridge.notifHistory.length > 0
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: Bridge.tr.clear_all || "Temizle"
-                                    color: clearAllMouse.containsMouse ? "#f87171" : Bridge.textColor
-                                    font.pixelSize: 9.5 * root.s
-                                    font.bold: true
-                                }
-
-                                MouseArea {
-                                    id: clearAllMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    onClicked: {
-                                        root.ctxNotifId = -1;
-                                        Bridge.clearNotifications();
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Muted / Blocked Apps Management Drawer
-                    Rectangle {
-                        width: parent.width
-                        height: Math.min(130, Bridge.mutedNotifApps.length * 28 + 30) * root.s
-                        radius: 10 * root.s
-                        color: Qt.rgba(1, 1, 1, 0.08)
-                        border.width: 1
-                        border.color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.38)
-                        visible: root.notifMutedOpen && Bridge.mutedNotifApps.length > 0
-                        clip: true
-
-                        Column {
-                            anchors.fill: parent
-                            anchors.margins: 6 * root.s
-                            spacing: 4 * root.s
-
-                            Item {
-                                width: parent.width
-                                height: 18 * root.s
-
-                                Text {
-                                    anchors.left: parent.left
-                                    anchors.leftMargin: 4 * root.s
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: Bridge.tr.notif_muted_apps || "Susturulan / Kapatılan Uygulamalar"
-                                    color: Bridge.accentColor
-                                    font.pixelSize: 9.2 * root.s
-                                    font.bold: true
-                                }
-
-                                Rectangle {
-                                    width: 16 * root.s
-                                    height: 16 * root.s
-                                    radius: 8 * root.s
-                                    color: Qt.rgba(1, 1, 1, 0.12)
-                                    anchors.right: parent.right
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    SysIcon {
-                                        anchors.centerIn: parent
-                                        kind: "close"
-                                        iconColor: Bridge.textColor
-                                        width: 8.5 * root.s
-                                        height: 8.5 * root.s
-                                    }
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        onClicked: root.notifMutedOpen = false
-                                    }
-                                }
-                            }
-
-                            ListView {
-                                width: parent.width
-                                height: parent.height - 22 * root.s
-                                clip: true
-                                spacing: 3 * root.s
-                                model: Bridge.mutedNotifApps
-
-                                delegate: Rectangle {
-                                    width: ListView.view.width
-                                    height: 24 * root.s
-                                    radius: 6 * root.s
-                                    color: Qt.rgba(1, 1, 1, 0.05)
-
-                                    Text {
-                                        anchors.left: parent.left
-                                        anchors.right: unmuteBtn.left
-                                        anchors.leftMargin: 8 * root.s
-                                        anchors.rightMargin: 6 * root.s
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: modelData.name + "  •  " + (modelData.mode === "blocked" ? (Bridge.tr.notif_status_blocked || "Kapalı") : (Bridge.tr.notif_status_silent || "Sessiz"))
-                                        color: Bridge.textColor
-                                        font.pixelSize: 9 * root.s
-                                        elide: Text.ElideRight
-                                    }
-
-                                    Rectangle {
-                                        id: unmuteBtn
-                                        width: unmuteTxt.implicitWidth + 12 * root.s
-                                        height: 18 * root.s
-                                        radius: 9 * root.s
-                                        anchors.right: parent.right
-                                        anchors.rightMargin: 5 * root.s
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        color: unmuteMouse.containsMouse
-                                            ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.32)
-                                            : Qt.rgba(1, 1, 1, 0.12)
-
-                                        Text {
-                                            id: unmuteTxt
-                                            anchors.centerIn: parent
-                                            text: Bridge.tr.notif_unmute_app || "Bildirimleri Yeniden Aç"
-                                            color: Bridge.accentColor
-                                            font.pixelSize: 8.2 * root.s
-                                            font.bold: true
-                                        }
-
-                                        MouseArea {
-                                            id: unmuteMouse
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            onClicked: {
-                                                Bridge.setAppNotifRule(modelData.key, modelData.name, modelData.iconUrl, "normal");
-                                                if (Bridge.mutedNotifApps.length === 0) {
-                                                    root.notifMutedOpen = false;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Android-style Long-Press / Right-Click Notification App Mute / Block Menu
-                    Rectangle {
-                        width: parent.width
-                        height: 86 * root.s
-                        radius: 10 * root.s
-                        color: Qt.rgba(1, 1, 1, 0.09)
-                        border.width: 1
-                        border.color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.42)
-                        visible: root.ctxNotifId >= 0
-                        clip: true
-
-                        Column {
-                            anchors.fill: parent
-                            anchors.margins: 6 * root.s
-                            spacing: 4 * root.s
-
-                            Item {
-                                width: parent.width
-                                height: 18 * root.s
-
-                                Row {
-                                    anchors.left: parent.left
-                                    anchors.leftMargin: 4 * root.s
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 6 * root.s
-
-                                    Image {
-                                        width: 13 * root.s
-                                        height: 13 * root.s
-                                        source: root.ctxNotifIconUrl
-                                        fillMode: Image.PreserveAspectFit
-                                        smooth: true
-                                        mipmap: true
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        visible: status === Image.Ready && root.ctxNotifIconUrl !== ""
-                                    }
-
-                                    Text {
-                                        text: root.ctxNotifAppName + " — " + (Bridge.tr.notifications_title || "Bildirimler")
-                                        color: Bridge.accentColor
-                                        font.pixelSize: 9.5 * root.s
-                                        font.bold: true
-                                        anchors.verticalCenter: parent.verticalCenter
-                                    }
-                                }
-
-                                Rectangle {
-                                    width: 16 * root.s
-                                    height: 16 * root.s
-                                    radius: 8 * root.s
-                                    color: Qt.rgba(1, 1, 1, 0.14)
-                                    anchors.right: parent.right
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    SysIcon {
-                                        anchors.centerIn: parent
-                                        kind: "close"
-                                        iconColor: Bridge.textColor
-                                        width: 8.5 * root.s
-                                        height: 8.5 * root.s
-                                    }
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        onClicked: root.ctxNotifId = -1
-                                    }
-                                }
-                            }
-
-                            Rectangle {
-                                width: parent.width
-                                height: 24 * root.s
-                                radius: 7 * root.s
-                                color: muteSilentMouse.containsMouse
-                                    ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.26)
-                                    : Qt.rgba(1, 1, 1, 0.06)
-
-                                Text {
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.leftMargin: 9 * root.s
-                                    anchors.rightMargin: 9 * root.s
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: Bridge.tr.notif_mute_silent || "Sessize Al (Adada Gösterme)"
-                                    color: Bridge.textColor
-                                    font.pixelSize: 9.3 * root.s
-                                    font.bold: muteSilentMouse.containsMouse
-                                    elide: Text.ElideRight
-                                }
-
-                                MouseArea {
-                                    id: muteSilentMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    onClicked: {
-                                        Bridge.setAppNotifRule(root.ctxNotifAppKey, root.ctxNotifAppName, root.ctxNotifIconUrl, "silent");
-                                        root.ctxNotifId = -1;
-                                    }
-                                }
-                            }
-
-                            Rectangle {
-                                width: parent.width
-                                height: 24 * root.s
-                                radius: 7 * root.s
-                                color: muteBlockMouse.containsMouse
-                                    ? Qt.rgba(239/255, 68/255, 68/255, 0.28)
-                                    : Qt.rgba(1, 1, 1, 0.06)
-
-                                Text {
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.leftMargin: 9 * root.s
-                                    anchors.rightMargin: 9 * root.s
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: Bridge.tr.notif_mute_block || "Uygulama Bildirimlerini Kapat"
-                                    color: muteBlockMouse.containsMouse ? "#f87171" : Bridge.textColor
-                                    font.pixelSize: 9.3 * root.s
-                                    font.bold: muteBlockMouse.containsMouse
-                                    elide: Text.ElideRight
-                                }
-
-                                MouseArea {
-                                    id: muteBlockMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    onClicked: {
-                                        Bridge.setAppNotifRule(root.ctxNotifAppKey, root.ctxNotifAppName, root.ctxNotifIconUrl, "blocked");
-                                        root.ctxNotifId = -1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Item {
-                        width: parent.width
-                        height: 162 * root.s
-                        visible: Bridge.notifHistory.length === 0
-
-                        Column {
-                            anchors.centerIn: parent
-                            spacing: 6 * root.s
-
-                            SysIcon {
-                                kind: "bell"
-                                iconColor: Qt.rgba(1, 1, 1, 0.28)
-                                width: 22 * root.s
-                                height: 22 * root.s
-                                anchors.horizontalCenter: parent.horizontalCenter
-                            }
-
-                            Text {
-                                text: Bridge.tr.no_notifications || "Bildirim yok"
-                                color: "#94a3b8"
-                                font.pixelSize: 10.5 * root.s
-                                anchors.horizontalCenter: parent.horizontalCenter
-                            }
-                        }
-                    }
-
-                    ListView {
-                        id: notifListView
-                        width: parent.width
-                        height: 162 * root.s
-                        clip: true
-                        spacing: 5 * root.s
-                        boundsBehavior: Flickable.StopAtBounds
-                        interactive: contentHeight > height && !root.wheelPagingActive
-                        visible: Bridge.notifHistory.length > 0
-                        model: Bridge.notifHistory
-
-                        WheelHandler {
-                            target: null
-                            acceptedDevices: PointerDevice.AllDevices
-                            orientation: Qt.Vertical
-                            onWheel: function(event) {
-                                root.handleListWheel(notifListView, event);
-                            }
-                        }
-                        WheelHandler {
-                            target: null
-                            acceptedDevices: PointerDevice.AllDevices
-                            orientation: Qt.Horizontal
-                            onWheel: function(event) {
-                                root.handleListWheel(notifListView, event);
-                            }
-                        }
-
-                        delegate: Rectangle {
-                            id: nCardRect
-                            property int histId: modelData.id || 0
-                            property var itemActions: modelData.actions || []
-                            property bool isCtxTarget: root.ctxNotifId === histId
-                            width: notifListView.width
-                            height: (itemActions.length > 0 ? 64 : 40) * root.s
-                            radius: 9 * root.s
-                            color: isCtxTarget
-                                ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.22)
-                                : (nCardClickMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.11) : Qt.rgba(1, 1, 1, 0.07))
-                            border.width: isCtxTarget ? 1 : 0
-                            border.color: Bridge.accentColor
-
-                            MouseArea {
-                                id: nCardClickMouse
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                acceptedButtons: Qt.LeftButton | Qt.RightButton
-                                pressAndHoldInterval: 340
-                                onClicked: function(mouse) {
-                                    if (mouse.button === Qt.RightButton) {
-                                        if (root.ctxNotifId === nCardRect.histId) {
-                                            root.ctxNotifId = -1;
-                                        } else {
-                                            root.notifMutedOpen = false;
-                                            root.ctxNotifId = nCardRect.histId;
-                                            root.ctxNotifAppKey = String(modelData.appKey || modelData.desktopEntry || modelData.appName || modelData.title || "");
-                                            root.ctxNotifAppName = String(modelData.appName || modelData.title || "Uygulama");
-                                            root.ctxNotifIconUrl = String(modelData.iconUrl || "");
-                                        }
-                                    } else {
-                                        root.ctxNotifId = -1;
-                                        Bridge.activateHistoryNotification(modelData.id);
-                                    }
-                                }
-                                onPressAndHold: {
-                                    root.notifMutedOpen = false;
-                                    root.ctxNotifId = nCardRect.histId;
-                                    root.ctxNotifAppKey = String(modelData.appKey || modelData.desktopEntry || modelData.appName || modelData.title || "");
-                                    root.ctxNotifAppName = String(modelData.appName || modelData.title || "Uygulama");
-                                    root.ctxNotifIconUrl = String(modelData.iconUrl || "");
-                                }
-                            }
-
-                            Item {
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.top: parent.top
-                                anchors.leftMargin: 9 * root.s
-                                anchors.rightMargin: 8 * root.s
-                                height: 40 * root.s
-
-                                Rectangle {
-                                    id: nHistBadge
-                                    width: 24 * root.s
-                                    height: 24 * root.s
-                                    radius: 12 * root.s
-                                    color: Qt.rgba(1, 1, 1, 0.10)
-                                    anchors.left: parent.left
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    clip: true
-
-                                    Image {
-                                        id: nHistImg
-                                        anchors.fill: parent
-                                        anchors.margins: 3 * root.s
-                                        source: modelData.iconUrl || ""
-                                        fillMode: Image.PreserveAspectFit
-                                        smooth: true
-                                        mipmap: true
-                                        visible: (modelData.iconUrl || "") !== "" && status === Image.Ready
-                                    }
-
-                                    SysIcon {
-                                        anchors.centerIn: parent
-                                        kind: "bell"
-                                        iconColor: Bridge.accentColor
-                                        width: 12 * root.s
-                                        height: 12 * root.s
-                                        visible: (modelData.iconUrl || "") === "" || nHistImg.status !== Image.Ready
-                                    }
-                                }
-
-                                Column {
-                                    anchors.left: nHistBadge.right
-                                    anchors.right: nHistDelBtn.left
-                                    anchors.leftMargin: 8 * root.s
-                                    anchors.rightMargin: 6 * root.s
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 1
-
-                                    Row {
-                                        width: parent.width
-                                        spacing: 5 * root.s
-                                        MarqueeText {
-                                            text: modelData.title || ""
-                                            color: Bridge.textColor
-                                            fontPixelSize: 10 * root.s
-                                            fontBold: true
-                                            width: Math.max(20, parent.width - nTimeTxt.implicitWidth - 5 * root.s)
-                                        }
-                                        Text {
-                                            id: nTimeTxt
-                                            text: modelData.time || ""
-                                            color: "#94a3b8"
-                                            font.pixelSize: 8.5 * root.s
-                                            anchors.verticalCenter: parent.verticalCenter
-                                        }
-                                    }
-
-                                    MarqueeText {
-                                        width: parent.width
-                                        text: modelData.body || ""
-                                        color: "#cbd5e1"
-                                        fontPixelSize: 9 * root.s
-                                    }
-                                }
-
-                                Rectangle {
-                                    id: nHistDelBtn
-                                    width: 18 * root.s
-                                    height: 18 * root.s
-                                    radius: 9 * root.s
-                                    anchors.right: parent.right
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    color: nDelMouse.containsMouse ? Qt.rgba(239/255, 68/255, 68/255, 0.30) : Qt.rgba(1, 1, 1, 0.10)
-
-                                    Text {
-                                        anchors.centerIn: parent
-                                        text: "✕"
-                                        color: nDelMouse.containsMouse ? "#f87171" : Bridge.textColor
-                                        font.pixelSize: 9 * root.s
-                                        font.bold: true
-                                    }
-
-                                    MouseArea {
-                                        id: nDelMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        onClicked: Bridge.removeNotification(modelData.id)
-                                    }
-                                }
-                            }
-
-                            Row {
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.bottom: parent.bottom
-                                anchors.leftMargin: 9 * root.s
-                                anchors.rightMargin: 8 * root.s
-                                anchors.bottomMargin: 5 * root.s
-                                height: 19 * root.s
-                                spacing: 5 * root.s
-                                visible: nCardRect.itemActions.length > 0
-
-                                Repeater {
-                                    model: nCardRect.itemActions
-                                    Rectangle {
-                                        property int hcnt: Math.max(1, nCardRect.itemActions.length)
-                                        width: (parent.width - (hcnt - 1) * 5 * root.s) / hcnt
-                                        height: 19 * root.s
-                                        radius: 9.5 * root.s
-                                        color: hActMouse.containsMouse
-                                            ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.32)
-                                            : Qt.rgba(1, 1, 1, 0.12)
-                                        border.width: 1
-                                        border.color: Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.42)
-
-                                        MarqueeText {
-                                            anchors.centerIn: parent
-                                            width: parent.width - 8 * root.s
-                                            text: modelData.label || ""
-                                            color: Bridge.textColor
-                                            fontPixelSize: 8.8 * root.s
-                                            fontBold: true
-                                            horizontalAlignment: Text.AlignHCenter
-                                        }
-
-                                        MouseArea {
-                                            id: hActMouse
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            onClicked: Bridge.invokeHistoryNotificationAction(nCardRect.histId, modelData.key)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Bottom Footer: System Stats (Left) + Center/Right Arrows & Dots (Supports Wheel Page Switching across bottom strip!)
-            Item {
-                id: ccFooterBar
-                width: parent.width
-                height: 20 * root.s
-
+            onActiveChanged: if (!active && root.mode !== "control_center") Bridge.trimClosedCenter()
+            sourceComponent: Column {
+                property alias searchInput: ccSearchTop.input
+                spacing: 8 * root.s
+
+                // Top Header: stats (or the search box when every stat is hidden) + Power + Settings
                 Item {
-                    x: -12 * root.s
-                    y: -8 * root.s
-                    width: parent.width + 24 * root.s
-                    height: parent.height + 20 * root.s
+                    id: ccHeader
+                    width: parent.width
+                    height: 28 * root.s
 
                     WheelHandler {
                         target: null
@@ -6349,78 +3681,2858 @@ Window {
                             event.accepted = true;
                         }
                     }
-                }
 
-                Row {
-                    id: ccStatsRow
-                    anchors.left: parent.left
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 4 * root.s
-                    visible: Bridge.hasSystemStats
-
-                    SysIcon {
-                        kind: Bridge.batCharging ? "charging" : "battery"
-                        iconColor: Bridge.batCharging ? "#4ade80" : "#94a3b8"
-                        width: 11 * root.s
-                        height: 11 * root.s
+                    CcSearchBar {
+                        id: ccSearchTop
+                        anchors.left: parent.left
+                        anchors.right: topActionBtns.left
+                        anchors.rightMargin: 8 * root.s
                         anchors.verticalCenter: parent.verticalCenter
-                        visible: Bridge.showBattery
+                        height: 28 * root.s
                     }
 
-                    Text {
+                    Row {
+                        id: topActionBtns
+                        anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        text: Bridge.compactStatusText
-                        color: "#94a3b8"
-                        font.pixelSize: 8.5 * root.s
-                        font.bold: true
+                        spacing: 6 * root.s
+
+                        Rectangle {
+                            width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
+                            color: root.powerMenuOpen ? "#ef4444" : Qt.rgba(239/255, 68/255, 68/255, 0.22)
+                            visible: Bridge.powerButtons.length > 0
+                            SysIcon {
+                                anchors.centerIn: parent
+                                kind: "power"
+                                iconColor: "#ffffff"
+                                width: 12 * root.s
+                                height: 12 * root.s
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: root.powerMenuOpen = !root.powerMenuOpen
+                            }
+                        }
+
+                        Rectangle {
+                            width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
+                            color: root.ccEditMode ? root.accentCol : Qt.rgba(1, 1, 1, 0.1)
+                            visible: root.activeTabId === "controls" || root.activeTabId === "apps" || root.ccEditMode
+                            SysIcon {
+                                anchors.centerIn: parent
+                                kind: "edit"
+                                iconColor: root.ccEditMode ? "#0d0e13" : Bridge.textColor
+                                width: 12 * root.s
+                                height: 12 * root.s
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: {
+                                    root.ctxAppIdx = -1;
+                                    if (root.ccEditMode) {
+                                        var kt = root.activeTabId;
+                                        Bridge.cancelCcEdit();
+                                        root.ccEditMode = false;
+                                        root.ccPage = root.tabIndexOf(kt);
+                                    } else {
+                                        Bridge.beginCcEdit();
+                                        root.ccEditMode = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
+                            color: Qt.rgba(1, 1, 1, 0.1)
+                            SysIcon {
+                                anchors.centerIn: parent
+                                kind: "settings"
+                                iconColor: Bridge.textColor
+                                width: 12 * root.s
+                                height: 12 * root.s
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: Bridge.openGuiSettings()
+                            }
+                        }
                     }
                 }
 
-                Row {
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.right: Bridge.hasSystemStats ? parent.right : undefined
-                    anchors.horizontalCenter: Bridge.hasSystemStats ? undefined : parent.horizontalCenter
-                    spacing: 7 * root.s
+                // Customizable Dynamic Power Menu Row
+                Loader {
+                    width: parent.width
+                    visible: active
+                    asynchronous: false
+                    active: root.powerMenuOpen && Bridge.powerButtons.length > 0
+                    sourceComponent: Row {
+                        height: (Bridge.powerCompact ? 32 : 40) * root.s
+                        spacing: 6 * root.s
 
-                    Text {
-                        text: "‹"
-                        color: root.ccPage > 0 ? Bridge.textColor : Qt.rgba(1, 1, 1, 0.24)
-                        font.pixelSize: 13 * root.s
-                        font.bold: true
+                        Repeater {
+                            model: Bridge.powerButtons
+                            Rectangle {
+                                id: pwrBtnItem
+                                property int cnt: Math.max(1, Bridge.powerButtons.length)
+                                width: (parent.width - (cnt - 1) * 6 * root.s) / cnt
+                                height: (Bridge.powerCompact ? 32 : 40) * root.s
+                                radius: 9 * root.s
+                                color: modelData.tone === "danger"
+                                    ? Qt.rgba(239/255, 68/255, 68/255, 0.25)
+                                    : (modelData.tone === "warn" ? Qt.rgba(245/255, 158/255, 11/255, 0.22) : Qt.rgba(1, 1, 1, 0.09))
+                                border.width: (modelData.tone === "danger" || modelData.tone === "warn") ? 1 : 0
+                                border.color: modelData.tone === "danger"
+                                    ? Qt.rgba(239/255, 68/255, 68/255, 0.5)
+                                    : Qt.rgba(245/255, 158/255, 11/255, 0.45)
+
+                                property color itemFg: modelData.tone === "danger"
+                                    ? "#f87171"
+                                    : (modelData.tone === "warn" ? "#fbbf24" : Bridge.textColor)
+
+                                SysIcon {
+                                    anchors.centerIn: parent
+                                    kind: modelData.icon
+                                    iconColor: pwrBtnItem.itemFg
+                                    width: 14 * root.s
+                                    height: 14 * root.s
+                                    visible: Bridge.powerCompact
+                                }
+
+                                Column {
+                                    anchors.centerIn: parent
+                                    width: parent.width - 6 * root.s
+                                    spacing: 3 * root.s
+                                    visible: !Bridge.powerCompact
+
+                                    SysIcon {
+                                        kind: modelData.icon
+                                        iconColor: pwrBtnItem.itemFg
+                                        width: 12 * root.s
+                                        height: 12 * root.s
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                    }
+                                    Text {
+                                        width: parent.width
+                                        text: modelData.label
+                                        color: pwrBtnItem.itemFg
+                                        font.pixelSize: 8.5 * root.s
+                                        font.bold: true
+                                        horizontalAlignment: Text.AlignHCenter
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: Bridge.powerAction(modelData.action)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Loader {
+                    width: parent.width
+                    visible: active
+                    asynchronous: false
+                    active: Bridge.searchResults.length > 0
+                    sourceComponent: SearchResultsList {
+                    }
+                }
+
+                // Android-Style In-Island Layout & Menu Customizer Toolbar
+                Loader {
+                    width: parent.width
+                    visible: active
+                    asynchronous: false
+                    active: root.ccEditMode
+                    sourceComponent: Rectangle {
+                        height: editToolbarCol.implicitHeight + 14 * root.s
+                        radius: 11 * root.s
+                        color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.09)
+                        border.width: 1
+                        border.color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.38)
+
+                        Column {
+                            id: editToolbarCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: 7 * root.s
+                            spacing: 6 * root.s
+
+                            // Row 1: Title + Reset + Done
+                            Item {
+                                width: parent.width
+                                height: 20 * root.s
+
+                                Row {
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 5 * root.s
+                                    SysIcon {
+                                        kind: "edit"
+                                        iconColor: root.accentCol
+                                        width: 11 * root.s
+                                        height: 11 * root.s
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                    Text {
+                                        text: Bridge.tr.edit_mode_title || "Düzenleme Modu"
+                                        color: root.accentCol
+                                        font.pixelSize: 9.8 * root.s
+                                        font.bold: true
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+
+                                Row {
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 4 * root.s
+
+                                    Rectangle {
+                                        width: rstEditTxt.implicitWidth + 11 * root.s
+                                        height: 19 * root.s
+                                        radius: 9.5 * root.s
+                                        color: Qt.rgba(1, 1, 1, 0.11)
+                                        Text {
+                                            id: rstEditTxt
+                                            anchors.centerIn: parent
+                                            text: Bridge.tr.btn_reset_layout || "Sıfırla"
+                                            color: Bridge.textColor
+                                            font.pixelSize: 8.3 * root.s
+                                            font.bold: true
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            onClicked: {
+                                                var keepTab = root.activeTabId;
+                                                Bridge.resetCcLayout();
+                                                root.ccPage = root.tabIndexOf(keepTab);
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        width: cancelEditTxt.implicitWidth + 11 * root.s
+                                        height: 19 * root.s
+                                        radius: 9.5 * root.s
+                                        color: Qt.rgba(239/255, 68/255, 68/255, 0.24)
+                                        Text {
+                                            id: cancelEditTxt
+                                            anchors.centerIn: parent
+                                            text: Bridge.tr.btn_cancel_edit || "İptal"
+                                            color: "#f87171"
+                                            font.pixelSize: 8.3 * root.s
+                                            font.bold: true
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            onClicked: {
+                                                var keepTab = root.activeTabId;
+                                                Bridge.cancelCcEdit();
+                                                root.ccEditMode = false;
+                                                root.ccPage = root.tabIndexOf(keepTab);
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        width: saveEditTxt.implicitWidth + 13 * root.s
+                                        height: 19 * root.s
+                                        radius: 9.5 * root.s
+                                        color: root.accentCol
+                                        Text {
+                                            id: saveEditTxt
+                                            anchors.centerIn: parent
+                                            text: Bridge.tr.btn_save_edit || "Kaydet"
+                                            color: "#0d0e13"
+                                            font.pixelSize: 8.6 * root.s
+                                            font.bold: true
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            onClicked: {
+                                                var keepTab = root.activeTabId;
+                                                Bridge.saveCcEdit();
+                                                root.ccEditMode = false;
+                                                root.ccPage = root.tabIndexOf(keepTab);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Row 2: Reorder Menus / Tabs
+                            Column {
+                                width: parent.width
+                                spacing: 3 * root.s
+
+                                Text {
+                                    text: Bridge.tr.lbl_menu_order || "Menü Sırası"
+                                    color: "#94a3b8"
+                                    font.pixelSize: 8.2 * root.s
+                                    font.bold: true
+                                }
+
+                                Row {
+                                    width: parent.width
+                                    spacing: 4 * root.s
+                                    Repeater {
+                                        model: Bridge.ccTabOrder
+                                        Rectangle {
+                                            readonly property bool isCur: modelData === root.activeTabId
+                                            width: (parent.width - 16 * root.s) / 5
+                                            height: 22 * root.s
+                                            radius: 7 * root.s
+                                            color: isCur ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.26) : Qt.rgba(1, 1, 1, 0.08)
+                                            border.width: isCur ? 1 : 0
+                                            border.color: root.accentCol
+
+                                            Text {
+                                                anchors.left: parent.left
+                                                anchors.leftMargin: 3 * root.s
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: "‹"
+                                                color: index > 0 ? Bridge.textColor : "#475569"
+                                                font.pixelSize: 10 * root.s
+                                                font.bold: true
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    anchors.margins: -3
+                                                    onClicked: {
+                                                        if (index > 0) {
+                                                            var keepTab = root.activeTabId;
+                                                            Bridge.moveCcTab(index, -1);
+                                                            root.ccPage = root.tabIndexOf(keepTab);
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                anchors.centerIn: parent
+                                                width: parent.width - 20 * root.s
+                                                horizontalAlignment: Text.AlignHCenter
+                                                elide: Text.ElideRight
+                                                text: root.tabShortLabel(modelData)
+                                                color: Bridge.textColor
+                                                font.pixelSize: 7.8 * root.s
+                                                font.bold: true
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    onClicked: {
+                                                        if (modelData === "controls" || modelData === "apps") {
+                                                            root.ccPage = index;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                anchors.right: parent.right
+                                                anchors.rightMargin: 3 * root.s
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: "›"
+                                                color: index < 4 ? Bridge.textColor : "#475569"
+                                                font.pixelSize: 10 * root.s
+                                                font.bold: true
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    anchors.margins: -3
+                                                    onClicked: {
+                                                        if (index < 4) {
+                                                            var keepTab = root.activeTabId;
+                                                            Bridge.moveCcTab(index, 1);
+                                                            root.ccPage = root.tabIndexOf(keepTab);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Row 3: Tile Size Selector for Current Page
+                            Row {
+                                width: parent.width
+                                height: 20 * root.s
+                                spacing: 5 * root.s
+
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: (Bridge.tr.lbl_tile_size || "Buton Boyutu") + ":"
+                                    color: "#cbd5e1"
+                                    font.pixelSize: 8.6 * root.s
+                                    font.bold: true
+                                }
+
+                                Repeater {
+                                    model: [
+                                        { k: "compact", lbl: Bridge.tr.size_compact || "Küçük" },
+                                        { k: "normal", lbl: Bridge.tr.size_normal || "Normal" },
+                                        { k: "large", lbl: Bridge.tr.size_large || "Geniş" }
+                                    ]
+                                    Rectangle {
+                                        readonly property string curStyle: root.activeTabId === "controls" ? Bridge.ccControlsTileStyle : Bridge.ccAppsTileStyle
+                                        readonly property bool sel: curStyle === modelData.k
+                                        width: szTxt.implicitWidth + 14 * root.s
+                                        height: 19 * root.s
+                                        radius: 9.5 * root.s
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        color: sel ? root.accentCol : Qt.rgba(1, 1, 1, 0.10)
+
+                                        Text {
+                                            id: szTxt
+                                            anchors.centerIn: parent
+                                            text: modelData.lbl
+                                            color: sel ? "#0d0e13" : Bridge.textColor
+                                            font.pixelSize: 8.4 * root.s
+                                            font.bold: true
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            onClicked: Bridge.setCcTileStyle(root.activeTabId === "controls" ? "controls" : "apps", modelData.k)
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: tileLblToggleTxt.implicitWidth + 12 * root.s
+                                    height: 19 * root.s
+                                    radius: 9.5 * root.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: Bridge.showCcTileLabels ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.25) : Qt.rgba(1, 1, 1, 0.10)
+                                    Text {
+                                        id: tileLblToggleTxt
+                                        anchors.centerIn: parent
+                                        text: Bridge.tr.btn_sc_labels || "İsimler"
+                                        color: Bridge.showCcTileLabels ? root.accentCol : "#94a3b8"
+                                        font.pixelSize: 8.2 * root.s
+                                        font.bold: true
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: Bridge.toggleCcTileLabels()
+                                    }
+                                }
+                            }
+
+                            // Row 4 (Apps Page Only): Shortcut Size & Label Toggle
+                            Row {
+                                width: parent.width
+                                height: 20 * root.s
+                                spacing: 5 * root.s
+                                visible: root.activeTabId === "apps"
+
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: (Bridge.tr.lbl_sc_size || "Kısayol Boyutu") + ":"
+                                    color: "#cbd5e1"
+                                    font.pixelSize: 8.6 * root.s
+                                    font.bold: true
+                                }
+
+                                Repeater {
+                                    model: [
+                                        { k: "compact", lbl: Bridge.tr.size_compact || "Küçük" },
+                                        { k: "normal", lbl: Bridge.tr.size_normal || "Normal" },
+                                        { k: "large", lbl: Bridge.tr.size_large || "Geniş" }
+                                    ]
+                                    Rectangle {
+                                        readonly property bool sel: Bridge.ccShortcutSize === modelData.k
+                                        width: scSzTxt.implicitWidth + 12 * root.s
+                                        height: 19 * root.s
+                                        radius: 9.5 * root.s
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        color: sel ? root.accentCol : Qt.rgba(1, 1, 1, 0.10)
+
+                                        Text {
+                                            id: scSzTxt
+                                            anchors.centerIn: parent
+                                            text: modelData.lbl
+                                            color: sel ? "#0d0e13" : Bridge.textColor
+                                            font.pixelSize: 8.4 * root.s
+                                            font.bold: true
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            onClicked: Bridge.setCcShortcutSize(modelData.k)
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: scLblToggleTxt.implicitWidth + 12 * root.s
+                                    height: 19 * root.s
+                                    radius: 9.5 * root.s
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: Bridge.showShortcutLabels ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.28) : Qt.rgba(1, 1, 1, 0.10)
+                                    border.width: Bridge.showShortcutLabels ? 1 : 0
+                                    border.color: root.accentCol
+
+                                    Text {
+                                        id: scLblToggleTxt
+                                        anchors.centerIn: parent
+                                        text: Bridge.tr.sc_labels_short || "İsimler"
+                                        color: Bridge.showShortcutLabels ? root.accentCol : Bridge.textColor
+                                        font.pixelSize: 8.4 * root.s
+                                        font.bold: true
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: Bridge.toggleShortcutLabels()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Item {
+                    id: ccPagesBox
+                    width: parent.width
+                    height: root.activeTabId === "calendar" ? ccCalPage.implicitHeight
+                          : (root.activeTabId === "tasks" ? ccPage0.implicitHeight
+                          : (root.activeTabId === "controls" ? ccPage1.implicitHeight
+                          : (root.activeTabId === "apps" ? ccPage2.implicitHeight : ccPage3.implicitHeight)))
+                    clip: true
+
+                    // CALENDAR & PLANNER PAGE
+                    Loader {
+                        id: ccCalPage
+                        width: parent.width
+                        x: (root.idxCalendar - root.ccPage) * (width + 24 * root.s)
+                        opacity: root.ccPage === root.idxCalendar ? 1.0 : 0.0
+                        visible: opacity > 0.01
+                        enabled: root.ccPage === root.idxCalendar
+                        Behavior on x { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
+                        Behavior on opacity { enabled: root.animateTabSwitch; NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
+                        asynchronous: false
+                        active: root.ccPage === root.idxCalendar || opacity > 0.01
+                        focus: true
+                        sourceComponent: Column {
+                            spacing: 6 * root.s
+
+                            Row {
+                                width: parent.width
+                                height: 194 * root.s
+                                spacing: 8 * root.s
+
+                                // Left Column: Interactive Month Calendar Grid
+                                Column {
+                                    width: 172 * root.s
+                                    height: parent.height
+                                    spacing: 4 * root.s
+
+                                    // Month Header Bar
+                                    Item {
+                                        width: parent.width
+                                        height: 22 * root.s
+
+                                        Rectangle {
+                                            width: 20 * root.s
+                                            height: 20 * root.s
+                                            radius: 10 * root.s
+                                            color: calPrevMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.08)
+                                            anchors.left: parent.left
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "‹"
+                                                color: Bridge.textColor
+                                                font.pixelSize: 12 * root.s
+                                                font.bold: true
+                                            }
+                                            MouseArea {
+                                                id: calPrevMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                onClicked: Bridge.calChangeMonth(-1)
+                                            }
+                                        }
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: Bridge.calMonthTitle
+                                            color: Bridge.textColor
+                                            font.pixelSize: 10 * root.s
+                                            font.bold: true
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                onClicked: Bridge.calChangeMonth(0)
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: 20 * root.s
+                                            height: 20 * root.s
+                                            radius: 10 * root.s
+                                            color: calNextMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.08)
+                                            anchors.right: parent.right
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "›"
+                                                color: Bridge.textColor
+                                                font.pixelSize: 12 * root.s
+                                                font.bold: true
+                                            }
+                                            MouseArea {
+                                                id: calNextMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                onClicked: Bridge.calChangeMonth(1)
+                                            }
+                                        }
+                                    }
+
+                                    // Weekday Headers Row
+                                    Row {
+                                        width: parent.width
+                                        height: 14 * root.s
+                                        spacing: 1.5 * root.s
+                                        Repeater {
+                                            model: Bridge.calWeekdayHeaders
+                                            Text {
+                                                width: 23 * root.s
+                                                height: 14 * root.s
+                                                text: modelData
+                                                color: "#94a3b8"
+                                                font.pixelSize: 8 * root.s
+                                                font.bold: true
+                                                horizontalAlignment: Text.AlignHCenter
+                                                verticalAlignment: Text.AlignVCenter
+                                            }
+                                        }
+                                    }
+
+                                    // 42-Cell Days Grid (6 rows x 7 cols)
+                                    Grid {
+                                        width: parent.width
+                                        columns: 7
+                                        columnSpacing: 1.5 * root.s
+                                        rowSpacing: 2 * root.s
+
+                                        Repeater {
+                                            model: Bridge.calDays
+                                            Rectangle {
+                                                width: 23 * root.s
+                                                height: 22 * root.s
+                                                radius: 6 * root.s
+                                                color: modelData.isSelected
+                                                    ? root.accentCol
+                                                    : (calDayMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : (modelData.isToday ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.22) : Qt.rgba(1, 1, 1, 0.04)))
+                                                border.width: modelData.isToday && !modelData.isSelected ? 1 : 0
+                                                border.color: root.accentCol
+                                                opacity: modelData.inMonth ? 1.0 : 0.38
+
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    anchors.verticalCenterOffset: modelData.eventCount > 0 ? (-2 * root.s) : 0
+                                                    text: String(modelData.dayNum || "")
+                                                    color: modelData.isSelected ? "#0d0e13" : Bridge.textColor
+                                                    font.pixelSize: 8.8 * root.s
+                                                    font.bold: modelData.isSelected || modelData.isToday
+                                                }
+
+                                                // Event Indicator Dot
+                                                Rectangle {
+                                                    width: 4 * root.s
+                                                    height: 4 * root.s
+                                                    radius: 2 * root.s
+                                                    anchors.horizontalCenter: parent.horizontalCenter
+                                                    anchors.bottom: parent.bottom
+                                                    anchors.bottomMargin: 2 * root.s
+                                                    color: modelData.isSelected ? "#0d0e13" : root.accentCol
+                                                    visible: modelData.eventCount > 0
+                                                }
+
+                                                MouseArea {
+                                                    id: calDayMouse
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    onClicked: Bridge.calSelectDate(modelData.dateStr)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Right Column: Selected Day Plans & Add Plan Form
+                                Column {
+                                    width: parent.width - 180 * root.s
+                                    height: parent.height
+                                    spacing: 5 * root.s
+
+                                    // Selected Date Title + Today Button
+                                    Item {
+                                        width: parent.width
+                                        height: 22 * root.s
+
+                                        Text {
+                                            anchors.left: parent.left
+                                            anchors.right: calTodayBtn.left
+                                            anchors.rightMargin: 4 * root.s
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: Bridge.calSelectedDateText
+                                            color: Bridge.textColor
+                                            font.pixelSize: 10 * root.s
+                                            font.bold: true
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Rectangle {
+                                            id: calTodayBtn
+                                            width: 44 * root.s
+                                            height: 19 * root.s
+                                            radius: 9.5 * root.s
+                                            color: calTodayMouse.containsMouse ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.28) : Qt.rgba(1, 1, 1, 0.10)
+                                            anchors.right: parent.right
+                                            anchors.verticalCenter: parent.verticalCenter
+
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: Bridge.tr.cal_today || "Bugün"
+                                                color: root.accentCol
+                                                font.pixelSize: 8.5 * root.s
+                                                font.bold: true
+                                            }
+
+                                            MouseArea {
+                                                id: calTodayMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                onClicked: Bridge.calChangeMonth(0)
+                                            }
+                                        }
+                                    }
+
+                                    // Add Plan / Event Bar (Time + Title + '+' Button)
+                                    Row {
+                                        width: parent.width
+                                        height: 26 * root.s
+                                        spacing: 4 * root.s
+
+                                        Rectangle {
+                                            width: 42 * root.s
+                                            height: parent.height
+                                            radius: 7 * root.s
+                                            color: Qt.rgba(1, 1, 1, 0.09)
+                                            border.width: calTimeInput.activeFocus ? 1 : 0
+                                            border.color: root.accentCol
+
+                                            TextInput {
+                                                id: calTimeInput
+                                                Component.onCompleted: {
+                                                    _fmtGuard = true;
+                                                    text = root.calendarTimeDraft;
+                                                    _prevVal = text;
+                                                    _fmtGuard = false;
+                                                }
+                                                property bool _fmtGuard: false
+                                                property string _prevVal: ""
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 4 * root.s
+                                                anchors.rightMargin: 4 * root.s
+                                                verticalAlignment: TextInput.AlignVCenter
+                                                horizontalAlignment: TextInput.AlignHCenter
+                                                color: Bridge.textColor
+                                                font.pixelSize: 9 * root.s
+                                                clip: true
+                                                maximumLength: 5
+                                                onActiveFocusChanged: {
+                                                    if (!activeFocus && text !== "") {
+                                                        var d = text.replace(/[^0-9]/g, "");
+                                                        if (d.length === 1) {
+                                                            text = "0" + d + ":00";
+                                                        } else if (d.length === 2) {
+                                                            text = d + ":00";
+                                                        } else if (d.length === 3) {
+                                                            text = d.substring(0, 2) + ":0" + d.charAt(2);
+                                                        }
+                                                    }
+                                                    Bridge.setCalInputActive(root.mode === "control_center" && root.activeTabId === "calendar"
+                                                        && (activeFocus || calTitleInput.activeFocus || text !== "" || calTitleInput.text !== ""));
+                                                }
+                                                onTextChanged: {
+                                                    if (_fmtGuard) return;
+                                                    _fmtGuard = true;
+                                                    var isDeleting = text.length < _prevVal.length;
+                                                    var raw = text;
+                                                    if (isDeleting && _prevVal.length === 3 && _prevVal.charAt(2) === ":" && raw.length === 2) {
+                                                        raw = raw.substring(0, 1);
+                                                    }
+                                                    var digits = raw.replace(/[^0-9]/g, "");
+                                                    var valid = "";
+                                                    for (var i = 0; i < digits.length && valid.length < 4; i++) {
+                                                        var c = digits.charCodeAt(i) - 48;
+                                                        var pos = valid.length;
+                                                        if (pos === 0) {
+                                                            if (c <= 2) {
+                                                                valid += digits.charAt(i);
+                                                            } else {
+                                                                valid += "0" + digits.charAt(i);
+                                                            }
+                                                        } else if (pos === 1) {
+                                                            var h0 = valid.charCodeAt(0) - 48;
+                                                            if (h0 < 2 || c <= 3) {
+                                                                valid += digits.charAt(i);
+                                                            }
+                                                        } else if (pos === 2) {
+                                                            if (c <= 5) {
+                                                                valid += digits.charAt(i);
+                                                            }
+                                                        } else if (pos === 3) {
+                                                            valid += digits.charAt(i);
+                                                        }
+                                                    }
+                                                    var out = "";
+                                                    if (valid.length === 0) {
+                                                        out = "";
+                                                    } else if (valid.length === 1) {
+                                                        out = valid;
+                                                    } else if (valid.length === 2) {
+                                                        out = isDeleting ? valid : (valid + ":");
+                                                    } else {
+                                                        out = valid.substring(0, 2) + ":" + valid.substring(2, 4);
+                                                    }
+                                                    if (text !== out) {
+                                                        text = out;
+                                                        cursorPosition = out.length;
+                                                    }
+                                                    _prevVal = text;
+                                                    root.calendarTimeDraft = text;
+                                                    _fmtGuard = false;
+                                                    Bridge.setCalInputActive(root.mode === "control_center" && root.activeTabId === "calendar"
+                                                        && (activeFocus || calTitleInput.activeFocus || text !== "" || calTitleInput.text !== ""));
+                                                }
+                                                onAccepted: calTitleInput.forceActiveFocus()
+
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: Bridge.tr.cal_time_hint || "SS:DD"
+                                                    color: "#64748b"
+                                                    font.pixelSize: 8.2 * root.s
+                                                    visible: !calTimeInput.text && !calTimeInput.activeFocus
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: parent.width - 74 * root.s
+                                            height: parent.height
+                                            radius: 7 * root.s
+                                            color: Qt.rgba(1, 1, 1, 0.09)
+                                            border.width: calTitleInput.activeFocus ? 1 : 0
+                                            border.color: root.accentCol
+
+                                            TextInput {
+                                                id: calTitleInput
+                                                Component.onCompleted: text = root.calendarTitleDraft
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 7 * root.s
+                                                anchors.rightMargin: 7 * root.s
+                                                verticalAlignment: TextInput.AlignVCenter
+                                                color: Bridge.textColor
+                                                font.pixelSize: 9.2 * root.s
+                                                clip: true
+                                                onActiveFocusChanged: Bridge.setCalInputActive(root.mode === "control_center" && root.activeTabId === "calendar"
+                                                    && (activeFocus || calTimeInput.activeFocus || text !== "" || calTimeInput.text !== ""))
+                                                onTextChanged: {
+                                                    root.calendarTitleDraft = text;
+                                                    Bridge.setCalInputActive(root.mode === "control_center" && root.activeTabId === "calendar"
+                                                        && (activeFocus || calTimeInput.activeFocus || text !== "" || calTimeInput.text !== ""));
+                                                }
+                                                onAccepted: {
+                                                    if (calTitleInput.text.trim() !== "") {
+                                                        Bridge.calAddEvent(calTimeInput.text, calTitleInput.text);
+                                                        calTimeInput.text = "";
+                                                        calTitleInput.text = "";
+                                                    }
+                                                }
+
+                                                Text {
+                                                    anchors.left: parent.left
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: Bridge.tr.cal_add_hint || "Plan / etkinlik ekle..."
+                                                    color: "#64748b"
+                                                    font.pixelSize: 8.8 * root.s
+                                                    visible: !calTitleInput.text
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: 24 * root.s
+                                            height: parent.height
+                                            radius: 7 * root.s
+                                            color: calAddBtnMouse.containsMouse ? Qt.lighter(root.accentCol, 1.12) : root.accentCol
+
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "+"
+                                                color: "#0d0e13"
+                                                font.pixelSize: 14 * root.s
+                                                font.bold: true
+                                            }
+
+                                            MouseArea {
+                                                id: calAddBtnMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                onClicked: {
+                                                    if (calTitleInput.text.trim() !== "") {
+                                                        Bridge.calAddEvent(calTimeInput.text, calTitleInput.text);
+                                                        calTimeInput.text = "";
+                                                        calTitleInput.text = "";
+                                                    } else {
+                                                        calTitleInput.forceActiveFocus();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Empty State when no plans for selected date
+                                    Rectangle {
+                                        width: parent.width
+                                        height: 136 * root.s
+                                        radius: 9 * root.s
+                                        color: Qt.rgba(1, 1, 1, 0.04)
+                                        visible: Bridge.calSelectedEvents.length === 0
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            width: parent.width - 16 * root.s
+                                            text: Bridge.tr.cal_no_events || "Bu gün için plan yok"
+                                            color: "#94a3b8"
+                                            font.pixelSize: 9.5 * root.s
+                                            horizontalAlignment: Text.AlignHCenter
+                                            wrapMode: Text.WordWrap
+                                        }
+                                    }
+
+                                    // Plans / Events ListView for Selected Date
+                                    PageListView {
+                                        scrollKey: "calendar"
+                                        id: calEventsListView
+                                        width: parent.width
+                                        height: 136 * root.s
+                                        clip: true
+                                        spacing: 4 * root.s
+                                        boundsBehavior: Flickable.StopAtBounds
+                                        interactive: contentHeight > height && !root.wheelPagingActive
+                                        visible: Bridge.calSelectedEvents.length > 0
+                                        model: Bridge.calSelectedEvents
+
+                                        WheelHandler {
+                                            target: null
+                                            acceptedDevices: PointerDevice.AllDevices
+                                            orientation: Qt.Vertical
+                                            onWheel: function(event) {
+                                                root.handleListWheel(calEventsListView, event);
+                                            }
+                                        }
+                                        WheelHandler {
+                                            target: null
+                                            acceptedDevices: PointerDevice.AllDevices
+                                            orientation: Qt.Horizontal
+                                            onWheel: function(event) {
+                                                root.handleListWheel(calEventsListView, event);
+                                            }
+                                        }
+
+                                        delegate: Rectangle {
+                                            width: calEventsListView.width
+                                            height: 28 * root.s
+                                            radius: 7 * root.s
+                                            color: Qt.rgba(1, 1, 1, 0.07)
+
+                                            // Check / Toggle Done Circle
+                                            Rectangle {
+                                                id: calDoneCheck
+                                                width: 15 * root.s
+                                                height: 15 * root.s
+                                                radius: 7.5 * root.s
+                                                anchors.left: parent.left
+                                                anchors.leftMargin: 7 * root.s
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                color: modelData.done ? root.accentCol : "transparent"
+                                                border.width: 1.5
+                                                border.color: modelData.done ? root.accentCol : "#94a3b8"
+
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: "✓"
+                                                    color: "#0d0e13"
+                                                    font.pixelSize: 9 * root.s
+                                                    font.bold: true
+                                                    visible: modelData.done
+                                                }
+
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    anchors.margins: -4
+                                                    onClicked: Bridge.calToggleEventDone(modelData.id)
+                                                }
+                                            }
+
+                                            // Time Badge (optional) + Title
+                                            Row {
+                                                anchors.left: calDoneCheck.right
+                                                anchors.right: calDelBtn.left
+                                                anchors.leftMargin: 6 * root.s
+                                                anchors.rightMargin: 5 * root.s
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                spacing: 5 * root.s
+
+                                                Rectangle {
+                                                    width: calEvTimeTxt.implicitWidth + 8 * root.s
+                                                    height: 16 * root.s
+                                                    radius: 5 * root.s
+                                                    color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.20)
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    visible: (modelData.time || "") !== ""
+
+                                                    Text {
+                                                        id: calEvTimeTxt
+                                                        anchors.centerIn: parent
+                                                        text: modelData.time || ""
+                                                        color: root.accentCol
+                                                        font.pixelSize: 8.2 * root.s
+                                                        font.bold: true
+                                                    }
+                                                }
+
+                                                MarqueeText {
+                                                    width: parent.width - ((modelData.time || "") !== "" ? (calEvTimeTxt.implicitWidth + 14 * root.s) : 0)
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: modelData.title || ""
+                                                    color: modelData.done ? "#64748b" : Bridge.textColor
+                                                    fontPixelSize: 9.3 * root.s
+                                                    fontStrikeout: Boolean(modelData.done)
+
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        onClicked: Bridge.calToggleEventDone(modelData.id)
+                                                    }
+                                                }
+                                            }
+
+                                            // Delete Plan Button
+                                            Rectangle {
+                                                id: calDelBtn
+                                                width: 17 * root.s
+                                                height: 17 * root.s
+                                                radius: 8.5 * root.s
+                                                anchors.right: parent.right
+                                                anchors.rightMargin: 6 * root.s
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                color: calDelMouse.containsMouse ? Qt.rgba(239/255, 68/255, 68/255, 0.30) : Qt.rgba(1, 1, 1, 0.08)
+
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: "✕"
+                                                    color: calDelMouse.containsMouse ? "#f87171" : "#94a3b8"
+                                                    font.pixelSize: 8.5 * root.s
+                                                    font.bold: true
+                                                }
+
+                                                MouseArea {
+                                                    id: calDelMouse
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    onClicked: Bridge.calRemoveEvent(modelData.id)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // WINDOWS-STYLE TASK MANAGER (CPU, RAM, DISK, NETWORK + RIGHT-CLICK ACTIONS)
+                    Loader {
+                        id: ccPage0
+                        width: parent.width
+                        x: (root.idxTasks - root.ccPage) * (width + 24 * root.s)
+                        opacity: root.ccPage === root.idxTasks ? 1.0 : 0.0
+                        visible: opacity > 0.01
+                        enabled: root.ccPage === root.idxTasks
+                        Behavior on x { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
+                        Behavior on opacity { enabled: root.animateTabSwitch; NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
+                        asynchronous: false
+                        active: root.ccPage === root.idxTasks || opacity > 0.01
+                        focus: true
+                        sourceComponent: Column {
+                            spacing: 6 * root.s
+
+                            // Task Manager Title + Total Network + Settings Shortcut
+                            Item {
+                                width: parent.width
+                                height: 20 * root.s
+
+                                Text {
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: Bridge.tr.task_manager || "Görev Yöneticisi"
+                                    color: Bridge.textColor
+                                    font.pixelSize: 10.5 * root.s
+                                    font.bold: true
+                                }
+
+                                Row {
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 6 * root.s
+
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: (Bridge.tr.net_prefix || "Ağ") + ": " + Bridge.netTotalText
+                                        color: root.accentCol
+                                        font.pixelSize: 9 * root.s
+                                        font.bold: true
+                                    }
+
+                                    Rectangle {
+                                        width: 46 * root.s
+                                        height: 18 * root.s
+                                        radius: 9 * root.s
+                                        color: Qt.rgba(1, 1, 1, 0.10)
+                                        Text { anchors.centerIn: parent; text: Bridge.tr.refresh || "Yenile"; color: Bridge.textColor; font.pixelSize: 8.5 * root.s; font.bold: true }
+                                        MouseArea { anchors.fill: parent; onClicked: Bridge.refreshTaskManager() }
+                                    }
+                                }
+                            }
+
+                            // Sortable Column Headers
+                            Rectangle {
+                                width: parent.width
+                                height: 20 * root.s
+                                radius: 6 * root.s
+                                color: Qt.rgba(1, 1, 1, 0.07)
+
+                                Row {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 8 * root.s
+                                    anchors.rightMargin: 8 * root.s
+
+                                    Text {
+                                        width: parent.width - 198 * root.s
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: Bridge.tr.app_col || "Uygulama"
+                                        color: "#94a3b8"
+                                        font.pixelSize: 8.5 * root.s
+                                        font.bold: true
+                                    }
+
+                                    Repeater {
+                                        model: [
+                                            { key: "cpu", label: Bridge.tr.cpu_col || "CPU", w: 44 },
+                                            { key: "mem", label: Bridge.tr.mem_col || "Bellek", w: 50 },
+                                            { key: "disk", label: Bridge.tr.disk_col || "Disk", w: 54 },
+                                            { key: "net", label: "TCP", w: 50 }
+                                        ]
+                                        Text {
+                                            width: modelData.w * root.s
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            horizontalAlignment: Text.AlignRight
+                                            text: Bridge.taskSort === modelData.key ? (modelData.label + " ▾") : modelData.label
+                                            color: Bridge.taskSort === modelData.key ? root.accentCol : "#94a3b8"
+                                            font.pixelSize: 8.5 * root.s
+                                            font.bold: true
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                onClicked: Bridge.setTaskSort(modelData.key)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Scrollable Process List (In-place ListModel sync so scroll position NEVER resets!)
+                            ListModel {
+                                id: tmListModel
+                                Component.onCompleted: syncFromBridge()
+                                function syncFromBridge() {
+                                    var rows = Bridge.taskList;
+                                    if (!rows) return;
+                                    var i = 0;
+                                    for (i = 0; i < rows.length; i++) {
+                                        if (i < count) {
+                                            set(i, rows[i]);
+                                        } else {
+                                            append(rows[i]);
+                                        }
+                                    }
+                                    while (count > rows.length) {
+                                        remove(count - 1);
+                                    }
+                                }
+                            }
+
+                            Connections {
+                                target: Bridge
+                                function onTaskListChanged() {
+                                    tmListModel.syncFromBridge();
+                                }
+                            }
+
+                            PageListView {
+                                scrollKey: "tasks"
+                                id: tmListView
+                                width: parent.width
+                                height: 158 * root.s
+                                clip: true
+                                spacing: 3 * root.s
+                                boundsBehavior: Flickable.StopAtBounds
+                                interactive: contentHeight > height && !root.wheelPagingActive
+                                model: tmListModel
+
+                                WheelHandler {
+                                    target: null
+                                    acceptedDevices: PointerDevice.AllDevices
+                                    orientation: Qt.Vertical
+                                    onWheel: function(event) {
+                                        root.handleListWheel(tmListView, event);
+                                    }
+                                }
+                                WheelHandler {
+                                    target: null
+                                    acceptedDevices: PointerDevice.AllDevices
+                                    orientation: Qt.Horizontal
+                                    onWheel: function(event) {
+                                        root.handleListWheel(tmListView, event);
+                                    }
+                                }
+
+                                delegate: Rectangle {
+                                    width: tmListView.width
+                                    height: 26 * root.s
+                                    radius: 7 * root.s
+                                    property bool isSel: root.ctxTaskIdx === index
+                                    color: isSel
+                                        ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.22)
+                                        : (tmHover.containsMouse ? Qt.rgba(1, 1, 1, 0.10) : Qt.rgba(1, 1, 1, 0.05))
+                                    border.width: isSel ? 1 : 0
+                                    border.color: root.accentCol
+
+                                    Row {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 6 * root.s
+                                        anchors.rightMargin: 8 * root.s
+
+                                        Item {
+                                            width: parent.width - 198 * root.s
+                                            height: parent.height
+
+                                            Image {
+                                                id: tmIcon
+                                                cache: false
+                                                width: 14 * root.s
+                                                height: 14 * root.s
+                                                anchors.left: parent.left
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                source: model.iconUrl || ""
+                                                fillMode: Image.PreserveAspectFit
+                                                smooth: true
+                                                asynchronous: true
+                                                sourceSize.width: 36
+                                                sourceSize.height: 36
+                                                visible: status === Image.Ready && String(model.iconUrl || "") !== ""
+                                            }
+
+                                            Text {
+                                                anchors.left: tmIcon.right
+                                                anchors.right: parent.right
+                                                anchors.leftMargin: 5 * root.s
+                                                anchors.rightMargin: 4 * root.s
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: model.name
+                                                elide: Text.ElideRight
+                                                color: Bridge.textColor
+                                                font.pixelSize: 9.2 * root.s
+                                                font.bold: true
+                                            }
+                                        }
+
+                                        Text {
+                                            width: 44 * root.s
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            horizontalAlignment: Text.AlignRight
+                                            text: model.cpuText
+                                            color: Bridge.textColor
+                                            font.pixelSize: 8.8 * root.s
+                                        }
+                                        Text {
+                                            width: 50 * root.s
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            horizontalAlignment: Text.AlignRight
+                                            text: model.memText
+                                            color: Bridge.textColor
+                                            font.pixelSize: 8.8 * root.s
+                                        }
+                                        Text {
+                                            width: 54 * root.s
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            horizontalAlignment: Text.AlignRight
+                                            text: model.diskText
+                                            color: "#cbd5e1"
+                                            font.pixelSize: 8.4 * root.s
+                                        }
+                                        Text {
+                                            width: 50 * root.s
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            horizontalAlignment: Text.AlignRight
+                                            text: model.netText
+                                            color: model.netText !== "0 B/s" ? root.accentCol : "#94a3b8"
+                                            font.pixelSize: 8.4 * root.s
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: tmHover
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                        pressAndHoldInterval: 320
+                                        onClicked: function(mouse) {
+                                            if (mouse.button === Qt.RightButton || root.ctxTaskIdx === index) {
+                                                if (root.ctxTaskIdx === index) {
+                                                    root.ctxTaskIdx = -1;
+                                                } else {
+                                                    root.ctxTaskIdx = index;
+                                                    root.ctxTaskData = { name: model.name, pidsCsv: model.pidsCsv };
+                                                }
+                                            } else {
+                                                root.ctxTaskIdx = index;
+                                                root.ctxTaskData = { name: model.name, pidsCsv: model.pidsCsv };
+                                            }
+                                        }
+                                        onPressAndHold: {
+                                            root.ctxTaskIdx = index;
+                                            root.ctxTaskData = { name: model.name, pidsCsv: model.pidsCsv };
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Right-Click Task Context Menu (Görevi Sonlandır, Zorla Sonlandır, Duraklat, Devam Ettir, Ayarlar)
+                            Loader {
+                                width: parent.width
+                                visible: active
+                                asynchronous: false
+                                active: root.ctxTaskIdx >= 0
+                                sourceComponent: Rectangle {
+                                    height: 62 * root.s
+                                    radius: 10 * root.s
+                                    color: Qt.rgba(1, 1, 1, 0.09)
+                                    border.width: 1
+                                    border.color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.42)
+
+                                    Column {
+                                        anchors.fill: parent
+                                        anchors.margins: 6 * root.s
+                                        spacing: 5 * root.s
+
+                                        Item {
+                                            width: parent.width
+                                            height: 18 * root.s
+                                            Text {
+                                                anchors.left: parent.left
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: (root.ctxTaskData.name || "Görev") + " İşlemleri"
+                                                color: root.accentCol
+                                                font.pixelSize: 9.2 * root.s
+                                                font.bold: true
+                                            }
+                                            Rectangle {
+                                                width: 16 * root.s; height: 16 * root.s; radius: 8 * root.s
+                                                color: Qt.rgba(1, 1, 1, 0.12)
+                                                anchors.right: parent.right
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                SysIcon { anchors.centerIn: parent; kind: "close"; iconColor: Bridge.textColor; width: 8.5 * root.s; height: 8.5 * root.s }
+                                                MouseArea { anchors.fill: parent; onClicked: root.ctxTaskIdx = -1 }
+                                            }
+                                        }
+
+                                        Row {
+                                            width: parent.width
+                                            spacing: 5 * root.s
+
+                                            Repeater {
+                                                model: [
+                                                    { label: Bridge.tr.end_task || "Sonlandır", act: "term", danger: true },
+                                                    { label: Bridge.tr.force_kill || "Zorla", act: "kill", danger: true },
+                                                    { label: Bridge.tr.pause_task || "Duraklat", act: "pause", danger: false },
+                                                    { label: Bridge.tr.resume_task || "Devam", act: "resume", danger: false },
+                                                    { label: Bridge.tr.settings || "Ayarlar", act: "settings", danger: false }
+                                                ]
+                                                Rectangle {
+                                                    width: (parent.width - 20 * root.s) / 5
+                                                    height: 25 * root.s
+                                                    radius: 7 * root.s
+                                                    color: modelData.danger ? Qt.rgba(239/255, 68/255, 68/255, 0.25) : Qt.rgba(1, 1, 1, 0.08)
+                                                    border.width: modelData.danger ? 1 : 0
+                                                    border.color: Qt.rgba(239/255, 68/255, 68/255, 0.45)
+
+                                                    Text {
+                                                        anchors.centerIn: parent
+                                                        text: modelData.label
+                                                        color: modelData.danger ? "#f87171" : Bridge.textColor
+                                                        font.pixelSize: 8.6 * root.s
+                                                        font.bold: true
+                                                    }
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        onClicked: {
+                                                            if (modelData.act === "settings") {
+                                                                root.ctxTaskIdx = -1;
+                                                                Bridge.openGuiSettings();
+                                                            } else {
+                                                                var pcsv = String(root.ctxTaskData.pidsCsv || "");
+                                                                root.ctxTaskIdx = -1;
+                                                                Bridge.taskAction(pcsv, modelData.act);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // MAIN CONTROLS + SLIDERS + INTEGRATED MEDIA PLAYER (CUSTOMIZABLE ORDER & SIZES!)
+                    Loader {
+                        id: ccPage1
+                        width: parent.width
+                        x: (root.idxControls - root.ccPage) * (width + 24 * root.s)
+                        opacity: root.ccPage === root.idxControls ? 1.0 : 0.0
+                        visible: opacity > 0.01
+                        enabled: root.ccPage === root.idxControls
+                        Behavior on x { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
+                        Behavior on opacity { enabled: root.animateTabSwitch; NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
+                        asynchronous: false
+                        active: root.ccPage === root.idxControls || opacity > 0.01
+                        focus: true
+                        sourceComponent: Column {
+                            spacing: 8 * root.s
+
+                            Repeater {
+                                model: Bridge.ccControlsSections
+                                Column {
+                                    id: ctrlSecCol
+                                    readonly property string secId: modelData.id
+                                    readonly property bool secVis: Boolean(modelData.visible)
+                                    width: ccPage1.width
+                                    spacing: 4 * root.s
+                                    opacity: (!secVis && root.ccEditMode) ? 0.48 : 1.0
+                                    visible: root.ccEditMode || (secVis && (secId !== "media" || Bridge.hasMedia))
+
+                                    SectionEditHeader {
+                                        pageKey: "controls"
+                                        secId: ctrlSecCol.secId
+                                        secLabel: modelData.label || ""
+                                        secVisible: ctrlSecCol.secVis
+                                        secIndex: index
+                                        secCount: Bridge.ccControlsSections.length
+                                    }
+
+                                    // 1. Quick Toggle Tiles Grid
+                                    Loader {
+                                        width: parent.width
+                                        visible: active
+                                        asynchronous: false
+                                        active: (ctrlSecCol.secVis || root.ccEditMode) && ctrlSecCol.secId === "tiles" && Bridge.ccControlsTiles.length > 0
+                                        sourceComponent: Grid {
+                                            id: ctrlTilesGrid
+                                            readonly property int tCount: Math.max(1, Bridge.ccControlsTiles.length)
+                                            columns: Bridge.ccControlsTileStyle === "large" ? Math.min(2, tCount) : Math.min(4, tCount)
+                                            columnSpacing: 8 * root.s
+                                            rowSpacing: 8 * root.s
+
+                                            Repeater {
+                                                model: Bridge.ccControlsTiles
+                                                DynamicQuickTile {
+                                                    tileId: modelData
+                                                    tileStyle: Bridge.ccControlsTileStyle
+                                                    pageKey: "controls"
+                                                    tileIndex: index
+                                                    tileCount: Bridge.ccControlsTiles.length
+                                                    gridCols: ctrlTilesGrid.columns
+                                                    cellW: (ctrlTilesGrid.width - (ctrlTilesGrid.columns - 1) * 8 * root.s) / Math.max(1, ctrlTilesGrid.columns)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // 2. Interactive Volume Slider + Audio Devices Button
+                                    Loader {
+                                        width: parent.width
+                                        visible: active
+                                        asynchronous: false
+                                        active: (ctrlSecCol.secVis || root.ccEditMode) && ctrlSecCol.secId === "volume"
+                                        sourceComponent: Rectangle {
+                                            height: 30 * root.s
+                                            radius: 10 * root.s
+                                            color: Qt.rgba(1, 1, 1, 0.07)
+
+                                            Row {
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 8 * root.s
+                                                anchors.rightMargin: 6 * root.s
+                                                spacing: 6 * root.s
+
+                                                Item {
+                                                    width: 22 * root.s
+                                                    height: 22 * root.s
+                                                    anchors.verticalCenter: parent.verticalCenter
+
+                                                    SysIcon {
+                                                        anchors.centerIn: parent
+                                                        kind: Bridge.volMuted ? "mute" : "volume"
+                                                        iconColor: Bridge.volMuted ? "#f43f5e" : root.accentCol
+                                                        width: 14 * root.s
+                                                        height: 14 * root.s
+                                                    }
+
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        enabled: !root.ccEditMode
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: Bridge.toggleMute()
+                                                    }
+                                                }
+
+                                                Item {
+                                                    width: parent.width - 96 * root.s
+                                                    height: parent.height
+                                                    anchors.verticalCenter: parent.verticalCenter
+
+                                                    Rectangle {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        width: parent.width
+                                                        height: 6 * root.s
+                                                        radius: 3 * root.s
+                                                        color: Qt.rgba(1, 1, 1, 0.16)
+
+                                                        Rectangle {
+                                                            width: parent.width * (Bridge.volMuted ? 0 : (Bridge.volPct / 100.0))
+                                                            height: parent.height
+                                                            radius: parent.radius
+                                                            color: root.accentCol
+                                                        }
+                                                    }
+
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        enabled: !root.ccEditMode
+                                                        onPressed: function(mouse) {
+                                                            Bridge.setSystemVolume(Math.round((mouse.x / width) * 100));
+                                                        }
+                                                        onPositionChanged: function(mouse) {
+                                                            if (pressed) {
+                                                                Bridge.setSystemVolume(Math.round((mouse.x / width) * 100));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                Text {
+                                                    text: Bridge.volMuted ? "0%" : (Bridge.volPct + "%")
+                                                    color: Bridge.textColor
+                                                    font.pixelSize: 10.5 * root.s
+                                                    font.bold: true
+                                                    width: 30 * root.s
+                                                    horizontalAlignment: Text.AlignRight
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                }
+
+                                                Rectangle {
+                                                    width: 22 * root.s
+                                                    height: 22 * root.s
+                                                    radius: 7 * root.s
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    color: audioBtnMa.containsMouse ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.24) : Qt.rgba(1, 1, 1, 0.10)
+
+                                                    Text {
+                                                        anchors.centerIn: parent
+                                                        text: "›"
+                                                        color: audioBtnMa.containsMouse ? root.accentCol : Bridge.textColor
+                                                        font.pixelSize: 14 * root.s
+                                                        font.bold: true
+                                                    }
+
+                                                    MouseArea {
+                                                        id: audioBtnMa
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        enabled: !root.ccEditMode
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: Bridge.openSubMenu("audio")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // 3. Interactive Brightness Slider + Display & Theme Submenu Button
+                                    Loader {
+                                        width: parent.width
+                                        visible: active
+                                        asynchronous: false
+                                        active: (ctrlSecCol.secVis || root.ccEditMode) && ctrlSecCol.secId === "brightness"
+                                        sourceComponent: Rectangle {
+                                            height: 30 * root.s
+                                            radius: 10 * root.s
+                                            color: Qt.rgba(1, 1, 1, 0.07)
+
+                                            Row {
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 10 * root.s
+                                                anchors.rightMargin: 10 * root.s
+                                                spacing: 8 * root.s
+
+                                                Item {
+                                                    width: 22 * root.s
+                                                    height: 22 * root.s
+                                                    anchors.verticalCenter: parent.verticalCenter
+
+                                                    SysIcon {
+                                                        anchors.centerIn: parent
+                                                        kind: Bridge.nightLightOn ? "nightlight" : "brightness"
+                                                        iconColor: Bridge.nightLightOn ? "#f59e0b" : "#fbbf24"
+                                                        width: 14 * root.s
+                                                        height: 14 * root.s
+                                                    }
+
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        enabled: !root.ccEditMode
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: Bridge.toggleNightLight()
+                                                    }
+                                                }
+
+                                                Item {
+                                                    width: parent.width - 96 * root.s
+                                                    height: parent.height
+                                                    anchors.verticalCenter: parent.verticalCenter
+
+                                                    Rectangle {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        width: parent.width
+                                                        height: 6 * root.s
+                                                        radius: 3 * root.s
+                                                        color: Qt.rgba(1, 1, 1, 0.16)
+
+                                                        Rectangle {
+                                                            width: parent.width * (Bridge.briPct / 100.0)
+                                                            height: parent.height
+                                                            radius: parent.radius
+                                                            color: "#fbbf24"
+                                                        }
+                                                    }
+
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        enabled: !root.ccEditMode
+                                                        onPressed: function(mouse) {
+                                                            Bridge.setSystemBrightness(Math.round((mouse.x / width) * 100));
+                                                        }
+                                                        onPositionChanged: function(mouse) {
+                                                            if (pressed) {
+                                                                Bridge.setSystemBrightness(Math.round((mouse.x / width) * 100));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                Text {
+                                                    text: Bridge.briPct + "%"
+                                                    color: Bridge.textColor
+                                                    font.pixelSize: 10.5 * root.s
+                                                    font.bold: true
+                                                    width: 30 * root.s
+                                                    horizontalAlignment: Text.AlignRight
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                }
+
+                                                Rectangle {
+                                                    width: 22 * root.s
+                                                    height: 22 * root.s
+                                                    radius: 7 * root.s
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    color: dispBtnMa.containsMouse ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.24) : Qt.rgba(1, 1, 1, 0.10)
+
+                                                    Text {
+                                                        anchors.centerIn: parent
+                                                        text: "›"
+                                                        color: dispBtnMa.containsMouse ? root.accentCol : Bridge.textColor
+                                                        font.pixelSize: 14 * root.s
+                                                        font.bold: true
+                                                    }
+
+                                                    MouseArea {
+                                                        id: dispBtnMa
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        enabled: !root.ccEditMode
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: Bridge.openSubMenu("display")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // 4. Media Player Card (With Integrated MediaSeekBar Inside!)
+                                    Loader {
+                                        width: parent.width
+                                        visible: active
+                                        asynchronous: false
+                                        active: (ctrlSecCol.secVis || root.ccEditMode) && ctrlSecCol.secId === "media" && (Bridge.hasMedia || root.ccEditMode)
+                                        sourceComponent: Rectangle {
+                                            height: Bridge.hasMedia ? ((Bridge.trackLenSec > 0 ? 68 : 48) * root.s) : (32 * root.s)
+                                            radius: 11 * root.s
+                                            color: Qt.rgba(1, 1, 1, 0.07)
+                                            clip: true
+
+                                            MediaBgEffect {
+                                                cornerRadius: 11 * root.s
+                                                visible: Bridge.hasMedia
+                                            }
+
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: Bridge.tr.media_edit_placeholder || "Medya Oynatıcı (Müzik çaldığında görünür)"
+                                                color: "#94a3b8"
+                                                font.pixelSize: 9 * root.s
+                                                visible: !Bridge.hasMedia && root.ccEditMode
+                                            }
+
+                                            Item {
+                                                anchors.left: parent.left
+                                                anchors.right: parent.right
+                                                anchors.top: parent.top
+                                                anchors.topMargin: Bridge.trackLenSec > 0 ? (7 * root.s) : (9 * root.s)
+                                                anchors.leftMargin: 10 * root.s
+                                                anchors.rightMargin: 10 * root.s
+                                                height: 30 * root.s
+                                                visible: Bridge.hasMedia
+
+                                                MediaCover {
+                                                    id: ccMusicIcon
+                                                    width: 30 * root.s
+                                                    height: width
+                                                    anchors.left: parent.left
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    fallbackIconSize: 14 * root.s
+                                                }
+
+                                                Row {
+                                                    id: ccMediaBtns
+                                                    spacing: 5 * root.s
+                                                    anchors.right: parent.right
+                                                    anchors.verticalCenter: parent.verticalCenter
+
+                                                    Rectangle {
+                                                        width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
+                                                        color: Qt.rgba(0, 0, 0, 0.35)
+                                                        border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.15)
+                                                        MediaIcon { kind: "prev"; iconColor: Bridge.textColor; width: 10.5 * root.s; height: 10.5 * root.s }
+                                                        MouseArea { anchors.fill: parent; enabled: !root.ccEditMode; onClicked: Bridge.mediaPrev() }
+                                                    }
+                                                    Rectangle {
+                                                        width: 26 * root.s; height: 26 * root.s; radius: 13 * root.s
+                                                        color: root.mediaColor1
+                                                        MediaIcon { kind: Bridge.isPlaying ? "pause" : "play"; iconColor: "#0d0e13"; width: 11.5 * root.s; height: 11.5 * root.s }
+                                                        MouseArea { anchors.fill: parent; enabled: !root.ccEditMode; onClicked: Bridge.mediaPlayPause() }
+                                                    }
+                                                    Rectangle {
+                                                        width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
+                                                        color: Qt.rgba(0, 0, 0, 0.35)
+                                                        border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.15)
+                                                        MediaIcon { kind: "next"; iconColor: Bridge.textColor; width: 10.5 * root.s; height: 10.5 * root.s }
+                                                        MouseArea { anchors.fill: parent; enabled: !root.ccEditMode; onClicked: Bridge.mediaNext() }
+                                                    }
+                                                }
+
+                                                Column {
+                                                    anchors.left: ccMusicIcon.right
+                                                    anchors.right: ccMediaBtns.left
+                                                    anchors.leftMargin: 8 * root.s
+                                                    anchors.rightMargin: 8 * root.s
+                                                    anchors.verticalCenter: parent.verticalCenter
+
+                                                    MarqueeText {
+                                                        text: Bridge.trackTitle || "Medya"
+                                                        color: Bridge.textColor
+                                                        fontPixelSize: 11 * root.s
+                                                        fontBold: true
+                                                        width: parent.width
+                                                    }
+                                                    MarqueeText {
+                                                        text: Bridge.trackArtist
+                                                        color: "#cbd5e1"
+                                                        fontPixelSize: 9.5 * root.s
+                                                        width: parent.width
+                                                    }
+                                                }
+                                            }
+
+                                            Item {
+                                                anchors.left: parent.left
+                                                anchors.right: parent.right
+                                                anchors.bottom: parent.bottom
+                                                anchors.leftMargin: 5 * root.s
+                                                anchors.rightMargin: 5 * root.s
+                                                anchors.bottomMargin: 6 * root.s
+                                                height: 14 * root.s
+                                                visible: Bridge.hasMedia && Bridge.trackLenSec > 0
+                                                MediaSeekBar {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // EXTRA TOGGLES + APP SHORTCUTS PAGE (CUSTOMIZABLE ORDER & SIZES!)
+                    Loader {
+                        id: ccPage2
+                        width: parent.width
+                        x: (root.idxApps - root.ccPage) * (width + 24 * root.s)
+                        opacity: root.ccPage === root.idxApps ? 1.0 : 0.0
+                        visible: opacity > 0.01
+                        enabled: root.ccPage === root.idxApps
+                        Behavior on x { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
+                        Behavior on opacity { enabled: root.animateTabSwitch; NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
+                        asynchronous: false
+                        active: root.ccPage === root.idxApps || opacity > 0.01
+                        focus: true
+                        sourceComponent: Column {
+                            spacing: 8 * root.s
+
+                            Repeater {
+                                model: Bridge.ccAppsSections
+                                Column {
+                                    id: appsSecCol
+                                    readonly property string secId: modelData.id
+                                    readonly property bool secVis: Boolean(modelData.visible)
+                                    width: ccPage2.width
+                                    spacing: 4 * root.s
+                                    opacity: (!secVis && root.ccEditMode) ? 0.48 : 1.0
+                                    visible: root.ccEditMode || secVis
+
+                                    SectionEditHeader {
+                                        pageKey: "apps"
+                                        secId: appsSecCol.secId
+                                        secLabel: modelData.label || ""
+                                        secVisible: appsSecCol.secVis
+                                        secIndex: index
+                                        secCount: Bridge.ccAppsSections.length
+                                    }
+
+                                    // Extra Quick Toggles Grid
+                                    Loader {
+                                        width: parent.width
+                                        visible: active
+                                        asynchronous: false
+                                        active: (appsSecCol.secVis || root.ccEditMode) && appsSecCol.secId === "tiles" && Bridge.ccAppsTiles.length > 0
+                                        sourceComponent: Grid {
+                                            id: appsTilesGrid
+                                            readonly property int tCount: Math.max(1, Bridge.ccAppsTiles.length)
+                                            columns: Bridge.ccAppsTileStyle === "large" ? Math.min(2, tCount) : Math.min(4, tCount)
+                                            columnSpacing: 8 * root.s
+                                            rowSpacing: 8 * root.s
+
+                                            Repeater {
+                                                model: Bridge.ccAppsTiles
+                                                DynamicQuickTile {
+                                                    tileId: modelData
+                                                    tileStyle: Bridge.ccAppsTileStyle
+                                                    pageKey: "apps"
+                                                    tileIndex: index
+                                                    tileCount: Bridge.ccAppsTiles.length
+                                                    gridCols: appsTilesGrid.columns
+                                                    cellW: (appsTilesGrid.width - (appsTilesGrid.columns - 1) * 8 * root.s) / Math.max(1, appsTilesGrid.columns)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Customizable Quick Application Shortcuts Row
+                                    Loader {
+                                        width: parent.width
+                                        visible: active
+                                        asynchronous: false
+                                        active: (appsSecCol.secVis || root.ccEditMode) && appsSecCol.secId === "shortcuts" && Bridge.shortcuts.length > 0
+                                        sourceComponent: Row {
+                                            readonly property real baseScH: Bridge.ccShortcutSize === "compact"
+                                                ? (Bridge.showShortcutLabels ? 36 : 30)
+                                                : (Bridge.ccShortcutSize === "large" ? (Bridge.showShortcutLabels ? 54 : 46) : (Bridge.showShortcutLabels ? 44 : 38))
+                                            height: (baseScH + (root.ccEditMode ? 14 : 0)) * root.s
+                                            spacing: 6 * root.s
+
+                                            Repeater {
+                                                model: Bridge.shortcuts
+                                                Rectangle {
+                                                    id: scItemRect
+                                                    property int count: Math.max(1, Bridge.shortcuts.length)
+                                                    property bool isCtxOpen: root.ctxAppIdx === index
+                                                    readonly property real icSz: Bridge.ccShortcutSize === "compact"
+                                                        ? (Bridge.showShortcutLabels ? 16 : 18)
+                                                        : (Bridge.ccShortcutSize === "large" ? (Bridge.showShortcutLabels ? 25 : 28) : (Bridge.showShortcutLabels ? 20 : 23))
+                                                    width: (parent.width - (count - 1) * 6 * root.s) / count
+                                                    height: parent.height
+                                                    radius: 10 * root.s
+                                                    color: isCtxOpen ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.24) : Qt.rgba(1, 1, 1, 0.08)
+                                                    border.width: 1
+                                                    border.color: root.ccEditMode
+                                                        ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.45)
+                                                        : (isCtxOpen ? root.accentCol : Qt.rgba(1, 1, 1, 0.08))
+
+                                                    Column {
+                                                        anchors.horizontalCenter: parent.horizontalCenter
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        anchors.verticalCenterOffset: root.ccEditMode ? (-7 * root.s) : 0
+                                                        spacing: 2 * root.s
+
+                                                        Image {
+                                                            anchors.horizontalCenter: parent.horizontalCenter
+                                                            source: modelData.iconUrl || ""
+                                                            width: scItemRect.icSz * root.s
+                                                            height: scItemRect.icSz * root.s
+                                                            asynchronous: true
+                                                            sourceSize: Qt.size(Math.max(1, Math.ceil(width * Screen.devicePixelRatio)),
+                                                                                Math.max(1, Math.ceil(height * Screen.devicePixelRatio)))
+                                                            fillMode: Image.PreserveAspectFit
+                                                            smooth: true
+                                                        }
+
+                                                        MarqueeText {
+                                                            anchors.horizontalCenter: parent.horizontalCenter
+                                                            text: modelData.name || "Uygulama"
+                                                            color: Bridge.textColor
+                                                            fontPixelSize: (Bridge.ccShortcutSize === "compact" ? 8.2 : 9) * root.s
+                                                            fontBold: true
+                                                            width: scItemRect.width - 6 * root.s
+                                                            horizontalAlignment: Text.AlignHCenter
+                                                            visible: Bridge.showShortcutLabels
+                                                        }
+                                                    }
+
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        enabled: !root.ccEditMode
+                                                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                                        pressAndHoldInterval: 320
+                                                        onClicked: function(mouse) {
+                                                            if (mouse.button === Qt.RightButton) {
+                                                                if (root.ctxAppIdx === index) {
+                                                                    root.ctxAppIdx = -1;
+                                                                } else {
+                                                                    root.ctxAppIdx = index;
+                                                                    root.ctxAppActions = modelData.actions || [];
+                                                                    root.ctxAppName = modelData.name || "Uygulama";
+                                                                    root.ctxAppIconUrl = modelData.iconUrl || "";
+                                                                }
+                                                            } else {
+                                                                root.ctxAppIdx = -1;
+                                                                Bridge.launchShortcut(modelData.cmd);
+                                                            }
+                                                        }
+                                                        onPressAndHold: {
+                                                            root.ctxAppIdx = index;
+                                                            root.ctxAppActions = modelData.actions || [];
+                                                            root.ctxAppName = modelData.name || "Uygulama";
+                                                            root.ctxAppIconUrl = modelData.iconUrl || "";
+                                                        }
+                                                    }
+
+                                                    // Reorder App Shortcuts ‹ › in Edit Mode
+                                                    Rectangle {
+                                                        anchors.left: parent.left
+                                                        anchors.right: parent.right
+                                                        anchors.bottom: parent.bottom
+                                                        height: 14 * root.s
+                                                        radius: 6 * root.s
+                                                        color: Qt.rgba(0, 0, 0, 0.55)
+                                                        visible: root.ccEditMode
+
+                                                        Row {
+                                                            anchors.centerIn: parent
+                                                            spacing: 8 * root.s
+                                                            Text {
+                                                                text: "‹"
+                                                                color: index > 0 ? "#ffffff" : "#64748b"
+                                                                font.pixelSize: 10.5 * root.s
+                                                                font.bold: true
+                                                                MouseArea {
+                                                                    anchors.fill: parent
+                                                                    anchors.margins: -4
+                                                                    onClicked: if (index > 0) Bridge.moveAppShortcut(index, -1)
+                                                                }
+                                                            }
+                                                            Text {
+                                                                text: "›"
+                                                                color: index < scItemRect.count - 1 ? "#ffffff" : "#64748b"
+                                                                font.pixelSize: 10.5 * root.s
+                                                                font.bold: true
+                                                                MouseArea {
+                                                                    anchors.fill: parent
+                                                                    anchors.margins: -4
+                                                                    onClicked: if (index < scItemRect.count - 1) Bridge.moveAppShortcut(index, 1)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // In-Island Right-Click Application Context Menu (e.g. Chrome: Yeni Sekme Aç, Yeni Pencere Aç, Yeni Gizli Pencere Aç)
+                            Loader {
+                                width: parent.width
+                                visible: active
+                                asynchronous: false
+                                active: root.ctxAppIdx >= 0 && root.ctxAppActions.length > 0
+                                sourceComponent: Rectangle {
+                                    height: (root.ctxAppActions.length * 30 + 30) * root.s
+                                    radius: 11 * root.s
+                                    color: Qt.rgba(1, 1, 1, 0.08)
+                                    border.width: 1
+                                    border.color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.38)
+                                    clip: true
+
+                                    Column {
+                                        anchors.fill: parent
+                                        anchors.margins: 6 * root.s
+                                        spacing: 4 * root.s
+
+                                        // Context Menu Header
+                                        Item {
+                                            width: parent.width
+                                            height: 20 * root.s
+
+                                            Row {
+                                                anchors.left: parent.left
+                                                anchors.leftMargin: 4 * root.s
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                spacing: 6 * root.s
+
+                                                Image {
+                                                    width: 14 * root.s
+                                                    height: 14 * root.s
+                                                    source: root.ctxAppIconUrl
+                                                    asynchronous: true
+                                                    sourceSize: Qt.size(Math.max(1, Math.ceil(width * Screen.devicePixelRatio)),
+                                                                        Math.max(1, Math.ceil(height * Screen.devicePixelRatio)))
+                                                    fillMode: Image.PreserveAspectFit
+                                                    smooth: true
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    visible: status === Image.Ready && root.ctxAppIconUrl !== ""
+                                                }
+
+                                                Text {
+                                                    text: root.ctxAppName + " Seçenekleri"
+                                                    color: root.accentCol
+                                                    font.pixelSize: 9.5 * root.s
+                                                    font.bold: true
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                width: 18 * root.s
+                                                height: 18 * root.s
+                                                radius: 9 * root.s
+                                                color: Qt.rgba(1, 1, 1, 0.12)
+                                                anchors.right: parent.right
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                SysIcon {
+                                                    anchors.centerIn: parent
+                                                    kind: "close"
+                                                    iconColor: Bridge.textColor
+                                                    width: 9 * root.s
+                                                    height: 9 * root.s
+                                                }
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    onClicked: root.ctxAppIdx = -1
+                                                }
+                                            }
+                                        }
+
+                                        // Context Action Items
+                                        Repeater {
+                                            model: root.ctxAppActions
+                                            Rectangle {
+                                                width: parent.width
+                                                height: 26 * root.s
+                                                radius: 7 * root.s
+                                                color: actHover.containsMouse
+                                                    ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.24)
+                                                    : Qt.rgba(1, 1, 1, 0.05)
+
+                                                MarqueeText {
+                                                    anchors.left: parent.left
+                                                    anchors.right: parent.right
+                                                    anchors.leftMargin: 10 * root.s
+                                                    anchors.rightMargin: 10 * root.s
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: modelData.label
+                                                    color: Bridge.textColor
+                                                    fontPixelSize: 10 * root.s
+                                                    fontBold: actHover.containsMouse
+                                                }
+
+                                                MouseArea {
+                                                    id: actHover
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    onClicked: {
+                                                        var targetCmd = modelData.cmd;
+                                                        root.ctxAppIdx = -1;
+                                                        Bridge.launchShortcut(targetCmd);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // NOTIFICATIONS PANEL PAGE
+                    Loader {
+                        id: ccPage3
+                        width: parent.width
+                        x: (root.idxNotifications - root.ccPage) * (width + 24 * root.s)
+                        opacity: root.ccPage === root.idxNotifications ? 1.0 : 0.0
+                        visible: opacity > 0.01
+                        enabled: root.ccPage === root.idxNotifications
+                        Behavior on x {
+                            enabled: root.animateTabSwitch && !Bridge.reduceMotion
+                            NumberAnimation { duration: Math.max(120, Bridge.animDuration); easing.type: Easing.OutCubic }
+                        }
+                        Behavior on opacity {
+                            enabled: root.animateTabSwitch && !Bridge.reduceMotion
+                            NumberAnimation { duration: 150 }
+                        }
+                        asynchronous: false
+                        active: root.ccPage === root.idxNotifications || opacity > 0.01
+                        focus: true
+                        sourceComponent: Column {
+                            spacing: 8 * root.s
+
+
+                            Item {
+                                width: parent.width
+                                height: 24 * root.s
+
+                                Row {
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 6 * root.s
+
+                                    SysIcon {
+                                        kind: "bell"
+                                        iconColor: root.accentCol
+                                        width: 13 * root.s
+                                        height: 13 * root.s
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+
+                                    Text {
+                                        text: (Bridge.tr.notifications_title || "Bildirimler") + " (" + Bridge.notifHistory.length + ")"
+                                        color: Bridge.textColor
+                                        font.pixelSize: 11 * root.s
+                                        font.bold: true
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+
+                                Row {
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 5 * root.s
+
+                                    Rectangle {
+                                        width: 22 * root.s
+                                        height: 22 * root.s
+                                        radius: 11 * root.s
+                                        color: root.notifMutedOpen
+                                            ? root.accentCol
+                                            : (mutedBtnMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(1, 1, 1, 0.10))
+                                        visible: Bridge.mutedNotifApps.length > 0 || root.notifMutedOpen
+
+                                        SysIcon {
+                                            anchors.centerIn: parent
+                                            kind: "mute"
+                                            iconColor: root.notifMutedOpen ? "#0d0e13" : root.accentCol
+                                            width: 11 * root.s
+                                            height: 11 * root.s
+                                        }
+
+                                        MouseArea {
+                                            id: mutedBtnMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            onClicked: {
+                                                root.ctxNotifId = -1;
+                                                root.notifMutedOpen = !root.notifMutedOpen;
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        width: 60 * root.s
+                                        height: 22 * root.s
+                                        radius: 11 * root.s
+                                        color: clearAllMouse.containsMouse ? Qt.rgba(239/255, 68/255, 68/255, 0.28) : Qt.rgba(1, 1, 1, 0.10)
+                                        visible: Bridge.notifHistory.length > 0
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: Bridge.tr.clear_all || "Temizle"
+                                            color: clearAllMouse.containsMouse ? "#f87171" : Bridge.textColor
+                                            font.pixelSize: 9.5 * root.s
+                                            font.bold: true
+                                        }
+
+                                        MouseArea {
+                                            id: clearAllMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            onClicked: {
+                                                root.ctxNotifId = -1;
+                                                Bridge.clearNotifications();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Muted / Blocked Apps Management Drawer
+                            Loader {
+                                width: parent.width
+                                visible: active
+                                asynchronous: false
+                                active: root.notifMutedOpen && Bridge.mutedNotifApps.length > 0
+                                sourceComponent: Rectangle {
+                                    height: Math.min(130, Bridge.mutedNotifApps.length * 28 + 30) * root.s
+                                    radius: 10 * root.s
+                                    color: Qt.rgba(1, 1, 1, 0.08)
+                                    border.width: 1
+                                    border.color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.38)
+                                    clip: true
+
+                                    Column {
+                                        anchors.fill: parent
+                                        anchors.margins: 6 * root.s
+                                        spacing: 4 * root.s
+
+                                        Item {
+                                            width: parent.width
+                                            height: 18 * root.s
+
+                                            Text {
+                                                anchors.left: parent.left
+                                                anchors.leftMargin: 4 * root.s
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: Bridge.tr.notif_muted_apps || "Susturulan / Kapatılan Uygulamalar"
+                                                color: root.accentCol
+                                                font.pixelSize: 9.2 * root.s
+                                                font.bold: true
+                                            }
+
+                                            Rectangle {
+                                                width: 16 * root.s
+                                                height: 16 * root.s
+                                                radius: 8 * root.s
+                                                color: Qt.rgba(1, 1, 1, 0.12)
+                                                anchors.right: parent.right
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                SysIcon {
+                                                    anchors.centerIn: parent
+                                                    kind: "close"
+                                                    iconColor: Bridge.textColor
+                                                    width: 8.5 * root.s
+                                                    height: 8.5 * root.s
+                                                }
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    onClicked: root.notifMutedOpen = false
+                                                }
+                                            }
+                                        }
+
+                                        PageListView {
+                                            scrollKey: "muted"
+                                            width: parent.width
+                                            height: parent.height - 22 * root.s
+                                            clip: true
+                                            spacing: 3 * root.s
+                                            model: Bridge.mutedNotifApps
+
+                                            delegate: Rectangle {
+                                                width: ListView.view.width
+                                                height: 24 * root.s
+                                                radius: 6 * root.s
+                                                color: Qt.rgba(1, 1, 1, 0.05)
+
+                                                Text {
+                                                    anchors.left: parent.left
+                                                    anchors.right: unmuteBtn.left
+                                                    anchors.leftMargin: 8 * root.s
+                                                    anchors.rightMargin: 6 * root.s
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: modelData.name + "  •  " + (modelData.mode === "blocked" ? (Bridge.tr.notif_status_blocked || "Kapalı") : (Bridge.tr.notif_status_silent || "Sessiz"))
+                                                    color: Bridge.textColor
+                                                    font.pixelSize: 9 * root.s
+                                                    elide: Text.ElideRight
+                                                }
+
+                                                Rectangle {
+                                                    id: unmuteBtn
+                                                    width: unmuteTxt.implicitWidth + 12 * root.s
+                                                    height: 18 * root.s
+                                                    radius: 9 * root.s
+                                                    anchors.right: parent.right
+                                                    anchors.rightMargin: 5 * root.s
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    color: unmuteMouse.containsMouse
+                                                        ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.32)
+                                                        : Qt.rgba(1, 1, 1, 0.12)
+
+                                                    Text {
+                                                        id: unmuteTxt
+                                                        anchors.centerIn: parent
+                                                        text: Bridge.tr.notif_unmute_app || "Bildirimleri Yeniden Aç"
+                                                        color: root.accentCol
+                                                        font.pixelSize: 8.2 * root.s
+                                                        font.bold: true
+                                                    }
+
+                                                    MouseArea {
+                                                        id: unmuteMouse
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        onClicked: {
+                                                            Bridge.setAppNotifRule(modelData.key, modelData.name, modelData.iconUrl, "normal");
+                                                            if (Bridge.mutedNotifApps.length === 0) {
+                                                                root.notifMutedOpen = false;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Android-style Long-Press / Right-Click Notification App Mute / Block Menu
+                            Loader {
+                                width: parent.width
+                                visible: active
+                                asynchronous: false
+                                active: root.ctxNotifId >= 0
+                                sourceComponent: Rectangle {
+                                    height: 86 * root.s
+                                    radius: 10 * root.s
+                                    color: Qt.rgba(1, 1, 1, 0.09)
+                                    border.width: 1
+                                    border.color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.42)
+                                    clip: true
+
+                                    Column {
+                                        anchors.fill: parent
+                                        anchors.margins: 6 * root.s
+                                        spacing: 4 * root.s
+
+                                        Item {
+                                            width: parent.width
+                                            height: 18 * root.s
+
+                                            Row {
+                                                anchors.left: parent.left
+                                                anchors.leftMargin: 4 * root.s
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                spacing: 6 * root.s
+
+                                                Image {
+                                                    width: 13 * root.s
+                                                    height: 13 * root.s
+                                                    source: root.ctxNotifIconUrl
+                                                    asynchronous: true
+                                                    sourceSize: Qt.size(Math.max(1, Math.ceil(width * Screen.devicePixelRatio)),
+                                                                        Math.max(1, Math.ceil(height * Screen.devicePixelRatio)))
+                                                    cache: false
+                                                    fillMode: Image.PreserveAspectFit
+                                                    smooth: true
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    visible: status === Image.Ready && root.ctxNotifIconUrl !== ""
+                                                }
+
+                                                Text {
+                                                    text: root.ctxNotifAppName + " — " + (Bridge.tr.notifications_title || "Bildirimler")
+                                                    color: root.accentCol
+                                                    font.pixelSize: 9.5 * root.s
+                                                    font.bold: true
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                width: 16 * root.s
+                                                height: 16 * root.s
+                                                radius: 8 * root.s
+                                                color: Qt.rgba(1, 1, 1, 0.14)
+                                                anchors.right: parent.right
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                SysIcon {
+                                                    anchors.centerIn: parent
+                                                    kind: "close"
+                                                    iconColor: Bridge.textColor
+                                                    width: 8.5 * root.s
+                                                    height: 8.5 * root.s
+                                                }
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    onClicked: root.ctxNotifId = -1
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: parent.width
+                                            height: 24 * root.s
+                                            radius: 7 * root.s
+                                            color: muteSilentMouse.containsMouse
+                                                ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.26)
+                                                : Qt.rgba(1, 1, 1, 0.06)
+
+                                            Text {
+                                                anchors.left: parent.left
+                                                anchors.right: parent.right
+                                                anchors.leftMargin: 9 * root.s
+                                                anchors.rightMargin: 9 * root.s
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: Bridge.tr.notif_mute_silent || "Sessize Al (Adada Gösterme)"
+                                                color: Bridge.textColor
+                                                font.pixelSize: 9.3 * root.s
+                                                font.bold: muteSilentMouse.containsMouse
+                                                elide: Text.ElideRight
+                                            }
+
+                                            MouseArea {
+                                                id: muteSilentMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                onClicked: {
+                                                    Bridge.setAppNotifRule(root.ctxNotifAppKey, root.ctxNotifAppName, root.ctxNotifIconUrl, "silent");
+                                                    root.ctxNotifId = -1;
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: parent.width
+                                            height: 24 * root.s
+                                            radius: 7 * root.s
+                                            color: muteBlockMouse.containsMouse
+                                                ? Qt.rgba(239/255, 68/255, 68/255, 0.28)
+                                                : Qt.rgba(1, 1, 1, 0.06)
+
+                                            Text {
+                                                anchors.left: parent.left
+                                                anchors.right: parent.right
+                                                anchors.leftMargin: 9 * root.s
+                                                anchors.rightMargin: 9 * root.s
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: Bridge.tr.notif_mute_block || "Uygulama Bildirimlerini Kapat"
+                                                color: muteBlockMouse.containsMouse ? "#f87171" : Bridge.textColor
+                                                font.pixelSize: 9.3 * root.s
+                                                font.bold: muteBlockMouse.containsMouse
+                                                elide: Text.ElideRight
+                                            }
+
+                                            MouseArea {
+                                                id: muteBlockMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                onClicked: {
+                                                    Bridge.setAppNotifRule(root.ctxNotifAppKey, root.ctxNotifAppName, root.ctxNotifIconUrl, "blocked");
+                                                    root.ctxNotifId = -1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Item {
+                                width: parent.width
+                                height: 162 * root.s
+                                visible: Bridge.notifHistory.length === 0
+
+                                Column {
+                                    anchors.centerIn: parent
+                                    spacing: 6 * root.s
+
+                                    SysIcon {
+                                        kind: "bell"
+                                        iconColor: Qt.rgba(1, 1, 1, 0.28)
+                                        width: 22 * root.s
+                                        height: 22 * root.s
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                    }
+
+                                    Text {
+                                        text: Bridge.tr.no_notifications || "Bildirim yok"
+                                        color: "#94a3b8"
+                                        font.pixelSize: 10.5 * root.s
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                    }
+                                }
+                            }
+
+                            PageListView {
+                                scrollKey: "notifications"
+                                id: notifListView
+                                width: parent.width
+                                height: 162 * root.s
+                                clip: true
+                                spacing: 5 * root.s
+                                boundsBehavior: Flickable.StopAtBounds
+                                interactive: contentHeight > height && !root.wheelPagingActive
+                                visible: Bridge.notifHistory.length > 0
+                                model: Bridge.notifHistory
+
+                                WheelHandler {
+                                    target: null
+                                    acceptedDevices: PointerDevice.AllDevices
+                                    orientation: Qt.Vertical
+                                    onWheel: function(event) {
+                                        root.handleListWheel(notifListView, event);
+                                    }
+                                }
+                                WheelHandler {
+                                    target: null
+                                    acceptedDevices: PointerDevice.AllDevices
+                                    orientation: Qt.Horizontal
+                                    onWheel: function(event) {
+                                        root.handleListWheel(notifListView, event);
+                                    }
+                                }
+
+                                delegate: Rectangle {
+                                    id: nCardRect
+                                    property int histId: modelData.id || 0
+                                    property var itemActions: modelData.actions || []
+                                    property bool isCtxTarget: root.ctxNotifId === histId
+                                    width: notifListView.width
+                                    height: (itemActions.length > 0 ? 64 : 40) * root.s
+                                    radius: 9 * root.s
+                                    color: isCtxTarget
+                                        ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.22)
+                                        : (nCardClickMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.11) : Qt.rgba(1, 1, 1, 0.07))
+                                    border.width: isCtxTarget ? 1 : 0
+                                    border.color: root.accentCol
+
+                                    MouseArea {
+                                        id: nCardClickMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                        pressAndHoldInterval: 340
+                                        onClicked: function(mouse) {
+                                            if (mouse.button === Qt.RightButton) {
+                                                if (root.ctxNotifId === nCardRect.histId) {
+                                                    root.ctxNotifId = -1;
+                                                } else {
+                                                    root.notifMutedOpen = false;
+                                                    root.ctxNotifId = nCardRect.histId;
+                                                    root.ctxNotifAppKey = String(modelData.appKey || modelData.desktopEntry || modelData.appName || modelData.title || "");
+                                                    root.ctxNotifAppName = String(modelData.appName || modelData.title || "Uygulama");
+                                                    root.ctxNotifIconUrl = String(modelData.iconUrl || "");
+                                                }
+                                            } else {
+                                                root.ctxNotifId = -1;
+                                                Bridge.activateHistoryNotification(modelData.id);
+                                            }
+                                        }
+                                        onPressAndHold: {
+                                            root.notifMutedOpen = false;
+                                            root.ctxNotifId = nCardRect.histId;
+                                            root.ctxNotifAppKey = String(modelData.appKey || modelData.desktopEntry || modelData.appName || modelData.title || "");
+                                            root.ctxNotifAppName = String(modelData.appName || modelData.title || "Uygulama");
+                                            root.ctxNotifIconUrl = String(modelData.iconUrl || "");
+                                        }
+                                    }
+
+                                    Item {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.top: parent.top
+                                        anchors.leftMargin: 9 * root.s
+                                        anchors.rightMargin: 8 * root.s
+                                        height: 40 * root.s
+
+                                        Rectangle {
+                                            id: nHistBadge
+                                            width: 24 * root.s
+                                            height: 24 * root.s
+                                            radius: 12 * root.s
+                                            color: Qt.rgba(1, 1, 1, 0.10)
+                                            anchors.left: parent.left
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            clip: true
+
+                                            Image {
+                                                id: nHistImg
+                                                anchors.fill: parent
+                                                anchors.margins: 3 * root.s
+                                                source: modelData.iconUrl || ""
+                                                asynchronous: true
+                                                sourceSize: Qt.size(Math.max(1, Math.ceil(width * Screen.devicePixelRatio)),
+                                                                    Math.max(1, Math.ceil(height * Screen.devicePixelRatio)))
+                                                cache: false
+                                                fillMode: Image.PreserveAspectFit
+                                                smooth: true
+                                                visible: (modelData.iconUrl || "") !== "" && status === Image.Ready
+                                            }
+
+                                            SysIcon {
+                                                anchors.centerIn: parent
+                                                kind: "bell"
+                                                iconColor: root.accentCol
+                                                width: 12 * root.s
+                                                height: 12 * root.s
+                                                visible: (modelData.iconUrl || "") === "" || nHistImg.status !== Image.Ready
+                                            }
+                                        }
+
+                                        Column {
+                                            anchors.left: nHistBadge.right
+                                            anchors.right: nHistDelBtn.left
+                                            anchors.leftMargin: 8 * root.s
+                                            anchors.rightMargin: 6 * root.s
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            spacing: 1
+
+                                            Row {
+                                                width: parent.width
+                                                spacing: 5 * root.s
+                                                MarqueeText {
+                                                    text: modelData.title || ""
+                                                    color: Bridge.textColor
+                                                    fontPixelSize: 10 * root.s
+                                                    fontBold: true
+                                                    width: Math.max(20, parent.width - nTimeTxt.implicitWidth - 5 * root.s)
+                                                }
+                                                Text {
+                                                    id: nTimeTxt
+                                                    text: modelData.time || ""
+                                                    color: "#94a3b8"
+                                                    font.pixelSize: 8.5 * root.s
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                }
+                                            }
+
+                                            MarqueeText {
+                                                width: parent.width
+                                                text: modelData.body || ""
+                                                color: "#cbd5e1"
+                                                fontPixelSize: 9 * root.s
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            id: nHistDelBtn
+                                            width: 18 * root.s
+                                            height: 18 * root.s
+                                            radius: 9 * root.s
+                                            anchors.right: parent.right
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            color: nDelMouse.containsMouse ? Qt.rgba(239/255, 68/255, 68/255, 0.30) : Qt.rgba(1, 1, 1, 0.10)
+
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "✕"
+                                                color: nDelMouse.containsMouse ? "#f87171" : Bridge.textColor
+                                                font.pixelSize: 9 * root.s
+                                                font.bold: true
+                                            }
+
+                                            MouseArea {
+                                                id: nDelMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                onClicked: Bridge.removeNotification(modelData.id)
+                                            }
+                                        }
+                                    }
+
+                                    Row {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        anchors.leftMargin: 9 * root.s
+                                        anchors.rightMargin: 8 * root.s
+                                        anchors.bottomMargin: 5 * root.s
+                                        height: 19 * root.s
+                                        spacing: 5 * root.s
+                                        visible: nCardRect.itemActions.length > 0
+
+                                        Repeater {
+                                            model: nCardRect.itemActions
+                                            Rectangle {
+                                                property int hcnt: Math.max(1, nCardRect.itemActions.length)
+                                                width: (parent.width - (hcnt - 1) * 5 * root.s) / hcnt
+                                                height: 19 * root.s
+                                                radius: 9.5 * root.s
+                                                color: hActMouse.containsMouse
+                                                    ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.32)
+                                                    : Qt.rgba(1, 1, 1, 0.12)
+                                                border.width: 1
+                                                border.color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.42)
+
+                                                MarqueeText {
+                                                    anchors.centerIn: parent
+                                                    width: parent.width - 8 * root.s
+                                                    text: modelData.label || ""
+                                                    color: Bridge.textColor
+                                                    fontPixelSize: 8.8 * root.s
+                                                    fontBold: true
+                                                    horizontalAlignment: Text.AlignHCenter
+                                                }
+
+                                                MouseArea {
+                                                    id: hActMouse
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    onClicked: Bridge.invokeHistoryNotificationAction(nCardRect.histId, modelData.key)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Bottom Footer: System Stats (Left) + Center/Right Arrows & Dots (Supports Wheel Page Switching across bottom strip!)
+                Item {
+                    id: ccFooterBar
+                    width: parent.width
+                    height: 20 * root.s
+
+                    Item {
+                        x: -12 * root.s
+                        y: -8 * root.s
+                        width: parent.width + 24 * root.s
+                        height: parent.height + 20 * root.s
+
+                        WheelHandler {
+                            target: null
+                            acceptedDevices: PointerDevice.AllDevices
+                            orientation: Qt.Vertical | Qt.Horizontal
+                            onWheel: function(event) {
+                                root.switchPageByWheel(event);
+                                event.accepted = true;
+                            }
+                        }
+                    }
+
+                    Row {
+                        id: ccStatsRow
+                        anchors.left: parent.left
                         anchors.verticalCenter: parent.verticalCenter
-                        MouseArea {
-                            anchors.fill: parent
-                            anchors.margins: -6
-                            onClicked: if (root.ccPage > 0) root.ccPage -= 1
+                        spacing: 4 * root.s
+                        visible: Bridge.hasSystemStats
+
+                        SysIcon {
+                            kind: Bridge.batCharging ? "charging" : "battery"
+                            iconColor: Bridge.batCharging ? "#4ade80" : "#94a3b8"
+                            width: 11 * root.s
+                            height: 11 * root.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: Bridge.showBattery
+                        }
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: Bridge.compactStatusText
+                            color: "#94a3b8"
+                            font.pixelSize: 8.5 * root.s
+                            font.bold: true
                         }
                     }
 
                     Row {
                         anchors.verticalCenter: parent.verticalCenter
-                        spacing: 5 * root.s
-                        Repeater {
-                            model: 5
-                            Rectangle {
-                                width: (root.ccPage === index ? 16 : 6) * root.s
-                                height: 6 * root.s
-                                radius: 3 * root.s
-                                color: root.ccPage === index ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.28)
-                                Behavior on width { NumberAnimation { duration: 140 } }
-                                MouseArea { anchors.fill: parent; anchors.margins: -5; onClicked: root.ccPage = index }
+                        anchors.right: Bridge.hasSystemStats ? parent.right : undefined
+                        anchors.horizontalCenter: Bridge.hasSystemStats ? undefined : parent.horizontalCenter
+                        spacing: 7 * root.s
+
+                        Text {
+                            text: "‹"
+                            color: root.ccPage > 0 ? Bridge.textColor : Qt.rgba(1, 1, 1, 0.24)
+                            font.pixelSize: 13 * root.s
+                            font.bold: true
+                            anchors.verticalCenter: parent.verticalCenter
+                            MouseArea {
+                                anchors.fill: parent
+                                anchors.margins: -6
+                                onClicked: if (root.ccPage > 0) root.ccPage -= 1
                             }
                         }
-                    }
 
-                    Text {
-                        text: "›"
-                        color: root.ccPage < 4 ? Bridge.textColor : Qt.rgba(1, 1, 1, 0.24)
-                        font.pixelSize: 13 * root.s
-                        font.bold: true
-                        anchors.verticalCenter: parent.verticalCenter
-                        MouseArea {
-                            anchors.fill: parent
-                            anchors.margins: -6
-                            onClicked: if (root.ccPage < 4) root.ccPage += 1
+                        Row {
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 5 * root.s
+                            Repeater {
+                                model: 5
+                                Rectangle {
+                                    width: (root.ccPage === index ? 16 : 6) * root.s
+                                    height: 6 * root.s
+                                    radius: 3 * root.s
+                                    color: root.ccPage === index ? root.accentCol : Qt.rgba(1, 1, 1, 0.28)
+                                    Behavior on width { NumberAnimation { duration: 140 } }
+                                    MouseArea { anchors.fill: parent; anchors.margins: -5; onClicked: root.ccPage = index }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "›"
+                            color: root.ccPage < 4 ? Bridge.textColor : Qt.rgba(1, 1, 1, 0.24)
+                            font.pixelSize: 13 * root.s
+                            font.bold: true
+                            anchors.verticalCenter: parent.verticalCenter
+                            MouseArea {
+                                anchors.fill: parent
+                                anchors.margins: -6
+                                onClicked: if (root.ccPage < 4) root.ccPage += 1
+                            }
                         }
                     }
                 }
@@ -6473,13 +6585,13 @@ Window {
                     Rectangle {
                         width: 48 * root.s; height: 24 * root.s; radius: 12 * root.s
                         color: Qt.rgba(1, 1, 1, 0.10)
-                        Text { anchors.centerIn: parent; text: Bridge.tr.scan || "Tara"; color: Bridge.accentColor; font.pixelSize: 10 * root.s; font.bold: true }
+                        Text { anchors.centerIn: parent; text: Bridge.tr.scan || "Tara"; color: root.accentCol; font.pixelSize: 10 * root.s; font.bold: true }
                         MouseArea { anchors.fill: parent; onClicked: Bridge.scanWifi(true) }
                     }
 
                     Rectangle {
                         width: 48 * root.s; height: 24 * root.s; radius: 12 * root.s
-                        color: Bridge.wifiOn ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.12)
+                        color: Bridge.wifiOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.12)
                         Text {
                             anchors.centerIn: parent
                             text: Bridge.wifiOn ? (Bridge.tr.on || "Açık") : (Bridge.tr.off || "Kapalı")
@@ -6498,7 +6610,7 @@ Window {
                 radius: 9 * root.s
                 color: Qt.rgba(1, 1, 1, 0.10)
                 border.width: 1
-                border.color: Bridge.accentColor
+                border.color: root.accentCol
                 visible: Bridge.wifiPasswordSsid !== ""
 
                 Item {
@@ -6533,7 +6645,7 @@ Window {
                     Rectangle {
                         id: wifiConnBtn
                         width: 54 * root.s; height: 22 * root.s; radius: 8 * root.s
-                        color: Bridge.accentColor
+                        color: root.accentCol
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                         Text { anchors.centerIn: parent; text: Bridge.tr.connect || "Bağlan"; color: "#0d0e13"; font.pixelSize: 9.5 * root.s; font.bold: true }
@@ -6559,9 +6671,9 @@ Window {
                     width: ListView.view.width
                     height: 32 * root.s
                     radius: 9 * root.s
-                    color: modelData.connected ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.22) : Qt.rgba(1, 1, 1, 0.07)
+                    color: modelData.connected ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.22) : Qt.rgba(1, 1, 1, 0.07)
                     border.width: modelData.connected ? 1 : 0
-                    border.color: Bridge.accentColor
+                    border.color: root.accentCol
 
                     Item {
                         anchors.fill: parent
@@ -6571,7 +6683,7 @@ Window {
                         SysIcon {
                             id: wnIcon
                             kind: "wifi"
-                            iconColor: modelData.connected ? Bridge.accentColor : Bridge.textColor
+                            iconColor: modelData.connected ? root.accentCol : Bridge.textColor
                             width: 13 * root.s
                             height: 13 * root.s
                             anchors.left: parent.left
@@ -6660,7 +6772,7 @@ Window {
                     // In-Island Bluetooth Settings Gear Button
                     Rectangle {
                         width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
-                        color: root.btSettingsOpen ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.10)
+                        color: root.btSettingsOpen ? root.accentCol : Qt.rgba(1, 1, 1, 0.10)
                         SysIcon {
                             anchors.centerIn: parent
                             kind: "settings"
@@ -6677,13 +6789,13 @@ Window {
                     Rectangle {
                         width: 44 * root.s; height: 24 * root.s; radius: 12 * root.s
                         color: Qt.rgba(1, 1, 1, 0.10)
-                        Text { anchors.centerIn: parent; text: Bridge.tr.scan || "Tara"; color: Bridge.accentColor; font.pixelSize: 10 * root.s; font.bold: true }
+                        Text { anchors.centerIn: parent; text: Bridge.tr.scan || "Tara"; color: root.accentCol; font.pixelSize: 10 * root.s; font.bold: true }
                         MouseArea { anchors.fill: parent; onClicked: Bridge.scanBluetooth(true) }
                     }
 
                     Rectangle {
                         width: 46 * root.s; height: 24 * root.s; radius: 12 * root.s
-                        color: Bridge.btOn ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.12)
+                        color: Bridge.btOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.12)
                         Text {
                             anchors.centerIn: parent
                             text: Bridge.btOn ? (Bridge.tr.on || "Açık") : (Bridge.tr.off || "Kapalı")
@@ -6740,9 +6852,9 @@ Window {
                     width: ListView.view.width
                     height: 34 * root.s
                     radius: 9 * root.s
-                    color: modelData.connected ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.22) : Qt.rgba(1, 1, 1, 0.07)
+                    color: modelData.connected ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.22) : Qt.rgba(1, 1, 1, 0.07)
                     border.width: modelData.connected ? 1 : 0
-                    border.color: Bridge.accentColor
+                    border.color: root.accentCol
 
                     Item {
                         anchors.fill: parent
@@ -6752,7 +6864,7 @@ Window {
                         SysIcon {
                             id: btdIcon
                             kind: "bluetooth"
-                            iconColor: modelData.connected ? Bridge.accentColor : Bridge.textColor
+                            iconColor: modelData.connected ? root.accentCol : Bridge.textColor
                             width: 13 * root.s
                             height: 13 * root.s
                             anchors.left: parent.left
@@ -6778,7 +6890,7 @@ Window {
                             text: modelData.connected
                                 ? (((modelData.battery !== undefined && modelData.battery >= 0) ? (modelData.battery + "% • ") : "") + "Bağlı • Kes")
                                 : "Bağlan"
-                            color: modelData.connected ? "#4ade80" : Bridge.accentColor
+                            color: modelData.connected ? "#4ade80" : root.accentCol
                             font.pixelSize: 9.5 * root.s
                             font.bold: true
                         }
@@ -6838,7 +6950,7 @@ Window {
                     Text {
                         anchors.centerIn: parent
                         text: Bridge.tr.scan || "Yenile"
-                        color: Bridge.accentColor
+                        color: root.accentCol
                         font.pixelSize: 10 * root.s
                         font.bold: true
                     }
@@ -6874,9 +6986,9 @@ Window {
                             width: audioListsCol.width
                             height: 30 * root.s
                             radius: 8 * root.s
-                            color: modelData.active ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.22) : Qt.rgba(1, 1, 1, 0.07)
+                            color: modelData.active ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.22) : Qt.rgba(1, 1, 1, 0.07)
                             border.width: modelData.active ? 1 : 0
-                            border.color: Bridge.accentColor
+                            border.color: root.accentCol
 
                             Item {
                                 anchors.fill: parent
@@ -6886,7 +6998,7 @@ Window {
                                 SysIcon {
                                     id: outDevIcon
                                     kind: modelData.muted ? "mute" : "volume"
-                                    iconColor: modelData.active ? Bridge.accentColor : Bridge.textColor
+                                    iconColor: modelData.active ? root.accentCol : Bridge.textColor
                                     width: 13 * root.s
                                     height: 13 * root.s
                                     anchors.left: parent.left
@@ -6946,9 +7058,9 @@ Window {
                             width: audioListsCol.width
                             height: 30 * root.s
                             radius: 8 * root.s
-                            color: modelData.active ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.22) : Qt.rgba(1, 1, 1, 0.07)
+                            color: modelData.active ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.22) : Qt.rgba(1, 1, 1, 0.07)
                             border.width: modelData.active ? 1 : 0
-                            border.color: Bridge.accentColor
+                            border.color: root.accentCol
 
                             Item {
                                 anchors.fill: parent
@@ -7023,12 +7135,12 @@ Window {
                         height: 20 * root.s
                         radius: 6 * root.s
                         anchors.verticalCenter: parent.verticalCenter
-                        color: Bridge.micMuted ? Qt.rgba(0.96, 0.25, 0.37, 0.28) : Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.20)
+                        color: Bridge.micMuted ? Qt.rgba(0.96, 0.25, 0.37, 0.28) : Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.20)
 
                         Text {
                             anchors.centerIn: parent
                             text: Bridge.micMuted ? (Bridge.tr.silent || "Sessiz") : (Bridge.tr.audio_mic || "Mik.")
-                            color: Bridge.micMuted ? "#f43f5e" : Bridge.accentColor
+                            color: Bridge.micMuted ? "#f43f5e" : root.accentCol
                             font.pixelSize: 9 * root.s
                             font.bold: true
                         }
@@ -7056,7 +7168,7 @@ Window {
                                 width: parent.width * (Bridge.micMuted ? 0 : (Bridge.micPct / 100.0))
                                 height: parent.height
                                 radius: parent.radius
-                                color: Bridge.micMuted ? "#f43f5e" : Bridge.accentColor
+                                color: Bridge.micMuted ? "#f43f5e" : root.accentCol
                             }
                         }
 
@@ -7206,7 +7318,7 @@ Window {
                         Text {
                             anchors.centerIn: parent
                             text: Bridge.tr.scan || "Tara"
-                            color: Bridge.accentColor
+                            color: root.accentCol
                             font.pixelSize: 10 * root.s
                             font.bold: true
                         }
@@ -7315,17 +7427,17 @@ Window {
                         height: 32 * root.s
                         radius: 10 * root.s
                         color: Bridge.darkTheme
-                            ? Qt.rgba(Bridge.accentColor.r, Bridge.accentColor.g, Bridge.accentColor.b, 0.22)
+                            ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.22)
                             : Qt.rgba(251/255, 191/255, 36/255, 0.22)
                         border.width: 1
-                        border.color: Bridge.darkTheme ? Bridge.accentColor : "#fbbf24"
+                        border.color: Bridge.darkTheme ? root.accentCol : "#fbbf24"
 
                         Row {
                             anchors.centerIn: parent
                             spacing: 6 * root.s
                             SysIcon {
                                 kind: Bridge.darkTheme ? "moon" : "brightness"
-                                iconColor: Bridge.darkTheme ? Bridge.accentColor : "#fbbf24"
+                                iconColor: Bridge.darkTheme ? root.accentCol : "#fbbf24"
                                 width: 13.5 * root.s
                                 height: 13.5 * root.s
                                 anchors.verticalCenter: parent.verticalCenter
@@ -7484,7 +7596,7 @@ Window {
                                     width: monTxt.implicitWidth + 14 * root.s
                                     height: 22 * root.s
                                     radius: 8 * root.s
-                                    color: sel ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.09)
+                                    color: sel ? root.accentCol : Qt.rgba(1, 1, 1, 0.09)
                                     Text {
                                         id: monTxt
                                         anchors.centerIn: parent
@@ -7522,7 +7634,7 @@ Window {
                                     width: resPillTxt.implicitWidth + 14 * root.s
                                     height: 23 * root.s
                                     radius: 8 * root.s
-                                    color: sel ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.08)
+                                    color: sel ? root.accentCol : Qt.rgba(1, 1, 1, 0.08)
                                     border.width: sel ? 0 : 1
                                     border.color: Qt.rgba(1, 1, 1, 0.12)
 
@@ -7565,7 +7677,7 @@ Window {
                                     width: hzPillTxt.implicitWidth + 16 * root.s
                                     height: 23 * root.s
                                     radius: 8 * root.s
-                                    color: sel ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.08)
+                                    color: sel ? root.accentCol : Qt.rgba(1, 1, 1, 0.08)
                                     border.width: sel ? 0 : 1
                                     border.color: Qt.rgba(1, 1, 1, 0.12)
 
@@ -7613,7 +7725,7 @@ Window {
                                     width: (parent.width - 15 * root.s) / 4
                                     height: 24 * root.s
                                     radius: 8 * root.s
-                                    color: sel ? Bridge.accentColor : Qt.rgba(1, 1, 1, 0.08)
+                                    color: sel ? root.accentCol : Qt.rgba(1, 1, 1, 0.08)
                                     border.width: sel ? 0 : 1
                                     border.color: Qt.rgba(1, 1, 1, 0.12)
 
@@ -7639,20 +7751,15 @@ Window {
     }
 
     // FLOATING SECONDARY OSD PILL (Shown below pill when Notification or Expanded Media Player is active -> zero overlap!)
-    Rectangle {
+    Loader {
         id: floatingOsdPill
         z: 30
         anchors.horizontalCenter: pill.horizontalCenter
         y: pill.y + pill.height + (root.expBackCount > 0 ? root.expBackCount * 12 * root.s + 6 : 0) + (root.showFloatingOsd ? 6 * root.s : 0)
         width: 188 * root.s
         height: 30 * root.s
-        radius: height / 2
-        color: Qt.rgba(Bridge.bgColor.r, Bridge.bgColor.g, Bridge.bgColor.b, Bridge.bgOpacity)
-        border.width: 1
-        border.color: Qt.rgba(1, 1, 1, 0.15)
         opacity: root.showFloatingOsd ? 1.0 : 0.0
         visible: opacity > 0.01
-
         Behavior on opacity {
             enabled: !Bridge.reduceMotion
             NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
@@ -7661,48 +7768,57 @@ Window {
             enabled: !Bridge.reduceMotion
             NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
         }
+        asynchronous: false
+        active: root.showFloatingOsd || opacity > 0.01
+        sourceComponent: Rectangle {
+            radius: height / 2
+            color: Qt.rgba(Bridge.bgColor.r, Bridge.bgColor.g, Bridge.bgColor.b, Bridge.bgOpacity)
+            border.width: 1
+            border.color: Qt.rgba(1, 1, 1, 0.15)
 
-        Row {
-            anchors.fill: parent
-            anchors.leftMargin: 12 * root.s
-            anchors.rightMargin: 12 * root.s
-            spacing: 8 * root.s
 
-            SysIcon {
-                kind: Bridge.sliderIcon
-                iconColor: Bridge.sliderIcon === "mute" ? "#f43f5e" : Bridge.accentColor
-                width: 14 * root.s
-                height: 14 * root.s
-                anchors.verticalCenter: parent.verticalCenter
-            }
+            Row {
+                anchors.fill: parent
+                anchors.leftMargin: 12 * root.s
+                anchors.rightMargin: 12 * root.s
+                spacing: 8 * root.s
 
-            Rectangle {
-                width: parent.width - 66 * root.s
-                height: 5 * root.s
-                radius: 2.5 * root.s
-                color: Qt.rgba(1, 1, 1, 0.18)
-                anchors.verticalCenter: parent.verticalCenter
+                SysIcon {
+                    kind: Bridge.sliderIcon
+                    iconColor: Bridge.sliderIcon === "mute" ? "#f43f5e" : root.accentCol
+                    width: 14 * root.s
+                    height: 14 * root.s
+                    anchors.verticalCenter: parent.verticalCenter
+                }
 
                 Rectangle {
-                    width: parent.width * Math.max(0, Math.min(1, Bridge.sliderPct / 100.0))
-                    height: parent.height
-                    radius: parent.radius
-                    color: Bridge.sliderIcon === "mute" ? "#f43f5e" : Bridge.accentColor
-                    Behavior on width {
-                        enabled: !Bridge.reduceMotion
-                        NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
+                    width: parent.width - 66 * root.s
+                    height: 5 * root.s
+                    radius: 2.5 * root.s
+                    color: Qt.rgba(1, 1, 1, 0.18)
+                    anchors.verticalCenter: parent.verticalCenter
+
+                    Rectangle {
+                        width: parent.width * Math.max(0, Math.min(1, Bridge.sliderPct / 100.0))
+                        height: parent.height
+                        radius: parent.radius
+                        color: Bridge.sliderIcon === "mute" ? "#f43f5e" : root.accentCol
+                        Behavior on width {
+                            enabled: !Bridge.reduceMotion
+                            NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
+                        }
                     }
                 }
-            }
 
-            Text {
-                text: Bridge.sliderText
-                color: Bridge.textColor
-                font.pixelSize: 10.5 * root.s
-                font.bold: true
-                width: 34 * root.s
-                horizontalAlignment: Text.AlignRight
-                anchors.verticalCenter: parent.verticalCenter
+                Text {
+                    text: Bridge.sliderText
+                    color: Bridge.textColor
+                    font.pixelSize: 10.5 * root.s
+                    font.bold: true
+                    width: 34 * root.s
+                    horizontalAlignment: Text.AlignRight
+                    anchors.verticalCenter: parent.verticalCenter
+                }
             }
         }
     }
