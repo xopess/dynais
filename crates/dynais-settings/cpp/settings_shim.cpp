@@ -1,11 +1,14 @@
 #include "settings_shim.h"
 
+#include <mutex>
 #include <QApplication>
 #include <QColor>
 #include <QColorDialog>
 #include <QDir>
 #include <QFileDialog>
-#include <QFontDatabase>
+#include <QMetaProperty>
+#include <QSet>
+#include "qrc_settings.cpp"
 #include <QIcon>
 #include <QInputDialog>
 #include <QJsonArray>
@@ -22,23 +25,46 @@
 #include <QUrl>
 
 static SettingsQtBridge *g_settings_bridge = nullptr;
+static std::mutex g_bridge_mutex;
+
+// Workers may finish while the settings window is closing. Posting under the
+// same lock as detachment keeps the receiver alive until Qt owns the event.
+static void setSettingsBridge(SettingsQtBridge *bridge) {
+    std::lock_guard lock(g_bridge_mutex);
+    g_settings_bridge = bridge;
+}
+
 static QPointer<QQuickWindow> g_settings_window;
 
 SettingsQtBridge::SettingsQtBridge(void *rustCtx, QObject *parent)
-    : QObject(parent), m_rust(rustCtx) {}
+    : QObject(parent), m_rust(rustCtx) {
+    m_saveTimer.setSingleShot(true);
+    m_saveTimer.setInterval(90);
+    connect(&m_saveTimer, &QTimer::timeout, this, [this] { callRust("flushConfig"); });
+    connect(qApp, &QCoreApplication::aboutToQuit, this, [this] {
+        if (m_saveTimer.isActive()) {
+            m_saveTimer.stop();
+            callRust("flushConfig");
+        }
+    });
+}
 
 void SettingsQtBridge::applyPatch(const QByteArray &jsonBytes) {
+    QSet<int> notifications;
     if (!jsonBytes.isEmpty()) {
         QJsonParseError err;
         QJsonDocument doc = QJsonDocument::fromJson(jsonBytes, &err);
         if (err.error == QJsonParseError::NoError && doc.isObject()) {
             const QVariantMap patch = doc.object().toVariantMap();
             for (auto it = patch.constBegin(); it != patch.constEnd(); ++it) {
+                if (m_props.value(it.key()) == it.value()) continue;
                 m_props.insert(it.key(), it.value());
+                const int index = staticMetaObject.indexOfProperty(it.key().toLatin1().constData());
+                if (index >= 0) notifications.insert(staticMetaObject.property(index).notifySignalIndex());
             }
         }
     }
-    emit stateChanged();
+    for (const int signal : notifications) staticMetaObject.method(signal).invoke(this, Qt::DirectConnection);
 }
 
 void SettingsQtBridge::callRust(const char *method, const QVariantList &args) {
@@ -47,6 +73,7 @@ void SettingsQtBridge::callRust(const char *method, const QVariantList &args) {
     rust_settings_on_slot(m_rust, method, json.constData());
 }
 
+void SettingsQtBridge::loadInstalledApps() { callRust("loadInstalledApps"); }
 void SettingsQtBridge::setIntKey(const QString &key, int val) { callRust("setIntKey", {key, val}); }
 void SettingsQtBridge::setBoolKey(const QString &key, bool val) { callRust("setBoolKey", {key, val}); }
 void SettingsQtBridge::setStrKey(const QString &key, const QString &val) { callRust("setStrKey", {key, val}); }
@@ -142,29 +169,28 @@ void SettingsQtBridge::sendPreviewCmd(const QString &cmd, const QString &a1, con
 extern "C" {
 
 void qt_settings_push_patch(const char *json_ptr, size_t json_len) {
-    if (!g_settings_bridge) return;
     QByteArray bytes(json_ptr ? json_ptr : "", static_cast<qsizetype>(json_len));
-    if (QThread::currentThread() == g_settings_bridge->thread()) {
-        g_settings_bridge->applyPatch(bytes);
+    std::unique_lock lock(g_bridge_mutex);
+    auto *bridge = g_settings_bridge;
+    if (!bridge) return;
+    if (QThread::currentThread() == bridge->thread()) {
+        lock.unlock();
+        bridge->applyPatch(bytes);
     } else {
-        QMetaObject::invokeMethod(
-            g_settings_bridge,
-            [bytes]() {
-                if (g_settings_bridge) g_settings_bridge->applyPatch(bytes);
-            },
-            Qt::QueuedConnection
-        );
+        QMetaObject::invokeMethod(bridge, [bridge, bytes]() { bridge->applyPatch(bytes); },
+                                  Qt::QueuedConnection);
     }
 }
 
-void qt_settings_add_app_font(const char *ttf_path_utf8) {
-    if (!g_settings_bridge || !ttf_path_utf8) return;
-    QString p = QString::fromUtf8(ttf_path_utf8);
-    QMetaObject::invokeMethod(
-        g_settings_bridge,
-        [p]() { QFontDatabase::addApplicationFont(p); },
-        Qt::AutoConnection
-    );
+void qt_settings_apps_ready() {
+    std::lock_guard lock(g_bridge_mutex);
+    if (auto *bridge = g_settings_bridge) {
+        QMetaObject::invokeMethod(bridge, &SettingsQtBridge::publishInstalledApps, Qt::QueuedConnection);
+    }
+}
+
+void qt_settings_defer_save() {
+    if (g_settings_bridge) g_settings_bridge->deferSave();
 }
 
 void qt_settings_raise_window(const char *token_ptr, size_t token_len) {
@@ -204,14 +230,12 @@ int qt_run_settings_app(
     void *rust_ctx,
     const char *initial_json_ptr,
     size_t initial_json_len,
-    const char *qml_ptr,
-    size_t qml_len,
     const unsigned char *icon_png_ptr,
     size_t icon_png_len
 ) {
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("dynais-settings"));
-    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "3.0.2"));
+    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "3.1.0"));
     app.setDesktopFileName(QStringLiteral("dynais-settings"));
     app.setStyle(QStringLiteral("Fusion"));
 
@@ -230,15 +254,15 @@ int qt_run_settings_app(
     }
 
     SettingsQtBridge bridge(rust_ctx);
-    g_settings_bridge = &bridge;
+    setSettingsBridge(&bridge);
     bridge.applyPatch(QByteArray(initial_json_ptr, static_cast<qsizetype>(initial_json_len)));
 
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("Settings"), &bridge);
-    engine.loadData(QByteArray(qml_ptr, static_cast<qsizetype>(qml_len)), QUrl(QStringLiteral("qrc:/settings.qml")));
+    engine.load(QUrl(QStringLiteral("qrc:/dynais-settings/settings.qml")));
 
     if (engine.rootObjects().isEmpty()) {
-        g_settings_bridge = nullptr;
+        setSettingsBridge(nullptr);
         return 1;
     }
 
@@ -251,7 +275,7 @@ int qt_run_settings_app(
 
     int code = app.exec();
     g_settings_window = nullptr;
-    g_settings_bridge = nullptr;
+    setSettingsBridge(nullptr);
     return code;
 }
 
