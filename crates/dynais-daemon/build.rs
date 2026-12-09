@@ -1,48 +1,110 @@
-use std::env;
+use std::{env, fs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn find_moc() -> PathBuf {
-    if let Ok(m) = env::var("QT_MOC") {
+fn find_qt_tool(name: &str, env_key: &str) -> PathBuf {
+    if let Ok(m) = env::var(env_key) {
         let p = PathBuf::from(&m);
         if p.is_file() {
             return p;
         }
     }
-    // 1. Query pkg-config libexecdir (works on Arch, Debian/Ubuntu, Fedora, openSUSE, NixOS, Gentoo, Alpine, Void)
+    // Qt's host tools move between bin and libexec depending on the distribution.
+    let find_in = |dir: &str| {
+        [
+            Path::new(dir).join(name),
+            Path::new(dir).join("bin").join(name),
+            Path::new(dir).join("libexec").join(name),
+        ]
+        .into_iter()
+        .find(|tool| tool.is_file())
+    };
     for var in ["libexecdir", "host_bins", "bindir"] {
         if let Ok(out) = Command::new("pkg-config")
-            .args([&format!("--variable={}", var), "Qt6Core"])
+            .args([&format!("--variable={var}"), "Qt6Core"])
             .output()
         {
-            if out.status.success() {
-                let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !dir.is_empty() {
-                    let cand = Path::new(&dir).join("moc");
-                    if cand.is_file() {
-                        return cand;
-                    }
+            let dir = String::from_utf8_lossy(&out.stdout);
+            if out.status.success() && !dir.trim().is_empty() {
+                if let Some(tool) = find_in(dir.trim()) {
+                    return tool;
                 }
             }
         }
     }
-    // 2. Standard Linux distribution fallback paths
-    for cand in [
-        "/usr/lib/qt6/moc",
-        "/usr/lib/qt6/libexec/moc",
-        "/usr/lib64/qt6/libexec/moc",
-        "/usr/libexec/qt6/moc",
-        "/usr/lib/x86_64-linux-gnu/qt6/libexec/moc",
-        "/usr/lib/aarch64-linux-gnu/qt6/libexec/moc",
-        "/usr/bin/moc-qt6",
-        "/usr/bin/moc",
+    for dir in [
+        "/usr/lib/qt6",
+        "/usr/lib64/qt6",
+        "/usr/libexec/qt6",
+        "/usr/lib/x86_64-linux-gnu/qt6",
+        "/usr/lib/aarch64-linux-gnu/qt6",
     ] {
-        let p = PathBuf::from(cand);
-        if p.is_file() {
-            return p;
+        if let Some(tool) = find_in(dir) {
+            return tool;
         }
     }
-    PathBuf::from("moc")
+    let suffixed = Path::new("/usr/bin").join(format!("{name}-qt6"));
+    if suffixed.is_file() {
+        return suffixed;
+    }
+    PathBuf::from(name)
+}
+
+fn x11_qml(source: &str) -> String {
+    let mut fallback = source.replace("import org.kde.layershell 1.0 as LayerShell\n", "");
+    let mut out_lines = Vec::new();
+    let mut skipping_kb_block = false;
+    for line in fallback.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("LayerShell.Window.keyboardInteractivity:") {
+            skipping_kb_block = true;
+            continue;
+        }
+        if skipping_kb_block {
+            if trimmed.starts_with("LayerShell.Window.scope:") {
+                skipping_kb_block = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("LayerShell.Window.") {
+            continue;
+        }
+        out_lines.push(line);
+    }
+    fallback = out_lines.join("\n") + "\n";
+    fallback.replace(
+        "flags: Qt.FramelessWindowHint",
+        "x: Bridge.screenGeomX + Math.round((Bridge.screenGeomW - width) / 2)\n    y: Bridge.screenGeomY + Bridge.screenTopInset\n    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.BypassWindowManagerHint | (Bridge.fullscreenActive ? Qt.WindowDoesNotAcceptFocus : 0) | (Bridge.gamePointerGrabbed ? Qt.WindowTransparentForInput : 0)",
+    )
+}
+
+fn build_qml_resources(out: &Path) {
+    let source = fs::read_to_string("qml/main.qml").expect("Failed to read main QML");
+    fs::write(out.join("main.qml"), &source).expect("Failed to stage main QML");
+    fs::write(out.join("fallback.qml"), x11_qml(&source)).expect("Failed to stage X11 QML");
+    fs::write(
+        out.join("dynais_qml.qrc"),
+        r#"<RCC><qresource prefix="/dynais">
+    <file>main.qml</file>
+    <file>fallback.qml</file>
+</qresource></RCC>"#,
+    )
+    .expect("Failed to write the QML resource manifest");
+
+    let rcc = find_qt_tool("rcc", "QT_RCC");
+    let status = Command::new(&rcc)
+        .current_dir(out)
+        .args([
+            "--name",
+            "dynais_qml",
+            "--no-compress",
+            "dynais_qml.qrc",
+            "-o",
+            "qrc_dynais.cpp",
+        ])
+        .status()
+        .unwrap_or_else(|e| panic!("Failed to run Qt 6 rcc ({rcc:?}): {e}"));
+    assert!(status.success(), "Qt 6 rcc failed on DynaIS QML resources");
 }
 
 fn pkg_config_flags(pkgs: &[&str]) -> (Vec<String>, Vec<String>) {
@@ -80,12 +142,15 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/bridge_shim.cpp");
     println!("cargo:rerun-if-changed=cpp/gamescope_input.cpp");
     println!("cargo:rerun-if-changed=qml/main.qml");
+    println!("cargo:rerun-if-env-changed=QT_MOC");
+    println!("cargo:rerun-if-env-changed=QT_RCC");
 
     let qt_pkgs = ["Qt6Core", "Qt6Gui", "Qt6Qml", "Qt6Quick", "Qt6DBus"];
     let (cflags, libs) = pkg_config_flags(&qt_pkgs);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let moc_bin = find_moc();
+    build_qml_resources(&out_dir);
+    let moc_bin = find_qt_tool("moc", "QT_MOC");
     let moc_out = out_dir.join("moc_bridge_shim.cpp");
 
     let mut moc_cmd = Command::new(&moc_bin);
