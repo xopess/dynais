@@ -6,12 +6,27 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use std::sync::OnceLock;
 
 use crate::calendar::local_now_parts;
 use crate::desktop::which_bin;
 use crate::fonts::is_known_clock_font;
 use crate::security::{is_valid_hex_color, is_valid_repo_slug, sanitize_toml_str};
 use crate::{APP_VERSION, DEFAULT_GITHUB_REPO};
+
+const DEFAULT_MEDIA_EFFECT: &str = "aurora";
+
+pub fn normalize_media_effect(value: &str) -> Option<&str> {
+    match value {
+        "prism" => Some("aurora"),
+        "ripple" => Some("orbit"),
+        "pulse" => Some("spectrum"),
+        "aurora" | "orbit" | "spectrum" | "starfield" | "wave" | "particles" | "neon" | "none" => {
+            Some(value)
+        }
+        _ => None,
+    }
+}
 
 pub fn home_dir() -> PathBuf {
     env::var_os("HOME")
@@ -20,13 +35,16 @@ pub fn home_dir() -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
-        let p = PathBuf::from(xdg);
-        if !p.as_os_str().is_empty() {
-            return p.join("dynais");
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
+            let p = PathBuf::from(xdg);
+            if !p.as_os_str().is_empty() {
+                return p.join("dynais");
+            }
         }
-    }
-    home_dir().join(".config").join("dynais")
+        home_dir().join(".config").join("dynais")
+    }).clone()
 }
 
 pub fn share_dir() -> PathBuf {
@@ -40,13 +58,16 @@ pub fn share_dir() -> PathBuf {
 }
 
 pub fn cache_dir() -> PathBuf {
-    if let Some(xdg) = env::var_os("XDG_CACHE_HOME") {
-        let p = PathBuf::from(xdg);
-        if !p.as_os_str().is_empty() {
-            return p.join("dynais");
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        if let Some(xdg) = env::var_os("XDG_CACHE_HOME") {
+            let p = PathBuf::from(xdg);
+            if !p.as_os_str().is_empty() {
+                return p.join("dynais");
+            }
         }
-    }
-    home_dir().join(".cache").join("dynais")
+        home_dir().join(".cache").join("dynais")
+    }).clone()
 }
 
 pub fn bin_dir() -> PathBuf {
@@ -54,18 +75,22 @@ pub fn bin_dir() -> PathBuf {
 }
 
 pub fn runtime_dir() -> PathBuf {
-    if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR") {
-        let p = PathBuf::from(xdg);
-        if !p.as_os_str().is_empty() {
-            return p;
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR") {
+            let p = PathBuf::from(xdg);
+            if !p.as_os_str().is_empty() {
+                return p;
+            }
         }
-    }
-    let uid = unsafe { libc::getuid() };
-    PathBuf::from(format!("/run/user/{}", uid))
+        let uid = unsafe { libc::getuid() };
+        PathBuf::from(format!("/run/user/{}", uid))
+    }).clone()
 }
 
 pub fn socket_path() -> PathBuf {
-    runtime_dir().join("dynais.sock")
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| runtime_dir().join("dynais.sock")).clone()
 }
 
 pub fn config_toml_path() -> PathBuf {
@@ -175,7 +200,7 @@ impl Default for DynaisConfig {
             show_ram: true,
             show_battery: true,
             anim_duration_ms: 220,
-            media_effect: "prism".to_string(),
+            media_effect: DEFAULT_MEDIA_EFFECT.to_string(),
             dnd_glow_effect: "breathe_inner".to_string(),
             dnd_glow_thickness: 3,
             dnd_glow_speed_ms: 2100,
@@ -280,7 +305,11 @@ pub fn load_config() -> DynaisConfig {
             "bg_color" => cfg.bg_color = sanitize_toml_str(v, 16),
             "accent_color" => cfg.accent_color = sanitize_toml_str(v, 16),
             "text_color" => cfg.text_color = sanitize_toml_str(v, 16),
-            "media_effect" => cfg.media_effect = sanitize_toml_str(v, 24),
+            "media_effect" => {
+                if let Some(effect) = normalize_media_effect(v) {
+                    cfg.media_effect = effect.to_string();
+                }
+            }
             "dnd_glow_effect" => {
                 let raw = sanitize_toml_str(v, 24);
                 cfg.dnd_glow_effect = match raw.as_str() {
@@ -302,6 +331,25 @@ pub fn load_config() -> DynaisConfig {
         }
     }
     cfg
+}
+
+// Only the final rename matches the config watcher's exact basename filter.
+fn replace_config_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let (temp, mut file) = loop {
+        let name = format!(".dynais-write-{}-{}", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed));
+        let temp = target.with_file_name(name);
+        match fs::OpenOptions::new().create_new(true).write(true).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = file.write_all(bytes).and_then(|_| fs::rename(&temp, target));
+    if result.is_err() { let _ = fs::remove_file(temp); }
+    result
 }
 
 pub fn save_config(cfg: &DynaisConfig) -> std::io::Result<()> {
@@ -397,7 +445,7 @@ github_repo = \"{}\"\n",
         cfg.show_ram,
         cfg.show_battery,
         cfg.anim_duration_ms,
-        sanitize_toml_str(&cfg.media_effect, 24),
+        normalize_media_effect(&cfg.media_effect).unwrap_or(DEFAULT_MEDIA_EFFECT),
         sanitize_toml_str(&cfg.dnd_glow_effect, 24),
         cfg.dnd_glow_thickness,
         cfg.dnd_glow_speed_ms,
@@ -429,9 +477,7 @@ github_repo = \"{}\"\n",
         sanitize_toml_str(&cfg.github_repo, 128),
     );
     let target = config_toml_path();
-    let tmp = dir.join(format!(".config_toml_{}", std::process::id()));
-    fs::write(&tmp, content.as_bytes())?;
-    fs::rename(&tmp, &target)
+    replace_config_file(&target, content.as_bytes())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -552,9 +598,7 @@ pub fn save_shortcuts_raw(shortcuts: &[Shortcut]) -> std::io::Result<()> {
     let mut txt = serde_json::to_string_pretty(shortcuts).unwrap_or_else(|_| "[]".to_string());
     txt.push('\n');
     let target = shortcuts_json_path();
-    let tmp = dir.join(format!(".shortcuts_json_{}", std::process::id()));
-    fs::write(&tmp, txt.as_bytes())?;
-    fs::rename(&tmp, &target)
+    replace_config_file(&target, txt.as_bytes())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -913,13 +957,12 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
             clean.idle_mode = s.to_string();
         }
     }
-    if let Some(s) = obj.get("media_effect").and_then(|v| v.as_str()) {
-        if matches!(
-            s,
-            "prism" | "ripple" | "starfield" | "pulse" | "wave" | "particles" | "neon" | "none"
-        ) {
-            clean.media_effect = s.to_string();
-        }
+    if let Some(effect) = obj
+        .get("media_effect")
+        .and_then(Value::as_str)
+        .and_then(normalize_media_effect)
+    {
+        clean.media_effect = effect.to_string();
     }
     if let Some(s) = obj.get("dnd_glow_effect").and_then(|v| v.as_str()) {
         clean.dnd_glow_effect = match s {
