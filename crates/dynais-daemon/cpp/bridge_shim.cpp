@@ -1,5 +1,14 @@
 #include "bridge_shim.h"
 
+#include <QCache>
+#include <QDateTime>
+#include <QDir>
+#include <QSaveFile>
+#include <QStandardPaths>
+#include <QFileInfo>
+#include <QMetaProperty>
+#include <QMutex>
+#include <QSet>
 #include <QClipboard>
 #include <QColor>
 #include <QCoreApplication>
@@ -16,16 +25,19 @@
 #include <QGuiApplication>
 #include <QIcon>
 #include <QImage>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeySequence>
 #include <QMetaObject>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QPixmap>
 #include <QPixmapCache>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQuickImageProvider>
 #include <QRegion>
 #include <QSGRendererInterface>
 #include <QScreen>
@@ -37,6 +49,83 @@
 #include <cmath>
 #include <cstring>
 #include <vector>
+
+namespace {
+struct CoverImages {
+    QImage rounded;
+    QImage samples;
+    qint64 fileSize;
+    QDateTime modified;
+};
+
+// Both clients run on worker threads. Serializing misses prevents two large
+// PNG decodes when the provider and the palette request arrive together.
+CoverImages readCover(const QString &path, int requestedEdge = 96) {
+    static QMutex mutex;
+    static QCache<QString, CoverImages> cache(8);
+    QMutexLocker lock(&mutex);
+    const QFileInfo file(path);
+    const auto modified = file.lastModified();
+    const auto fileSize = file.size();
+    const int edge = std::max(96, requestedEdge);
+    if (const auto *hit = cache.object(path)) {
+        if (hit->modified == modified && hit->fileSize == fileSize && hit->rounded.width() >= edge)
+            return *hit;
+    }
+    QImageReader reader(path);
+    reader.setAutoTransform(true);
+    const QSize original = reader.size();
+    if (reader.supportsOption(QImageIOHandler::ScaledSize)
+        && std::min(original.width(), original.height()) > edge) {
+        reader.setScaledSize(original.scaled(QSize(edge, edge), Qt::KeepAspectRatioByExpanding));
+    }
+    const QImage image = reader.read();
+    if (image.isNull()) return {};
+    CoverImages result{QImage(edge, edge, QImage::Format_ARGB32_Premultiplied),
+                       QImage(20, 20, QImage::Format_ARGB32), fileSize, modified};
+    result.rounded.fill(Qt::transparent);
+    QPainter painter(&result.rounded);
+    painter.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(Qt::white);
+    const QRectF target(0, 0, edge, edge);
+    painter.drawRoundedRect(target, edge * 0.29, edge * 0.29);
+    painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    const int crop = std::min(image.width(), image.height());
+    painter.drawImage(target, image, QRectF((image.width() - crop) / 2,
+                                            (image.height() - crop) / 2, crop, crop));
+    painter.end();
+
+    // Sample the entire original, including artwork outside the square crop.
+    for (int y = 0; y < result.samples.height(); ++y) {
+        const int sy = (2LL * y + 1) * image.height() / (2 * result.samples.height());
+        auto *dest = reinterpret_cast<QRgb *>(result.samples.scanLine(y));
+        const auto *row = reinterpret_cast<const QRgb *>(image.constScanLine(sy));
+        for (int x = 0; x < result.samples.width(); ++x) {
+            const int sx = (2LL * x + 1) * image.width() / (2 * result.samples.width());
+            dest[x] = (image.format() == QImage::Format_RGB32 || image.format() == QImage::Format_ARGB32)
+                ? row[sx] : image.pixelColor(sx, sy).rgba();
+        }
+    }
+    cache.insert(path, new CoverImages(result));
+    return result;
+}
+
+class MediaCoverProvider final : public QQuickImageProvider {
+public:
+    MediaCoverProvider() : QQuickImageProvider(QQuickImageProvider::Image) {}
+
+    QImage requestImage(const QString &id, QSize *size, const QSize &requestedSize) override {
+        const auto url = QUrl::fromEncoded(QByteArray::fromPercentEncoding(id.toUtf8()));
+        if (!url.isLocalFile()) return {};
+        const int edge = requestedSize.isEmpty() ? 96 : requestedSize.width();
+        const QImage thumb = readCover(url.toLocalFile(), edge).rounded;
+        if (thumb.isNull()) return {};
+        if (size) *size = QSize(edge, edge);
+        return thumb.width() == edge ? thumb : thumb.scaled(edge, edge, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    }
+};
+} // namespace
 
 static DynaisQtBridge *g_bridge = nullptr;
 static QQmlApplicationEngine *g_qml_engine = nullptr;
@@ -263,35 +352,66 @@ void DynaisQtBridge::updateScreenRefreshRate() {
 }
 
 void DynaisQtBridge::applyPatch(uint32_t sigMask, int taskSwitchDir, const QByteArray &jsonBytes) {
+    const bool centerWasOpen = mode() == QStringLiteral("control_center");
     const bool wasFullscreenHidden = fullscreenHidden() || gameCursorBlocked();
+    static const auto notifications = [] {
+        QHash<QString, int> indices;
+        const auto &meta = DynaisQtBridge::staticMetaObject;
+        for (int i = meta.propertyOffset(); i < meta.propertyCount(); ++i) {
+            const auto property = meta.property(i);
+            indices.insert(QString::fromLatin1(property.name()), property.notifySignalIndex());
+        }
+        return indices;
+    }();
+    QSet<int> changed;
     if (!jsonBytes.isEmpty()) {
         QJsonParseError err;
         QJsonDocument doc = QJsonDocument::fromJson(jsonBytes, &err);
         if (err.error == QJsonParseError::NoError && doc.isObject()) {
             const QVariantMap patch = doc.object().toVariantMap();
             for (auto it = patch.constBegin(); it != patch.constEnd(); ++it) {
+                const auto old = m_props.constFind(it.key());
+                if (old != m_props.cend() && old.value() == it.value()) continue;
                 m_props.insert(it.key(), it.value());
+                changed.insert(notifications.value(it.key(), -1));
             }
         }
     }
 
-    if (sigMask & SIG_CONFIG) emit configChanged();
-    if (sigMask & SIG_SHORTCUTS) emit shortcutsChanged();
-    if (sigMask & SIG_CC_LAYOUT) emit ccLayoutChanged();
-    if (sigMask & SIG_SYSTEM) emit systemChanged();
-    if (sigMask & SIG_MEDIA) emit mediaChanged();
-    if (sigMask & SIG_WIFI_LIST) emit wifiListChanged();
-    if (sigMask & SIG_BT_LIST) emit btListChanged();
-    if (sigMask & SIG_SEARCH) emit searchChanged();
-    if (sigMask & SIG_FS_CURSOR) emit fsCursorChanged();
-    if (sigMask & SIG_TASK_LIST) emit taskListChanged();
-    if (sigMask & SIG_NOTIF_HISTORY) emit notifHistoryChanged();
-    if (sigMask & SIG_CALENDAR) emit calendarChanged();
-    if (sigMask & SIG_AUDIO_DEVICES) emit audioDevicesChanged();
-    if (sigMask & SIG_DISPLAY_LIST) emit displayListChanged();
+    const auto hasChanged = [&](auto signal) {
+        return sigMask && changed.contains(QMetaMethod::fromSignal(signal).methodIndex());
+    };
+
+    // Resolve the page before QML observes the mode and constructs its Loader.
+    if (sigMask & SIG_OPEN_TAB) {
+        emit openTabRequested(strProp(QStringLiteral("requestedCcTab")));
+    } else if ((sigMask & SIG_STATE) && !centerWasOpen && mode() == QStringLiteral("control_center")) {
+        emit openTabRequested(defaultCcTab());
+    }
+    if (hasChanged(&DynaisQtBridge::configChanged)) emit configChanged();
+    if (hasChanged(&DynaisQtBridge::shortcutsChanged)) emit shortcutsChanged();
+    if (hasChanged(&DynaisQtBridge::ccLayoutChanged)) emit ccLayoutChanged();
+    if (hasChanged(&DynaisQtBridge::systemChanged)) emit systemChanged();
+    if (hasChanged(&DynaisQtBridge::mediaChanged)) emit mediaChanged();
+    if (hasChanged(&DynaisQtBridge::mediaProgressChanged)) emit mediaProgressChanged();
+    if (hasChanged(&DynaisQtBridge::wifiListChanged)) emit wifiListChanged();
+    if (hasChanged(&DynaisQtBridge::btListChanged)) emit btListChanged();
+    if (hasChanged(&DynaisQtBridge::searchChanged)) emit searchChanged();
+    if (hasChanged(&DynaisQtBridge::fsCursorChanged)) emit fsCursorChanged();
+    if (hasChanged(&DynaisQtBridge::taskListChanged)) emit taskListChanged();
+    if (hasChanged(&DynaisQtBridge::notifHistoryChanged)) emit notifHistoryChanged();
+    if (hasChanged(&DynaisQtBridge::calendarChanged)) emit calendarChanged();
+    if (hasChanged(&DynaisQtBridge::audioDevicesChanged)) emit audioDevicesChanged();
+    if (hasChanged(&DynaisQtBridge::displayListChanged)) emit displayListChanged();
     if (sigMask & SIG_STATE) {
-        emit stateChanged();
+        if (hasChanged(&DynaisQtBridge::stateChanged)) emit stateChanged();
         syncGamescopeInput();
+        syncMediaTimer();
+        if (centerWasOpen && mode() != QStringLiteral("control_center")) {
+            QTimer::singleShot(0, this, [this] {
+                if (mode() != QStringLiteral("control_center")) callRust("releaseCenterCaches");
+            });
+        }
         if (wasFullscreenHidden && !fullscreenHidden() && !gameCursorBlocked()
             && m_window && (!m_window->isVisible() || !m_window->isExposed())) {
             scheduleLayerSurfaceRecovery();
@@ -299,7 +419,62 @@ void DynaisQtBridge::applyPatch(uint32_t sigMask, int taskSwitchDir, const QByte
     }
     if (sigMask & SIG_TASK_SWITCHED) emit taskSwitched(taskSwitchDir);
     if (sigMask & SIG_DND_GLOW) emit dndGlowTriggered();
-    if (sigMask & SIG_OPEN_TAB) emit openTabRequested(strProp("requestedCcTab"));
+}
+
+namespace {
+QMutex mediaNamesMutex;
+QStringList mediaNames;
+bool mediaNamesKnown = false;
+constexpr int periodicTimer = 3;
+constexpr int mediaRefreshTimer = 13;
+}
+
+void DynaisQtBridge::startMediaWatch() {
+    auto bus = QDBusConnection::sessionBus();
+    const auto path = QStringLiteral("/org/mpris/MediaPlayer2");
+    const bool watching = bus.connect(QStringLiteral("org.freedesktop.DBus"), QStringLiteral("/org/freedesktop/DBus"),
+        QStringLiteral("org.freedesktop.DBus"), QStringLiteral("NameOwnerChanged"), this,
+        SLOT(mediaOwnerChanged(QString,QString,QString)));
+    bus.connect({}, path, QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("PropertiesChanged"),
+                this, SLOT(mediaUpdated()));
+    bus.connect({}, path, QStringLiteral("org.mpris.MediaPlayer2.Player"), QStringLiteral("Seeked"),
+                this, SLOT(mediaUpdated()));
+    if (watching && bus.interface()) {
+        const auto names = bus.interface()->registeredServiceNames();
+        if (names.isValid()) {
+            QMutexLocker guard(&mediaNamesMutex);
+            for (const auto &name : names.value())
+                if (name.startsWith(QLatin1String("org.mpris.MediaPlayer2."))) mediaNames.append(name);
+            mediaNamesKnown = true;
+        }
+    }
+    m_mediaWatchStarted = true;
+    syncMediaTimer();
+}
+
+void DynaisQtBridge::mediaOwnerChanged(const QString &name, const QString &, const QString &owner) {
+    if (!name.startsWith(QLatin1String("org.mpris.MediaPlayer2."))) return;
+    {
+        QMutexLocker guard(&mediaNamesMutex);
+        mediaNames.removeAll(name);
+        if (!owner.isEmpty()) mediaNames.append(name);
+    }
+    syncMediaTimer();
+    mediaUpdated();
+}
+
+void DynaisQtBridge::mediaUpdated() {
+    if (!m_timers.contains(mediaRefreshTimer) || !m_timers[mediaRefreshTimer]->isActive())
+        armTimer(mediaRefreshTimer, 40, true);
+}
+
+void DynaisQtBridge::syncMediaTimer() {
+    if (!m_mediaWatchStarted) return;
+    QMutexLocker guard(&mediaNamesMutex);
+    const bool needed = !mediaNamesKnown || !mediaNames.isEmpty() || mode() == QStringLiteral("control_center");
+    if (!needed) stopTimer(periodicTimer);
+    else if (!m_timers.contains(periodicTimer) || !m_timers[periodicTimer]->isActive())
+        armTimer(periodicTimer, 1000, false);
 }
 
 void DynaisQtBridge::armTimer(int timerId, int intervalMs, bool singleShot) {
@@ -327,6 +502,22 @@ void DynaisQtBridge::callRust(const char *method, const QVariantList &args) {
     if (!m_rust) return;
     QByteArray json = QJsonDocument(QJsonArray::fromVariantList(args)).toJson(QJsonDocument::Compact);
     rust_dynais_on_slot(m_rust, method, json.constData());
+}
+
+static void collectAndTrimQmlCache() {
+    if (g_qml_engine) {
+        g_qml_engine->collectGarbage();
+        g_qml_engine->trimComponentCache();
+    }
+}
+
+void DynaisQtBridge::trimClosedCenter() {
+    // Loader items are deleted after the current QML signal finishes.
+    QTimer::singleShot(0, this, [this]() {
+        if (mode() != QStringLiteral("control_center")) {
+            collectAndTrimQmlCache();
+        }
+    });
 }
 
 void DynaisQtBridge::setInputRegion(int x, int y, int w, int h) {
@@ -755,18 +946,77 @@ void qt_set_clipboard_text(const char *txt_utf8) {
     );
 }
 
-bool qt_resolve_theme_icon_to_png(const char *icon_name_utf8, const char *out_png_utf8) {
-    if (!icon_name_utf8 || !out_png_utf8 || !g_bridge) return false;
-    if (QThread::currentThread() != g_bridge->thread()) {
-        return false;
+const char *qt_resolve_theme_icon(const char *icon_name_utf8, const char *out_png_utf8) {
+    if (!icon_name_utf8 || !out_png_utf8) return nullptr;
+    const QString name = QString::fromUtf8(icon_name_utf8);
+    thread_local QByteArray result;
+    auto *app = QCoreApplication::instance();
+    if (app && QThread::currentThread() == app->thread()) {
+        const QIcon icon = QIcon::fromTheme(name);
+        if (!icon.isNull()) {
+            QSaveFile out(QString::fromUtf8(out_png_utf8));
+            if (out.open(QIODevice::WriteOnly) && icon.pixmap(64, 64).save(&out, "PNG") && out.commit()) {
+                result = out_png_utf8;
+                return result.constData();
+            }
+        }
     }
-    QString name = QString::fromUtf8(icon_name_utf8);
-    QString outPath = QString::fromUtf8(out_png_utf8);
-    QIcon ic = QIcon::fromTheme(name);
-    if (ic.isNull()) return false;
-    QPixmap pix = ic.pixmap(64, 64);
-    if (pix.isNull()) return false;
-    return pix.save(outPath, "PNG");
+
+    // The sampler can hold Rust state locks. Use filesystem paths on workers
+    // so icon lookup never needs a blocking round trip to the GUI thread.
+    static const auto directories = [] {
+        QStringList roots{QDir::homePath() + QStringLiteral("/.local/share/icons"),
+                          QDir::homePath() + QStringLiteral("/.icons")};
+        for (const auto &base : QStandardPaths::standardLocations(QStandardPaths::GenericDataLocation)) {
+            roots << base + QStringLiteral("/icons") << base + QStringLiteral("/pixmaps");
+        }
+        roots << QStringLiteral("/usr/share/icons") << QStringLiteral("/usr/local/share/icons")
+              << QStringLiteral("/var/lib/flatpak/exports/share/icons") << QStringLiteral("/usr/share/pixmaps");
+        roots.removeDuplicates();
+        QStringList paths;
+        for (const auto &root : roots) {
+            for (const auto *context : {"hicolor/128x128/apps",
+                                        "hicolor/64x64/apps",
+                                        "hicolor/48x48/apps",
+                                        "hicolor/256x256/apps",
+                                        "hicolor/scalable/apps",
+                                        "breeze-dark/apps/48",
+                                        "breeze/apps/48",
+                                        "Adwaita/scalable/apps",
+                                        "Papirus/64x64/apps",
+                                        "hicolor/scalable/mimetypes",
+                                        "hicolor/scalable/categories",
+                                        "hicolor/scalable/status",
+                                        "hicolor/scalable/devices",
+                                        "hicolor/48x48/mimetypes",
+                                        "hicolor/48x48/categories",
+                                        "hicolor/48x48/status",
+                                        "hicolor/48x48/devices",
+                                        "breeze/mimetypes/64",
+                                        "breeze/categories/32",
+                                        "breeze/status/22",
+                                        "breeze/devices/64",
+                                        "Adwaita/scalable/mimetypes",
+                                        "Adwaita/scalable/categories",
+                                        "Adwaita/scalable/status",
+                                        "Adwaita/scalable/devices",
+                                        ""}) {
+                const auto dir = QDir(root).filePath(QString::fromLatin1(context));
+                if (QFileInfo(dir).isDir()) paths << dir;
+            }
+        }
+        return paths;
+    }();
+    for (const auto &dir : directories) {
+        for (const auto *extension : {".png", ".svg", ".xpm"}) {
+            const auto file = QDir(dir).filePath(name + QLatin1String(extension));
+            if (QFileInfo(file).isFile()) {
+                result = file.toUtf8();
+                return result.constData();
+            }
+        }
+    }
+    return nullptr;
 }
 
 void qt_extract_colors_from_image(
@@ -787,13 +1037,11 @@ void qt_extract_colors_from_image(
         writeDefaults();
         return;
     }
-    QImage img(QString::fromUtf8(img_path_utf8));
-    if (img.isNull()) {
+    const QImage small = readCover(QString::fromUtf8(img_path_utf8)).samples;
+    if (small.isNull()) {
         writeDefaults();
         return;
     }
-
-    QImage small = img.scaled(20, 20, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
     struct ScoredCol {
         double score;
         int h;
@@ -916,43 +1164,81 @@ static QVariant dbusGetProperty(QDBusConnection &bus, const QString &service, co
     return QVariant();
 }
 
+int qt_power_profile() {
+    auto bus = QDBusConnection::systemBus();
+    for (const auto *service : {"org.freedesktop.UPower.PowerProfiles", "net.hadess.PowerProfiles"}) {
+        QString iface = QString::fromLatin1(service);
+        QString path = QLatin1Char('/') + QString(iface).replace(QLatin1Char('.'), QLatin1Char('/'));
+        const QString profile = dbusGetProperty(bus, iface, path, iface, QStringLiteral("ActiveProfile")).toString();
+        if (profile == QLatin1String("power-saver")) return 1;
+        if (profile == QLatin1String("balanced")) return 2;
+        if (profile == QLatin1String("performance")) return 3;
+    }
+    return 0;
+}
+
+bool qt_set_brightness(bool kde, int value) {
+    const auto bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()) return false;
+    auto msg = kde ? QDBusMessage::createMethodCall(QStringLiteral("org.kde.Solid.PowerManagement"),
+                         QStringLiteral("/org/kde/Solid/PowerManagement/Actions/BrightnessControl"),
+                         QStringLiteral("org.kde.Solid.PowerManagement.Actions.BrightnessControl"), QStringLiteral("setBrightnessSilent"))
+                   : QDBusMessage::createMethodCall(QStringLiteral("org.gnome.SettingsDaemon.Power"),
+                         QStringLiteral("/org/gnome/SettingsDaemon/Power"), QStringLiteral("org.freedesktop.DBus.Properties"),
+                         QStringLiteral("Set"));
+    if (kde) msg << value;
+    else msg << QStringLiteral("org.gnome.SettingsDaemon.Power.Screen") << QStringLiteral("Brightness")
+             << QVariant::fromValue(QDBusVariant(value));
+    return bus.send(msg);
+}
+
+void qt_send_mpris_method(const char *service, const char *method) {
+    QDBusConnection::sessionBus().send(QDBusMessage::createMethodCall(QString::fromUtf8(service),
+        QStringLiteral("/org/mpris/MediaPlayer2"), QStringLiteral("org.mpris.MediaPlayer2.Player"), QString::fromLatin1(method)));
+}
+
 size_t qt_mpris_poll_json(bool fetch_pos, char *out_buf, size_t out_cap) {
-    QDBusConnection bus = (g_bridge && QThread::currentThread() == g_bridge->thread())
-        ? QDBusConnection::sessionBus()
-        : QDBusConnection::connectToBus(
-              QDBusConnection::SessionBus,
-              QStringLiteral("dynais_mpris_%1").arg(reinterpret_cast<quintptr>(QThread::currentThreadId()))
-          );
+    thread_local QDBusConnection bus = QDBusConnection::connectToBus(QDBusConnection::SessionBus,
+        QStringLiteral("dynais_mpris_%1").arg(reinterpret_cast<quintptr>(QThread::currentThreadId())));
     if (!bus.isConnected() || !bus.interface()) return 0;
-
-    QDBusReply<QStringList> namesReply = bus.interface()->registeredServiceNames();
-    if (!namesReply.isValid()) return 0;
-
+    QStringList names;
+    bool known;
+    {
+        QMutexLocker guard(&mediaNamesMutex);
+        names = mediaNames;
+        known = mediaNamesKnown;
+    }
+    if (!known) {
+        const auto reply = bus.interface()->registeredServiceNames();
+        if (!reply.isValid()) return 0;
+        names = reply.value();
+    }
     QJsonArray arr;
-    const QStringList names = namesReply.value();
     for (const QString &srv : names) {
         if (!srv.startsWith(QLatin1String("org.mpris.MediaPlayer2."))) continue;
 
-        QString status = dbusGetProperty(
-            bus, srv, QStringLiteral("/org/mpris/MediaPlayer2"),
-            QStringLiteral("org.mpris.MediaPlayer2.Player"), QStringLiteral("PlaybackStatus")
-        ).toString();
+        const auto path = QStringLiteral("/org/mpris/MediaPlayer2");
+        const auto playerIface = QStringLiteral("org.mpris.MediaPlayer2.Player");
+        const auto rootIface = QStringLiteral("org.mpris.MediaPlayer2");
+        const auto getAll = [&](const QString &iface) {
+            auto msg = QDBusMessage::createMethodCall(srv, path, QStringLiteral("org.freedesktop.DBus.Properties"),
+                                                       QStringLiteral("GetAll"));
+            msg << iface;
+            const auto reply = bus.call(msg, QDBus::Block, 600);
+            return reply.type() == QDBusMessage::ReplyMessage ? decodeDbusVarMap(reply.arguments().value(0)) : QVariantMap();
+        };
+        const auto property = [&](const QVariantMap &values, const QString &iface, const QString &key) {
+            // Some players expose a property through Get only.
+            const auto it = values.constFind(key);
+            return it != values.cend() ? unwrapDbusVariant(*it) : dbusGetProperty(bus, srv, path, iface, key);
+        };
+        const auto player = getAll(playerIface);
+        const auto status = property(player, playerIface, QStringLiteral("PlaybackStatus")).toString();
         if (status != QLatin1String("Playing") && status != QLatin1String("Paused")) continue;
-
-        QVariant rawMeta = dbusGetProperty(
-            bus, srv, QStringLiteral("/org/mpris/MediaPlayer2"),
-            QStringLiteral("org.mpris.MediaPlayer2.Player"), QStringLiteral("Metadata")
-        );
-        QVariantMap meta = decodeDbusVarMap(rawMeta);
-
-        QString de = dbusGetProperty(
-            bus, srv, QStringLiteral("/org/mpris/MediaPlayer2"),
-            QStringLiteral("org.mpris.MediaPlayer2"), QStringLiteral("DesktopEntry")
-        ).toString();
-        QString ident = dbusGetProperty(
-            bus, srv, QStringLiteral("/org/mpris/MediaPlayer2"),
-            QStringLiteral("org.mpris.MediaPlayer2"), QStringLiteral("Identity")
-        ).toString();
+        const auto meta = decodeDbusVarMap(property(player, playerIface, QStringLiteral("Metadata")));
+        const auto info = getAll(rootIface);
+        const auto de = property(info, rootIface, QStringLiteral("DesktopEntry")).toString();
+        const auto ident = property(info, rootIface, QStringLiteral("Identity")).toString();
 
         QString title = unwrapDbusVariant(meta.value(QStringLiteral("xesam:title"))).toString();
         if (title.isEmpty()) title = QStringLiteral("Medya");
@@ -979,10 +1265,7 @@ size_t qt_mpris_poll_json(bool fetch_pos, char *out_buf, size_t out_cap) {
         qint64 lenUs = unwrapDbusVariant(meta.value(QStringLiteral("mpris:length"))).toLongLong();
         qint64 posUs = 0;
         if (fetch_pos) {
-            posUs = dbusGetProperty(
-                bus, srv, QStringLiteral("/org/mpris/MediaPlayer2"),
-                QStringLiteral("org.mpris.MediaPlayer2.Player"), QStringLiteral("Position")
-            ).toLongLong();
+            posUs = property(player, playerIface, QStringLiteral("Position")).toLongLong();
         }
 
         QJsonObject obj;
@@ -1865,15 +2148,10 @@ void qt_hide_krunner() {
 
 void qt_trim_qml_gc() {
     if (!g_qml_engine) return;
-    auto runGc = []() {
-        if (g_qml_engine) {
-            g_qml_engine->collectGarbage();
-        }
-    };
     if (QThread::currentThread() == g_qml_engine->thread()) {
-        runGc();
+        collectAndTrimQmlCache();
     } else {
-        QMetaObject::invokeMethod(g_qml_engine, runGc, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(g_qml_engine, collectAndTrimQmlCache, Qt::QueuedConnection);
     }
 }
 
@@ -1884,10 +2162,6 @@ int qt_run_daemon_app(
     void *rust_ctx,
     const char *initial_json_ptr,
     size_t initial_json_len,
-    const char *primary_qml_ptr,
-    size_t primary_qml_len,
-    const char *fallback_qml_ptr,
-    size_t fallback_qml_len,
     bool use_layer_shell,
     void (*on_ready_cb)(void *)
 ) {
@@ -1906,9 +2180,16 @@ int qt_run_daemon_app(
     }
 
     QGuiApplication app(argc, argv);
+    // At 1x the island uses small icons. A 512px atlas accommodates them
+    // without reserving a 1024px texture for the full overlay surface.
+    if (app.devicePixelRatio() <= 1.0 && !qEnvironmentVariableIsSet("QSG_ATLAS_WIDTH")
+        && !qEnvironmentVariableIsSet("QSG_ATLAS_HEIGHT")) {
+        qputenv("QSG_ATLAS_WIDTH", "512");
+        qputenv("QSG_ATLAS_HEIGHT", "512");
+    }
     QPixmapCache::setCacheLimit(4096);
     app.setApplicationName(QStringLiteral("dynais"));
-    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "3.0.2"));
+    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "3.1.0"));
     app.setDesktopFileName(QStringLiteral("dev.dynais.Overlay"));
 
     DynaisQtBridge bridge(rust_ctx, use_layer_shell);
@@ -1916,11 +2197,13 @@ int qt_run_daemon_app(
     bridge.applyPatch(0, 0, QByteArray(initial_json_ptr, static_cast<qsizetype>(initial_json_len)));
 
     QQmlApplicationEngine engine;
+    engine.addImageProvider(QStringLiteral("media-cover"), new MediaCoverProvider);
     g_qml_engine = &engine;
     engine.rootContext()->setContextProperty(QStringLiteral("Bridge"), &bridge);
 
-    QByteArray qmlPrimary(primary_qml_ptr, static_cast<qsizetype>(primary_qml_len));
-    engine.loadData(qmlPrimary, QUrl(QStringLiteral("qrc:/main.qml")));
+    const QUrl qmlUrl(use_layer_shell ? QStringLiteral("qrc:/dynais/main.qml")
+                                    : QStringLiteral("qrc:/dynais/fallback.qml"));
+    engine.load(qmlUrl);
 
     if (engine.rootObjects().isEmpty() && use_layer_shell) {
         g_qml_engine = nullptr;
@@ -1954,6 +2237,7 @@ int qt_run_daemon_app(
         SLOT(onKdeBrightnessChanged(int))
     );
 
+    bridge.startMediaWatch();
     if (on_ready_cb) {
         on_ready_cb(rust_ctx);
     }
@@ -1967,3 +2251,4 @@ int qt_run_daemon_app(
 } // extern "C"
 
 #include "moc_bridge_shim.cpp"
+#include "qrc_dynais.cpp"
