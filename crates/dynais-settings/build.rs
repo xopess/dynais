@@ -2,45 +2,52 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn find_moc() -> PathBuf {
-    if let Ok(m) = env::var("QT_MOC") {
+fn find_qt_tool(name: &str, env_key: &str) -> PathBuf {
+    if let Ok(m) = env::var(env_key) {
         let p = PathBuf::from(&m);
         if p.is_file() {
             return p;
         }
     }
+    // Qt's host tools move between bin and libexec depending on the distribution.
+    let find_in = |dir: &str| {
+        [
+            Path::new(dir).join(name),
+            Path::new(dir).join("bin").join(name),
+            Path::new(dir).join("libexec").join(name),
+        ]
+        .into_iter()
+        .find(|tool| tool.is_file())
+    };
     for var in ["libexecdir", "host_bins", "bindir"] {
         if let Ok(out) = Command::new("pkg-config")
-            .args([&format!("--variable={}", var), "Qt6Core"])
+            .args([&format!("--variable={var}"), "Qt6Core"])
             .output()
         {
-            if out.status.success() {
-                let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !dir.is_empty() {
-                    let cand = Path::new(&dir).join("moc");
-                    if cand.is_file() {
-                        return cand;
-                    }
+            let dir = String::from_utf8_lossy(&out.stdout);
+            if out.status.success() && !dir.trim().is_empty() {
+                if let Some(tool) = find_in(dir.trim()) {
+                    return tool;
                 }
             }
         }
     }
-    for cand in [
-        "/usr/lib/qt6/moc",
-        "/usr/lib/qt6/libexec/moc",
-        "/usr/lib64/qt6/libexec/moc",
-        "/usr/libexec/qt6/moc",
-        "/usr/lib/x86_64-linux-gnu/qt6/libexec/moc",
-        "/usr/lib/aarch64-linux-gnu/qt6/libexec/moc",
-        "/usr/bin/moc-qt6",
-        "/usr/bin/moc",
+    for dir in [
+        "/usr/lib/qt6",
+        "/usr/lib64/qt6",
+        "/usr/libexec/qt6",
+        "/usr/lib/x86_64-linux-gnu/qt6",
+        "/usr/lib/aarch64-linux-gnu/qt6",
     ] {
-        let p = PathBuf::from(cand);
-        if p.is_file() {
-            return p;
+        if let Some(tool) = find_in(dir) {
+            return tool;
         }
     }
-    PathBuf::from("moc")
+    let suffixed = Path::new("/usr/bin").join(format!("{name}-qt6"));
+    if suffixed.is_file() {
+        return suffixed;
+    }
+    PathBuf::from(name)
 }
 
 fn pkg_config_flags(pkgs: &[&str]) -> (Vec<String>, Vec<String>) {
@@ -82,7 +89,15 @@ fn main() {
     let (cflags, libs) = pkg_config_flags(&qt_pkgs);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let moc_bin = find_moc();
+    let moc_bin = find_qt_tool("moc", "QT_MOC");
+    let rcc = find_qt_tool("rcc", "QT_RCC");
+    std::fs::copy("qml/settings.qml", out_dir.join("settings.qml")).expect("stage settings.qml");
+    std::fs::write(out_dir.join("settings.qrc"),
+        r#"<RCC><qresource prefix="/dynais-settings"><file>settings.qml</file></qresource></RCC>"#
+    ).expect("write settings resource manifest");
+    assert!(Command::new(rcc).current_dir(&out_dir)
+        .args(["--name", "dynais_settings", "--no-compress", "-o", "qrc_settings.cpp", "settings.qrc"])
+        .status().expect("run Qt6 rcc").success());
     let moc_out = out_dir.join("moc_settings_shim.cpp");
 
     let mut moc_cmd = Command::new(&moc_bin);
