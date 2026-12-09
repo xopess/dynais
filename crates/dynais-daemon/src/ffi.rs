@@ -19,6 +19,8 @@ pub const SIG_AUDIO_DEVICES: u32 = 1 << 15;
 pub const SIG_OPEN_TAB: u32 = 1 << 16;
 pub const SIG_DISPLAY_LIST: u32 = 1 << 17;
 
+pub const SIG_LANGUAGE: u32 = 1 << 18;
+
 pub const SIG_ALL_INIT: u32 = SIG_STATE
     | SIG_CONFIG
     | SIG_MEDIA
@@ -33,7 +35,8 @@ pub const SIG_ALL_INIT: u32 = SIG_STATE
     | SIG_CALENDAR
     | SIG_CC_LAYOUT
     | SIG_AUDIO_DEVICES
-    | SIG_DISPLAY_LIST;
+    | SIG_DISPLAY_LIST
+    | SIG_LANGUAGE;
 
 extern "C" {
     pub fn qt_bridge_push_patch(
@@ -48,10 +51,10 @@ extern "C" {
     pub fn qt_hide_krunner();
     pub fn qt_trim_qml_gc();
     pub fn qt_set_clipboard_text(txt_utf8: *const c_char);
-    pub fn qt_resolve_theme_icon_to_png(
+    pub fn qt_resolve_theme_icon(
         icon_name_utf8: *const c_char,
         out_png_utf8: *const c_char,
-    ) -> bool;
+    ) -> *const c_char;
     pub fn qt_extract_colors_from_image(
         img_path_utf8: *const c_char,
         fallback_utf8: *const c_char,
@@ -60,12 +63,9 @@ extern "C" {
     );
     pub fn qt_run_gamescope_input(name: *const std::ffi::c_char, pid: u32) -> i32;
     pub fn qt_get_window_screen_geom(out_root_w: *mut f64, out_sw: *mut f64, out_sh: *mut f64);
-    pub fn qt_post_synthetic_mouse(
-        local_x: f64,
-        local_y: f64,
-        btn_mask: u32,
-        prev_mask: u32,
-    );
+    pub fn qt_power_profile() -> c_int;
+    pub fn qt_set_brightness(kde: bool, value: c_int) -> bool;
+    pub fn qt_send_mpris_method(service: *const c_char, method: *const c_char);
     pub fn qt_mpris_poll_json(fetch_pos: bool, out_buf: *mut c_char, out_cap: usize) -> usize;
     pub fn qt_mpris_seek(
         service_utf8: *const c_char,
@@ -101,10 +101,6 @@ extern "C" {
         rust_ctx: *mut std::ffi::c_void,
         initial_json_ptr: *const c_char,
         initial_json_len: usize,
-        primary_qml_ptr: *const c_char,
-        primary_qml_len: usize,
-        fallback_qml_ptr: *const c_char,
-        fallback_qml_len: usize,
         use_layer_shell: bool,
         on_ready_cb: extern "C" fn(*mut std::ffi::c_void),
     ) -> c_int;
