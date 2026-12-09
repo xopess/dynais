@@ -5,10 +5,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::{c_char, CString};
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,21 +21,21 @@ use dynais_core::calendar::{
     today_ymd_string, weekday_headers, CalendarEvent,
 };
 use dynais_core::config::{
-    bin_dir, cache_dir, config_dir, home_dir, load_cc_layout, load_config, load_shortcuts_raw,
+    bin_dir, cache_dir, config_dir, load_cc_layout, load_config, load_shortcuts_raw,
     runtime_dir, save_cc_layout, save_config, save_shortcuts_raw, translations_to_json, CcLayout,
     DynaisConfig, Shortcut,
 };
 use dynais_core::desktop::{
-    get_app_context_actions, scan_desktop_apps, which_bin, DesktopApp, CMD_ICON_FALLBACKS,
+    get_app_context_actions, shared_desktop_apps, which_bin, DesktopApp, CMD_ICON_FALLBACKS,
 };
 use dynais_core::fonts::ensure_clock_font_cached;
-use dynais_core::i18n::get_translations;
+use dynais_core::i18n::shared_translations;
 use dynais_core::math::{format_math_value, safe_eval_math};
 use dynais_core::security::{is_safe_public_http_url, sanitize_cache_filename};
 
 use crate::ffi::*;
 use crate::proc_monitor::{
-    primary_x11_pointer, read_sys_metrics, CursorProbe, CursorSample, TaskManagerSampler,
+    read_sys_metrics, CursorProbe, CursorSample, TaskManagerSampler,
 };
 
 pub const TIMER_COLLAPSE: i32 = 1;
@@ -50,10 +52,10 @@ pub const TIMER_IGNORE_VOL: i32 = 8;
 pub const TIMER_IGNORE_BRI: i32 = 9;
 pub const TIMER_IGNORE_POS: i32 = 10;
 pub const TIMER_INIT: i32 = 11;
-pub const TIMER_OTHER_DE_FS: i32 = 12;
 pub const TIMER_MPRIS_QUICK: i32 = 13;
 pub const TIMER_OSD_HIDE: i32 = 14;
 pub const TIMER_X11_OUTSIDE: i32 = 15;
+const TIMER_REAP: i32 = 17;
 pub const TIMER_DISPLAY_REVERT: i32 = 16;
 
 static ICON_CACHE_MAP: OnceLock<Mutex<HashMap<(String, String, String), String>>> = OnceLock::new();
@@ -78,70 +80,12 @@ fn short_hash(s: &str) -> String {
     out
 }
 
-fn find_freedesktop_icon_file(cand: &str) -> Option<PathBuf> {
-    let mut base_dirs = Vec::new();
-    let home = home_dir();
-    base_dirs.push(home.join(".local/share/icons"));
-    base_dirs.push(home.join(".icons"));
-    if let Some(xdg) = env::var_os("XDG_DATA_DIRS") {
-        for d in env::split_paths(&xdg) {
-            base_dirs.push(d.join("icons"));
-            base_dirs.push(d.join("pixmaps"));
-        }
-    }
-    for sys in [
-        "/usr/share/icons",
-        "/usr/local/share/icons",
-        "/var/lib/flatpak/exports/share/icons",
-        "/usr/share/pixmaps",
-    ] {
-        base_dirs.push(PathBuf::from(sys));
-    }
-
-    let subpaths = [
-        "hicolor/128x128/apps",
-        "hicolor/64x64/apps",
-        "hicolor/48x48/apps",
-        "hicolor/256x256/apps",
-        "hicolor/scalable/apps",
-        "breeze-dark/apps/48",
-        "breeze/apps/48",
-        "Adwaita/scalable/apps",
-        "Papirus/64x64/apps",
-        "",
-    ];
-    for dir in &base_dirs {
-        if !dir.is_dir() {
-            continue;
-        }
-        for sub in &subpaths {
-            let folder = if sub.is_empty() {
-                dir.clone()
-            } else {
-                dir.join(sub)
-            };
-            if !folder.is_dir() {
-                continue;
-            }
-            for ext in ["png", "svg", "xpm"] {
-                let p = folder.join(format!("{}.{}", cand, ext));
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    None
-}
-
 pub fn resolve_icon_to_url(icon_name: &str, cmd: &str, name: &str) -> String {
     let map_mtx = ICON_CACHE_MAP.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (icon_name.to_string(), cmd.to_string(), name.to_string());
     if let Ok(guard) = map_mtx.lock() {
         if let Some(cached) = guard.get(&key) {
-            if !cached.is_empty() {
-                return cached.clone();
-            }
+            return cached.clone();
         }
     }
 
@@ -185,25 +129,21 @@ pub fn resolve_icon_to_url(icon_name: &str, cmd: &str, name: &str) -> String {
             CString::new(cand.as_str()),
             CString::new(out_png.to_string_lossy().as_bytes()),
         ) {
-            let ok = unsafe { qt_resolve_theme_icon_to_png(c_cand.as_ptr(), c_out.as_ptr()) };
-            if ok && out_png.is_file() {
-                resolved = format!("file://{}", out_png.display());
+            let path = unsafe { qt_resolve_theme_icon(c_cand.as_ptr(), c_out.as_ptr()) };
+            if !path.is_null() {
+                // The native thread-local result is valid until this thread's next lookup.
+                let path = unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy();
+                resolved = format!("file://{path}");
                 break;
             }
         }
-        if let Some(fs_icon) = find_freedesktop_icon_file(cand) {
-            resolved = format!("file://{}", fs_icon.display());
-            break;
-        }
     }
 
-    if !resolved.is_empty() {
-        if let Ok(mut guard) = map_mtx.lock() {
-            if guard.len() > 512 {
-                guard.clear();
-            }
-            guard.insert(key, resolved.clone());
+    if let Ok(mut guard) = map_mtx.lock() {
+        if guard.len() > 2048 {
+            guard.clear();
         }
+        guard.insert(key, resolved.clone());
     }
     resolved
 }
@@ -284,6 +224,45 @@ fn trim_process_heap() {
     unsafe {
         libc::malloc_trim(0);
     }
+}
+
+// Drain output while the command runs: a Sway tree can exceed the socket buffer.
+fn fullscreen_query_output(program: &Path, args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> {
+    let (mut reader, writer) = UnixStream::pair()?;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    let remaining = || deadline.checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(io::ErrorKind::TimedOut);
+    let result = (|| {
+        let mut output = Vec::new();
+        let mut buf = [0; 16384];
+        loop {
+            reader.set_read_timeout(Some(remaining()?))?;
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => output.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(io::ErrorKind::TimedOut.into()),
+                Err(e) => return Err(e),
+            }
+        }
+        // A helper may close stdout before it exits.
+        while child.try_wait()?.is_none() {
+            thread::sleep(remaining()?.min(Duration::from_millis(2)));
+        }
+        Ok(output)
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
 }
 
 fn cmd_c<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
@@ -604,6 +583,67 @@ pub fn is_unnamed_bt_device(name: &str, mac: &str) -> bool {
     false
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum ControlWrite { Volume, Brightness, Microphone, Toggle }
+
+type WriteJob = (ControlWrite, Box<dyn FnOnce() + Send>);
+
+#[derive(Default)]
+struct ControlWrites {
+    running: bool,
+    jobs: std::collections::VecDeque<WriteJob>,
+}
+
+// A burst owns one worker. Keep discrete mute operations in order and replace
+// adjacent slider writes with the last requested value.
+fn queue_control_write(kind: ControlWrite, write: impl FnOnce() + Send + 'static) {
+    static QUEUE: OnceLock<Mutex<ControlWrites>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(Mutex::default);
+    let mut state = queue.lock().unwrap();
+    if kind != ControlWrite::Toggle && state.jobs.back().is_some_and(|job| job.0 == kind) {
+        state.jobs.pop_back();
+    }
+    state.jobs.push_back((kind, Box::new(write)));
+    if state.running { return; }
+    state.running = true;
+    drop(state);
+    thread::spawn(move || loop {
+        let job = {
+            let mut state = queue.lock().unwrap();
+            match state.jobs.pop_front() {
+                Some(job) => job,
+                None => { state.running = false; return; }
+            }
+        };
+        (job.1)();
+        thread::sleep(Duration::from_millis(30));
+    });
+}
+
+static BACKGROUND_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+trait BackgroundCommand {
+    fn spawn_background(&mut self) -> io::Result<()>;
+}
+
+impl BackgroundCommand for Command {
+    fn spawn_background(&mut self) -> io::Result<()> {
+        let child = self.spawn()?;
+        let mut children = BACKGROUND_CHILDREN.lock().unwrap();
+        children.push(child);
+        if children.len() == 1 { arm_qt_timer(TIMER_REAP, 1000, false); }
+        Ok(())
+    }
+}
+
+fn reap_finished_children(children: &mut Vec<Child>) {
+    children.retain_mut(|child| match child.try_wait() {
+        Ok(None) => true,
+        Ok(Some(_)) => false,
+        Err(e) => e.raw_os_error() != Some(libc::ECHILD),
+    });
+}
+
 fn spawn_isolated_argv(argv: &[String]) {
     if argv.is_empty() {
         return;
@@ -622,7 +662,7 @@ fn spawn_isolated_argv(argv: &[String]) {
                 Ok(())
             });
         }
-        c.spawn().is_ok()
+        c.spawn_background().is_ok()
     };
 
     if let Some(sd_run) = which_bin("systemd-run") {
@@ -788,10 +828,18 @@ pub struct MprisPlayer {
     pub has_de: bool,
 }
 
+struct MediaArtRequest {
+    generation: u64,
+    art_url: String,
+    fallback_icon: String,
+    accent_hex: String,
+}
+
 pub fn query_wifi_status() -> (bool, String, i32) {
     let mut wifi_on = true;
     let mut ssid = String::new();
     let mut signal = 0i32;
+    let mut nm_reported_networks = false;
 
     if let Some(nmcli) = which_bin("nmcli") {
         if let Ok(out) = cmd_c(&nmcli)
@@ -811,6 +859,7 @@ pub fn query_wifi_status() -> (bool, String, i32) {
                 .stderr(Stdio::null())
                 .output()
             {
+                nm_reported_networks = out.status.success();
                 for ln in String::from_utf8_lossy(&out.stdout).lines() {
                     let line = ln.trim();
                     if let Some(rest) = line.strip_prefix("yes:") {
@@ -844,7 +893,7 @@ pub fn query_wifi_status() -> (bool, String, i32) {
         }
     }
 
-    if wifi_on && ssid.is_empty() {
+    if wifi_on && ssid.is_empty() && !nm_reported_networks {
         if let Some(iwgetid) = which_bin("iwgetid") {
             if let Ok(out) = cmd_c(iwgetid).arg("-r").stderr(Stdio::null()).output() {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -977,6 +1026,12 @@ pub fn summarize_bt_connected(devs: &[Value]) -> (i32, String, i32) {
 }
 
 pub fn query_power_profile() -> String {
+    match unsafe { qt_power_profile() } {
+        1 => return "power-saver".into(),
+        2 => return "balanced".into(),
+        3 => return "performance".into(),
+        _ => {}
+    }
     if let Some(pctl) = which_bin("powerprofilesctl") {
         if let Ok(out) = cmd_c(pctl).arg("get").stderr(Stdio::null()).output() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
@@ -1102,12 +1157,12 @@ pub struct DisplayRevertSnapshot {
 
 pub struct DynaisState {
     pub cfg: DynaisConfig,
-    pub tr: BTreeMap<String, String>,
+    pub tr: Arc<BTreeMap<String, String>>,
     pub clock_font_url: String,
     pub clock_font_family: String,
     pub shortcuts_raw: Vec<Shortcut>,
     pub shortcuts_val: Vec<Value>,
-    pub desktop_apps: Vec<DesktopApp>,
+    pub desktop_apps: Arc<[DesktopApp]>,
     pub search_query: String,
     pub search_results: Vec<Value>,
 
@@ -1130,6 +1185,7 @@ pub struct DynaisState {
     fullscreen_cursor_probe: Option<CursorProbe>,
     pub kwin_cursor_active: bool,
     gnome_cursor_active: bool,
+    fullscreen_bridge_epoch: u64,
     pub cursor_peek: bool,
     pub desktop_focused: bool,
     pub search_forced: bool,
@@ -1137,10 +1193,6 @@ pub struct DynaisState {
     pub fs_cursor_x: f64,
     pub fs_cursor_y: f64,
     pub fs_cursor_visible: bool,
-    pub fs_cursor_fast: bool,
-    pub prev_x11_btn_mask: u32,
-    pub last_x11_pos: HashMap<String, (i32, i32)>,
-    pub active_x11_disp: String,
 
     pub all_players: Vec<MprisPlayer>,
     pub primary_player_idx: usize,
@@ -1160,6 +1212,7 @@ pub struct DynaisState {
     pub track_artist: String,
     pub track_art: String,
     pub raw_art_url: String,
+    media_art_generation: u64,
     pub player_icon_url: String,
     pub cover_color1: String,
     pub cover_color2: String,
@@ -1237,17 +1290,18 @@ pub struct DynaisState {
     pub prev_cpu: (u64, u64),
     pub cc_opened_ts: Instant,
     pub prev_outside_btn_mask: u32,
+    outside_probe: Option<CursorProbe>,
 
     pub task_list: Vec<Value>,
     pub task_sort: String,
     pub tm_active: bool,
     pub tm_busy: bool,
+    tm_session: u64,
     pub net_total_text: String,
 
     pub ignoring_vol_watch: bool,
     pub ignoring_bri_watch: bool,
     pub sys_refresh_busy: bool,
-    pub mpris_busy: bool,
     pub poll_tick: u32,
     pub collapse_timer_running: bool,
 }
@@ -1263,7 +1317,7 @@ impl DynaisEngine {
     pub fn new() -> Arc<Self> {
         let _ = fs::create_dir_all(config_dir());
         let cfg = load_config();
-        let tr = get_translations(&cfg.language);
+        let tr = shared_translations(&cfg.language);
         let shortcuts_raw = load_shortcuts_raw();
         let cc_layout = load_cc_layout();
         let (vol_pct, vol_muted) = get_system_volume();
@@ -1299,7 +1353,7 @@ impl DynaisEngine {
             clock_font_family: String::new(),
             shortcuts_raw,
             shortcuts_val: Vec::new(),
-            desktop_apps: Vec::new(),
+            desktop_apps: Arc::from([]),
             search_query: String::new(),
             search_results: Vec::new(),
             mode: init_mode,
@@ -1320,6 +1374,7 @@ impl DynaisEngine {
             fullscreen_cursor_probe: None,
             kwin_cursor_active: false,
             gnome_cursor_active: false,
+            fullscreen_bridge_epoch: 0,
             cursor_peek: false,
             desktop_focused: false,
             search_forced: false,
@@ -1327,10 +1382,7 @@ impl DynaisEngine {
             fs_cursor_x: 0.0,
             fs_cursor_y: 0.0,
             fs_cursor_visible: false,
-            fs_cursor_fast: false,
-            prev_x11_btn_mask: 0,
-            last_x11_pos: HashMap::new(),
-            active_x11_disp: String::new(),
+
             all_players: Vec::new(),
             primary_player_idx: 0,
             primary_task_key: "clock".to_string(),
@@ -1348,6 +1400,7 @@ impl DynaisEngine {
             track_artist: String::new(),
             track_art: String::new(),
             raw_art_url: String::new(),
+            media_art_generation: 0,
             player_icon_url: String::new(),
             cover_color1: accent.clone(),
             cover_color2: "#cba6f7".to_string(),
@@ -1419,15 +1472,16 @@ impl DynaisEngine {
             prev_cpu,
             cc_opened_ts: Instant::now(),
             prev_outside_btn_mask: 0,
+            outside_probe: None,
             task_list: Vec::new(),
             task_sort: "cpu".to_string(),
             tm_active: false,
             tm_busy: false,
-            net_total_text: "0 B/s".to_string(),
+            tm_session: 0,
+            net_total_text: "—".to_string(),
             ignoring_vol_watch: false,
             ignoring_bri_watch: false,
             sys_refresh_busy: false,
-            mpris_busy: false,
             poll_tick: 0,
             collapse_timer_running: false,
         };
@@ -1458,7 +1512,6 @@ impl DynaisEngine {
     }
 
     pub fn on_qt_ready(self: &Arc<Self>) {
-        arm_qt_timer(TIMER_PERIODIC, 1000, false);
         arm_qt_timer(TIMER_INIT, 80, true);
 
         // Setup KWin fullscreen, cursor-peek & optional KRunner suppression watcher if running on KDE Plasma
@@ -1466,7 +1519,7 @@ impl DynaisEngine {
         if kwin_ok {
             self.state.lock().unwrap().kwin_cursor_active = true;
         } else {
-            arm_qt_timer(TIMER_OTHER_DE_FS, 1200, false);
+            self.start_fullscreen_polling();
         }
         self.sync_krunner_takeover();
     }
@@ -1554,14 +1607,14 @@ impl DynaisEngine {
                     ])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .spawn();
+                    .spawn_background();
             }
         } else if de.contains("xfce") {
             let _ = Command::new("pkill")
                 .args(["-x", "xfce4-appfinder"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
+                .spawn_background();
         }
     }
 
@@ -1579,11 +1632,9 @@ impl DynaisEngine {
                 self.sync_global_hotkeys();
                 let eng_apps = Arc::clone(self);
                 thread::spawn(move || {
-                    let apps = scan_desktop_apps();
+                    let apps = shared_desktop_apps();
                     let mut st = eng_apps.state.lock().unwrap();
-                    if st.desktop_apps.is_empty() {
-                        st.desktop_apps = apps;
-                    }
+                    st.desktop_apps = apps;
                 });
                 self.emit_groups(SIG_SHORTCUTS | SIG_CONFIG, 0);
                 trim_process_heap();
@@ -1607,11 +1658,16 @@ impl DynaisEngine {
                     self.on_collapse_timeout();
                 }
             }
+            TIMER_REAP => {
+                let mut children = BACKGROUND_CHILDREN.lock().unwrap();
+                reap_finished_children(&mut children);
+                if children.is_empty() { stop_qt_timer(TIMER_REAP); }
+            }
             TIMER_PERIODIC => {
-                let (mode, tick, tm_active) = {
+                let (mode, tick) = {
                     let mut st = self.state.lock().unwrap();
                     st.poll_tick = (st.poll_tick + 1) % 3600;
-                    (st.mode.clone(), st.poll_tick, st.tm_active)
+                    (st.mode.clone(), st.poll_tick)
                 };
                 if mode == "media_expanded" || mode == "control_center" {
                     self.poll_mpris_async(true);
@@ -1631,9 +1687,6 @@ impl DynaisEngine {
                     };
                     if changed {
                         self.emit_groups(SIG_SYSTEM, 0);
-                    }
-                    if tm_active && tick % 3 == 0 {
-                        self.poll_task_manager_if_active();
                     }
                     if tick % 8 == 0 {
                         self.refresh_system_controls();
@@ -1694,18 +1747,6 @@ impl DynaisEngine {
             TIMER_FS_CURSOR => {
                 self.poll_fs_cursor();
             }
-            TIMER_OTHER_DE_FS => {
-                if self.state.lock().unwrap().gnome_cursor_active {
-                    return;
-                }
-                let eng = Arc::clone(self);
-                thread::spawn(move || {
-                    let (is_fs, class, pid) = eng.detect_other_de_fullscreen();
-                    if !eng.state.lock().unwrap().gnome_cursor_active {
-                        eng.update_fullscreen_window(is_fs, &class, "", pid, None);
-                    }
-                });
-            }
             _ => {}
         }
     }
@@ -1727,11 +1768,29 @@ impl DynaisEngine {
         let d3 = || args.get(3).and_then(|v| v.as_f64()).unwrap_or(60.0);
 
         match method {
+            "releaseCenterCaches" => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if st.mode == "control_center" { return; }
+                    st.outside_probe = None;
+                    st.wifi_networks = Vec::new();
+                    st.audio_outputs = Vec::new();
+                    st.audio_inputs = Vec::new();
+                    if st.display_confirm_sec == 0 { st.display_outputs = Vec::new(); }
+                }
+                self.emit_groups(SIG_WIFI_LIST | SIG_AUDIO_DEVICES | SIG_DISPLAY_LIST, 0);
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                unsafe { libc::malloc_trim(0); }
+            }
             "setFullscreen" => self.set_fullscreen_info(b0(), ""),
             "setFullscreenInfo" => self.set_fullscreen_info(b0(), &s1()),
             "setKWinFullscreenInfo" | "setGnomeFullscreenInfo" => {
                 if method == "setGnomeFullscreenInfo" {
-                    self.state.lock().unwrap().gnome_cursor_active = true;
+                    let mut st = self.state.lock().unwrap();
+                    if !st.gnome_cursor_active {
+                        st.fullscreen_bridge_epoch = st.fullscreen_bridge_epoch.wrapping_add(1);
+                        st.gnome_cursor_active = true;
+                    }
                 }
                 self.update_fullscreen_window(
                     b0(),
@@ -2286,14 +2345,17 @@ impl DynaisEngine {
 
     pub fn reload_config_from_disk(self: &Arc<Self>) {
         let new_cfg = load_config();
-        let new_tr = get_translations(&new_cfg.language);
         let new_sc = load_shortcuts_raw();
-        let mut mask = SIG_CONFIG | SIG_SHORTCUTS | SIG_SYSTEM | SIG_BT_LIST | SIG_CALENDAR | SIG_STATE;
+        let mut mask = SIG_CONFIG | SIG_SHORTCUTS | SIG_SYSTEM | SIG_BT_LIST | SIG_STATE;
         let kwin_needs_reload = {
             let mut st = self.state.lock().unwrap();
             let prev_sup = st.cfg.desktop_type_search && st.cfg.suppress_de_search;
             let next_sup = new_cfg.desktop_type_search && new_cfg.suppress_de_search;
             let was_fs_hidden = st.is_effectively_fs_hidden();
+            if st.cfg.language != new_cfg.language {
+                st.tr = shared_translations(&new_cfg.language);
+                mask |= SIG_LANGUAGE | SIG_CALENDAR;
+            }
             st.cfg = new_cfg;
             let fs_hidden = st.is_effectively_fs_hidden();
             if fs_hidden != was_fs_hidden {
@@ -2303,7 +2365,6 @@ impl DynaisEngine {
                 }
                 st.update_fullscreen_cursor_timer();
             }
-            st.tr = new_tr;
             st.shortcuts_raw = new_sc;
             st.rebuild_shortcuts_val();
             if st.mode == "idle" || st.mode == "hidden" {
@@ -2642,6 +2703,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         {
             let mut st = self.state.lock().unwrap();
             st.collapse_timer_running = false;
+            st.outside_probe = None;
             st.cc_sub_menu.clear();
             st.wifi_password_ssid.clear();
             if st.cc_edit_snapshot.is_some() || st.cc_edit_active {
@@ -2697,9 +2759,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             return;
         }
 
-        if st.desktop_apps.is_empty() {
-            st.desktop_apps = scan_desktop_apps();
-        }
+        st.desktop_apps = shared_desktop_apps();
 
         let mut results: Vec<Value> = Vec::new();
         if let Some(val) = safe_eval_math(&q_clean) {
@@ -2720,7 +2780,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         }
 
         let mut scored: Vec<(i32, &DesktopApp)> = Vec::new();
-        for app in &st.desktop_apps {
+        for app in st.desktop_apps.iter() {
             let n_low = &app.name_low;
             let score = if n_low == &q_low {
                 120
@@ -2732,7 +2792,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 70
             } else if app.cmd_low.contains(&q_low) {
                 55
-            } else if app.keywords.contains(&q_low) || app.generic.to_lowercase().contains(&q_low) {
+            } else if app.keywords.contains(&q_low) || app.generic_low.contains(&q_low) {
                 40
             } else {
                 0
@@ -2748,7 +2808,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 break;
             }
             let icon_url = resolve_icon_to_url(&app.icon, &app.cmd, &app.name);
-            let actions = get_app_context_actions(&app.name, &app.cmd, &app.icon);
+            let actions = &app.actions;
             results.push(json!({
                 "name": app.name,
                 "sub": if app.generic.is_empty() { &app.cmd } else { &app.generic },
@@ -2885,7 +2945,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
 
     // --- Multi-Task Dynamic Island Cycling & Selection ---
     fn cycle_task(self: &Arc<Self>, delta: i32) {
-        let mut art_job: Option<(String, String, String)> = None;
+        let mut art_job: Option<MediaArtRequest> = None;
         let switched = {
             let mut st = self.state.lock().unwrap();
             if !st.has_media || st.all_players.len() <= 1 {
@@ -2948,14 +3008,14 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         if switched {
             let anim_dir = if delta < 0 { 1 } else { -1 };
             self.emit_groups(SIG_MEDIA | SIG_STATE | SIG_TASK_SWITCHED, anim_dir);
-            if let Some((art, icon, accent)) = art_job {
-                self.resolve_art_and_colors_async(art, icon, accent);
+            if let Some(request) = art_job {
+                self.resolve_art_and_colors_async(request);
             }
         }
     }
 
     fn select_task(self: &Arc<Self>, key: &str) {
-        let mut art_job: Option<(String, String, String)> = None;
+        let mut art_job: Option<MediaArtRequest> = None;
         let switched = {
             let mut st = self.state.lock().unwrap();
             if !st.has_media || st.all_players.len() <= 1 {
@@ -3001,8 +3061,8 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         };
         if switched {
             self.emit_groups(SIG_MEDIA | SIG_STATE | SIG_TASK_SWITCHED, 1);
-            if let Some((art, icon, accent)) = art_job {
-                self.resolve_art_and_colors_async(art, icon, accent);
+            if let Some(request) = art_job {
+                self.resolve_art_and_colors_async(request);
             }
         }
     }
@@ -3067,32 +3127,42 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         pid: u32,
         in_zone: Option<bool>,
     ) {
+        self.apply_fullscreen_window(self.state.lock().unwrap(), is_fs, win_class, window, pid, in_zone);
+    }
+
+    fn apply_fullscreen_window(
+        &self,
+        mut st: std::sync::MutexGuard<'_, DynaisState>,
+        is_fs: bool,
+        win_class: &str,
+        window: &str,
+        pid: u32,
+        in_zone: Option<bool>,
+    ) {
         let is_browser = is_fs && is_browser_window_class(win_class);
         let gamescope_pid =
             (is_fs && win_class.to_ascii_lowercase().contains("gamescope")).then_some(pid);
-        let (changed, collapse) = {
-            let mut st = self.state.lock().unwrap();
-            let changed = st.fullscreen_active != is_fs
-                || st.fullscreen_is_browser != is_browser
-                || st.fullscreen_window != window
-                || st.gamescope_pid != gamescope_pid;
-            if changed {
-                st.fullscreen_active = is_fs;
-                st.fullscreen_is_browser = is_browser;
-                st.fullscreen_window = window.to_string();
-                st.gamescope_pid = gamescope_pid;
-                st.gamescope_cursor_grabbed = false;
-                st.gamescope_input_target = None;
-                st.gamescope_pointer_captured = false;
-                st.fullscreen_cursor_probe = None;
-                st.cursor_zone_since = None;
-                st.cursor_peek = false;
-                // In Gamescope, wait for positive confirmation before accepting pointer input.
-                st.fs_cursor_visible = gamescope_pid.is_none();
-                st.update_fullscreen_cursor_timer();
-            }
-            (changed, changed && st.is_effectively_fs_hidden() && st.mode == "control_center")
-        };
+        let changed = st.fullscreen_active != is_fs
+            || st.fullscreen_is_browser != is_browser
+            || st.fullscreen_window != window
+            || st.gamescope_pid != gamescope_pid;
+        if changed {
+            st.fullscreen_active = is_fs;
+            st.fullscreen_is_browser = is_browser;
+            st.fullscreen_window = window.to_string();
+            st.gamescope_pid = gamescope_pid;
+            st.gamescope_cursor_grabbed = false;
+            st.gamescope_input_target = None;
+            st.gamescope_pointer_captured = false;
+            st.fullscreen_cursor_probe = None;
+            st.cursor_zone_since = None;
+            st.cursor_peek = false;
+            // In Gamescope, wait for positive confirmation before accepting pointer input.
+            st.fs_cursor_visible = gamescope_pid.is_none();
+            st.update_fullscreen_cursor_timer();
+        }
+        let collapse = changed && st.is_effectively_fs_hidden() && st.mode == "control_center";
+        drop(st);
         if let Some(in_zone) = in_zone {
             self.set_cursor_peek(in_zone);
         }
@@ -3131,17 +3201,9 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 st.update_fullscreen_cursor_timer();
                 return;
             }
-            let sample = if let Some(probe) = &mut st.fullscreen_cursor_probe {
-                let sample = probe.poll();
-                if sample.is_some() {
-                    st.fullscreen_cursor_probe = None;
-                }
-                sample
-            } else {
-                st.fullscreen_cursor_probe =
-                    CursorProbe::start(st.gamescope_pid, !st.compositor_cursor_active());
-                st.fullscreen_cursor_probe.is_none().then(CursorSample::default)
-            };
+            let pid = st.gamescope_pid;
+            let position = !st.compositor_cursor_active();
+            let sample = CursorProbe::sample(&mut st.fullscreen_cursor_probe, pid, position, false);
             sample.map(|sample| {
                 let mut window_width = 0.0;
                 let mut screen_width = 0.0;
@@ -3167,15 +3229,48 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         }
     }
 
-    fn detect_other_de_fullscreen(&self) -> (bool, String, u32) {
+    fn start_fullscreen_polling(self: &Arc<Self>) {
+        let engine = Arc::downgrade(self);
+        thread::spawn(move || {
+            let interval = Duration::from_millis(1200);
+            let mut delay = interval;
+            loop {
+                thread::sleep(delay);
+                let Some(engine) = engine.upgrade() else { return };
+                let started = Instant::now();
+                let epoch = {
+                    let st = engine.state.lock().unwrap();
+                    if st.compositor_cursor_active() {
+                        delay = interval;
+                        continue;
+                    }
+                    st.fullscreen_bridge_epoch
+                };
+                if let Some((fs, class, pid)) = engine.detect_other_de_fullscreen() {
+                    let st = engine.state.lock().unwrap();
+                    if !st.compositor_cursor_active() && st.fullscreen_bridge_epoch == epoch {
+                        engine.apply_fullscreen_window(st, fs, &class, "", pid, None);
+                    }
+                }
+                delay = interval.checked_sub(started.elapsed()).unwrap_or(interval);
+            }
+        });
+    }
+
+    fn detect_other_de_fullscreen(&self) -> Option<(bool, String, u32)> {
+        let mut timed_out = false;
+        let mut query_output = |program: &Path, args: &[&str]| {
+            let result = fullscreen_query_output(program, args, Duration::from_secs(3));
+            if let Err(err) = &result {
+                timed_out |= err.kind() == io::ErrorKind::TimedOut;
+            }
+            result
+        };
         if self.current_desktop.contains("hyprland") || env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
             if let Some(hyprctl) = which_bin("hyprctl") {
-                if let Ok(out) = Command::new(hyprctl)
-                    .args(["activewindow", "-j"])
-                    .stderr(Stdio::null())
-                    .output()
+                if let Ok(out) = query_output(&hyprctl, &["activewindow", "-j"])
                 {
-                    if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&out) {
                         let fs = v.get("fullscreen").and_then(|x| x.as_i64()).unwrap_or(0) != 0
                             || v.get("fullscreen").and_then(|x| x.as_bool()).unwrap_or(false);
                         let cls = format!(
@@ -3184,18 +3279,15 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                             v.get("initialClass").and_then(|x| x.as_str()).unwrap_or("")
                         );
                         let pid = v.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
-                        return (fs, cls, pid);
+                        return Some((fs, cls, pid));
                     }
                 }
             }
         } else if self.current_desktop.contains("sway") || env::var_os("SWAYSOCK").is_some() {
             if let Some(swaymsg) = which_bin("swaymsg") {
-                if let Ok(out) = Command::new(swaymsg)
-                    .args(["-t", "get_tree"])
-                    .stderr(Stdio::null())
-                    .output()
+                if let Ok(out) = query_output(&swaymsg, &["-t", "get_tree"])
                 {
-                    if let Ok(root) = serde_json::from_slice::<Value>(&out.stdout) {
+                    if let Ok(root) = serde_json::from_slice::<Value>(&out) {
                         fn find_focused(node: &Value, parent_fullscreen: bool) -> Option<(bool, String, u32)> {
                             let fs = parent_fullscreen || node.get("fullscreen_mode").and_then(Value::as_i64).unwrap_or(0) != 0;
                             if node.get("focused").and_then(Value::as_bool).unwrap_or(false) {
@@ -3220,7 +3312,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                             None
                         }
                         if let Some(window) = find_focused(&root, false) {
-                            return window;
+                            return Some(window);
                         }
                     }
                 }
@@ -3228,46 +3320,46 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         }
         if env::var_os("NIRI_SOCKET").is_some() {
             if let Some(niri) = which_bin("niri") {
-                let query = |command: &str| {
-                    let out = Command::new(&niri).args(["msg", "--json", command]).output().ok()?;
-                    serde_json::from_slice::<Value>(&out.stdout).ok()
+                let mut query = |command: &str| -> io::Result<Value> {
+                    let out = query_output(&niri, &["msg", "--json", command])?;
+                    Ok(serde_json::from_slice(&out)?)
                 };
-                if let Some(window) = query("focused-window") {
+                if let Ok(window) = query("focused-window") {
                     let class = window.get("app_id").and_then(Value::as_str).unwrap_or("");
                     let pid = window.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    // Niri exposes the fullscreen tile extent through IPC.
-                    let fullscreen = class.to_ascii_lowercase().contains("gamescope")
-                        && window.pointer("/layout/tile_size").and_then(Value::as_array).is_some_and(|tile| {
-                            let output = query("focused-output").unwrap_or_default();
-                            [("/logical/width", 0), ("/logical/height", 1)].iter().all(|(dimension, index)| {
-                                output.pointer(dimension).and_then(Value::as_f64).zip(tile.get(*index).and_then(Value::as_f64))
-                                    .is_some_and(|(size, tile)| size > 0.0 && (size - tile).abs() <= 2.0)
-                            })
-                        });
-                    return (fullscreen, class.to_string(), pid);
+                    // Niri exposes the Gamescope tile extent through IPC.
+                    let tile = window.pointer("/layout/tile_size").and_then(Value::as_array);
+                    let fullscreen = if let Some(tile) = tile.filter(|_| class.to_ascii_lowercase().contains("gamescope")) {
+                        let output = match query("focused-output") {
+                            Ok(value) => value,
+                            Err(e) if e.kind() == io::ErrorKind::TimedOut => return None,
+                            Err(_) => Value::Null,
+                        };
+                        [("/logical/width", 0), ("/logical/height", 1)].iter().all(|(dimension, index)| {
+                            output.pointer(dimension).and_then(Value::as_f64).zip(tile.get(*index).and_then(Value::as_f64))
+                                .is_some_and(|(size, tile)| size > 0.0 && (size - tile).abs() <= 2.0)
+                        })
+                    } else {
+                        false
+                    };
+                    return Some((fullscreen, class.to_string(), pid));
                 }
             }
         }
         if env::var_os("DISPLAY").is_some() {
             if let Some(xprop) = which_bin("xprop") {
-                if let Ok(r_out) = Command::new(&xprop)
-                    .args(["-root", "_NET_ACTIVE_WINDOW"])
-                    .stderr(Stdio::null())
-                    .output()
+                if let Ok(r_out) = query_output(&xprop, &["-root", "_NET_ACTIVE_WINDOW"])
                 {
-                    let s = String::from_utf8_lossy(&r_out.stdout);
+                    let s = String::from_utf8_lossy(&r_out);
                     if let Some(hex_idx) = s.find("0x") {
                         let wid: String = s[hex_idx..]
                             .chars()
                             .take_while(|c| c.is_ascii_hexdigit() || *c == 'x')
                             .collect();
                         if !wid.is_empty() && wid != "0x0" {
-                            if let Ok(w_out) = Command::new(&xprop)
-                                .args(["-id", &wid, "_NET_WM_STATE", "WM_CLASS", "_NET_WM_PID"])
-                                .stderr(Stdio::null())
-                                .output()
+                            if let Ok(w_out) = query_output(&xprop, &["-id", &wid, "_NET_WM_STATE", "WM_CLASS", "_NET_WM_PID"])
                             {
-                                let out_s = String::from_utf8_lossy(&w_out.stdout);
+                                let out_s = String::from_utf8_lossy(&w_out);
                                 let fs = out_s.contains("_NET_WM_STATE_FULLSCREEN");
                                 let mut class = "";
                                 let mut pid = 0;
@@ -3278,25 +3370,18 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                                         pid = line.split_once('=').and_then(|(_, value)| value.trim().parse().ok()).unwrap_or(0);
                                     }
                                 }
-                                return (fs, class.to_string(), pid);
+                                return Some((fs, class.to_string(), pid));
                             }
                         }
                     }
                 }
             }
         }
-        (false, String::new(), 0)
+        (!timed_out).then(|| (false, String::new(), 0))
     }
 
     // --- MPRIS Media Polling & Controls ---
     pub fn poll_mpris_async(self: &Arc<Self>, fetch_pos: bool) {
-        {
-            let mut st = self.state.lock().unwrap();
-            if st.mpris_busy {
-                return;
-            }
-            st.mpris_busy = true;
-        }
         let sender = {
             let mut guard = self.mpris_tx.lock().unwrap();
             if let Some(tx) = guard.as_ref() {
@@ -3308,16 +3393,13 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                     let mut reusable_buf = vec![0u8; 65536];
                     while let Ok(fp) = rx.recv() {
                         eng.poll_mpris_inner(fp, &mut reusable_buf);
-                        eng.state.lock().unwrap().mpris_busy = false;
                     }
                 });
                 *guard = Some(tx.clone());
                 tx
             }
         };
-        if sender.try_send(fetch_pos).is_err() {
-            self.state.lock().unwrap().mpris_busy = false;
-        }
+        let _ = sender.try_send(fetch_pos);
     }
 
     fn poll_mpris_inner(self: &Arc<Self>, fetch_pos: bool, buf: &mut [u8]) {
@@ -3410,7 +3492,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
 
         let game_cursor_hidden = self.is_fullscreen_cursor_hidden();
         let mut mask = 0u32;
-        let mut art_job: Option<(String, String, String)> = None;
+        let mut art_job: Option<MediaArtRequest> = None;
         {
             let mut st = self.state.lock().unwrap();
             if !active_list.is_empty() {
@@ -3481,14 +3563,20 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         if mask != 0 {
             self.emit_groups(mask, 0);
         }
-        if let Some((art, icon, accent)) = art_job {
-            self.resolve_art_and_colors_async(art, icon, accent);
+        if let Some(request) = art_job {
+            self.resolve_art_and_colors_async(request);
         }
     }
 
-    fn resolve_art_and_colors_async(self: &Arc<Self>, art_url: String, fallback_icon: String, accent_hex: String) {
+    fn resolve_art_and_colors_async(self: &Arc<Self>, request: MediaArtRequest) {
         let eng = Arc::clone(self);
         thread::spawn(move || {
+            let MediaArtRequest {
+                generation,
+                art_url,
+                fallback_icon,
+                accent_hex,
+            } = request;
             let dir = art_cache_dir();
             let _ = fs::create_dir_all(&dir);
             let mut local_url = String::new();
@@ -3539,6 +3627,9 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             let (c1, c2) = extract_colors_cached(color_src, &accent_hex);
             {
                 let mut st = eng.state.lock().unwrap();
+                if !st.has_media || st.media_art_generation != generation {
+                    return;
+                }
                 st.track_art = local_url;
                 st.cover_color1 = c1;
                 st.cover_color2 = c2;
@@ -3558,33 +3649,8 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         if srv.is_empty() {
             return;
         }
-        if let Some(gdbus) = which_bin("gdbus") {
-            let _ = Command::new(gdbus)
-                .args([
-                    "call",
-                    "--session",
-                    "--dest",
-                    &srv,
-                    "--object-path",
-                    "/org/mpris/MediaPlayer2",
-                    "--method",
-                    &format!("org.mpris.MediaPlayer2.Player.{}", method),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        } else if let Some(dbus_send) = which_bin("dbus-send") {
-            let _ = Command::new(dbus_send)
-                .args([
-                    "--session",
-                    &format!("--dest={}", srv),
-                    "--type=method_call",
-                    "/org/mpris/MediaPlayer2",
-                    &format!("org.mpris.MediaPlayer2.Player.{}", method),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+        if let (Ok(srv), Ok(method)) = (CString::new(srv), CString::new(method)) {
+            unsafe { qt_send_mpris_method(srv.as_ptr(), method.as_ptr()); }
         }
         arm_qt_timer(TIMER_MPRIS_QUICK, 240, true);
     }
@@ -3781,9 +3847,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         }
         let target_cmd = {
             let mut st = self.state.lock().unwrap();
-            if st.desktop_apps.is_empty() {
-                st.desktop_apps = scan_desktop_apps();
-            }
+            st.desktop_apps = shared_desktop_apps();
             let de_low = desktop_entry
                 .trim()
                 .to_lowercase()
@@ -3812,19 +3876,19 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                             .args(["-c", &script])
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
-                            .spawn();
+                            .spawn_background();
                     } else if let Some(wmctrl) = which_bin("wmctrl") {
                         let _ = Command::new(wmctrl)
                             .args(["-x", "-a", &safe_hint])
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
-                            .spawn();
+                            .spawn_background();
                     }
                 }
             }
 
             let mut found_cmd = String::new();
-            for app in &st.desktop_apps {
+            for app in st.desktop_apps.iter() {
                 let aid = app.id.to_lowercase().trim_end_matches(".desktop").to_string();
                 let acmd_bin = app
                     .cmd_low
@@ -4022,7 +4086,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                     st.wifi_ssid.clear();
                     st.wifi_signal_pct = 0;
                 }
-                st.wifi_networks = nets;
+                st.wifi_networks = if st.mode == "control_center" { nets } else { Vec::new() };
             }
             eng.emit_groups(SIG_WIFI_LIST | SIG_SYSTEM | SIG_STATE, 0);
         });
@@ -4308,14 +4372,14 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                     .arg("lock-session")
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .spawn();
+                    .spawn_background();
             }
             "suspend" => {
                 let _ = Command::new("systemctl")
                     .arg("suspend")
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .spawn();
+                    .spawn_background();
             }
             "logout" => {
                 let de = &self.current_desktop;
@@ -4333,43 +4397,43 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                         ])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .spawn();
+                        .spawn_background();
                 } else if de.contains("gnome") {
                     let _ = Command::new("gnome-session-quit")
                         .args(["--logout", "--no-prompt"])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .spawn();
+                        .spawn_background();
                 } else if de.contains("hyprland") || which_bin("hyprctl").is_some() {
                     let _ = Command::new("hyprctl")
                         .args(["dispatch", "exit"])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .spawn();
+                        .spawn_background();
                 } else if de.contains("sway") || which_bin("swaymsg").is_some() {
                     let _ = Command::new("swaymsg")
                         .arg("exit")
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .spawn();
+                        .spawn_background();
                 } else if de.contains("niri") || which_bin("niri").is_some() {
                     let _ = Command::new("niri")
                         .args(["msg", "action", "quit", "--skip-confirmation"])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .spawn();
+                        .spawn_background();
                 } else if de.contains("xfce") {
                     let _ = Command::new("xfce4-session-logout")
                         .arg("--logout")
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .spawn();
+                        .spawn_background();
                 } else if let Ok(user) = env::var("USER") {
                     let _ = Command::new("loginctl")
                         .args(["terminate-user", &user])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .spawn();
+                        .spawn_background();
                 }
             }
             "reboot" => {
@@ -4377,14 +4441,14 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                     .arg("reboot")
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .spawn();
+                    .spawn_background();
             }
             "poweroff" => {
                 let _ = Command::new("systemctl")
                     .arg("poweroff")
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .spawn();
+                    .spawn_background();
             }
             _ => {}
         }
@@ -4400,25 +4464,27 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         self.emit_groups(SIG_SYSTEM, 0);
         arm_qt_timer(TIMER_IGNORE_VOL, 400, true);
 
-        if let Some(wpctl) = which_bin("wpctl") {
-            let _ = Command::new(wpctl)
-                .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{}%", p)])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        } else if let Some(pactl) = which_bin("pactl") {
-            let _ = Command::new(pactl)
-                .args(["set-sink-volume", "@DEFAULT_SINK@", &format!("{}%", p)])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        } else if let Some(amixer) = which_bin("amixer") {
-            let _ = Command::new(amixer)
-                .args(["set", "Master", &format!("{}%", p)])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
+        queue_control_write(ControlWrite::Volume, move || {
+            if let Some(wpctl) = which_bin("wpctl") {
+                let _ = Command::new(wpctl)
+                    .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{}%", p)])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            } else if let Some(pactl) = which_bin("pactl") {
+                let _ = Command::new(pactl)
+                    .args(["set-sink-volume", "@DEFAULT_SINK@", &format!("{}%", p)])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            } else if let Some(amixer) = which_bin("amixer") {
+                let _ = Command::new(amixer)
+                    .args(["set", "Master", &format!("{}%", p)])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        });
     }
 
     fn toggle_mute(&self) {
@@ -4430,25 +4496,27 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         self.emit_groups(SIG_SYSTEM, 0);
         arm_qt_timer(TIMER_IGNORE_VOL, 400, true);
 
-        if let Some(wpctl) = which_bin("wpctl") {
-            let _ = Command::new(wpctl)
-                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        } else if let Some(pactl) = which_bin("pactl") {
-            let _ = Command::new(pactl)
-                .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        } else if let Some(amixer) = which_bin("amixer") {
-            let _ = Command::new(amixer)
-                .args(["set", "Master", "toggle"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
+        queue_control_write(ControlWrite::Toggle, move || {
+            if let Some(wpctl) = which_bin("wpctl") {
+                let _ = Command::new(wpctl)
+                    .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            } else if let Some(pactl) = which_bin("pactl") {
+                let _ = Command::new(pactl)
+                    .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            } else if let Some(amixer) = which_bin("amixer") {
+                let _ = Command::new(amixer)
+                    .args(["set", "Master", "toggle"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        });
     }
 
     fn set_system_brightness(&self, pct: i32) {
@@ -4462,64 +4530,31 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         self.emit_groups(SIG_SYSTEM, 0);
         arm_qt_timer(TIMER_IGNORE_BRI, 400, true);
 
-        if self.current_desktop.contains("kde") || self.current_desktop.contains("plasma") {
-            if let Some(gdbus) = which_bin("gdbus") {
-                let _ = Command::new(gdbus)
-                    .args([
-                        "call",
-                        "--session",
-                        "--dest",
-                        "org.kde.Solid.PowerManagement",
-                        "--object-path",
-                        "/org/kde/Solid/PowerManagement/Actions/BrightnessControl",
-                        "--method",
-                        "org.kde.Solid.PowerManagement.Actions.BrightnessControl.setBrightnessSilent",
-                        &raw_val.to_string(),
-                    ])
+        let desktop = self.current_desktop.clone();
+        queue_control_write(ControlWrite::Brightness, move || {
+            if desktop.contains("kde") || desktop.contains("plasma") {
+                if unsafe { qt_set_brightness(true, raw_val) } { return; }
+            }
+            if desktop.contains("gnome")
+                || desktop.contains("ubuntu")
+                || desktop.contains("budgie")
+            {
+                if unsafe { qt_set_brightness(false, p) } { return; }
+            }
+            if let Some(bctl) = which_bin("brightnessctl") {
+                let _ = Command::new(bctl)
+                    .args(["set", &format!("{}%", p)])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .spawn();
-                return;
-            }
-        }
-        if self.current_desktop.contains("gnome")
-            || self.current_desktop.contains("ubuntu")
-            || self.current_desktop.contains("budgie")
-        {
-            if let Some(gdbus) = which_bin("gdbus") {
-                let _ = Command::new(gdbus)
-                    .args([
-                        "call",
-                        "--session",
-                        "--dest",
-                        "org.gnome.SettingsDaemon.Power",
-                        "--object-path",
-                        "/org/gnome/SettingsDaemon/Power",
-                        "--method",
-                        "org.freedesktop.DBus.Properties.Set",
-                        "org.gnome.SettingsDaemon.Power.Screen",
-                        "Brightness",
-                        &format!("<int32 {}>", p),
-                    ])
+                    .status();
+            } else if let Some(light) = which_bin("light") {
+                let _ = Command::new(light)
+                    .args(["-S", &p.to_string()])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .spawn();
-                return;
+                    .status();
             }
-        }
-        if let Some(bctl) = which_bin("brightnessctl") {
-            let _ = Command::new(bctl)
-                .args(["set", &format!("{}%", p)])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        } else if let Some(light) = which_bin("light") {
-            let _ = Command::new(light)
-                .args(["-S", &p.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
+        });
     }
 
     pub fn show_vol_osd(&self, pct: i32, muted: bool, force_even_if_ignoring: bool) {
@@ -4529,6 +4564,12 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         let mut mask = SIG_SYSTEM;
         {
             let mut st = self.state.lock().unwrap();
+            if env::var_os("DYNAIS_DEBUG_OSD").is_some() {
+                eprintln!(
+                    "[osd-vol] pct={} muted={} ignoring={} game_hidden={} mode={} show_osd={} fs_active={}",
+                    pct, muted, st.ignoring_vol_watch, game_cursor_hidden, st.mode, st.cfg.show_osd, st.fullscreen_active
+                );
+            }
             st.vol_pct = pct;
             st.vol_muted = muted;
             if (!st.ignoring_vol_watch || force_even_if_ignoring)
@@ -4585,6 +4626,12 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 raw_or_pct
             }
             .clamp(0, 100);
+            if env::var_os("DYNAIS_DEBUG_OSD").is_some() {
+                eprintln!(
+                    "[osd-bri] raw={} pct={} ignoring={} game_hidden={} mode={} show_osd={} fs_active={}",
+                    raw_or_pct, pct, st.ignoring_bri_watch, game_cursor_hidden, st.mode, st.cfg.show_osd, st.fullscreen_active
+                );
+            }
             st.bri_pct = pct;
             if !st.ignoring_bri_watch && !game_cursor_hidden && st.mode != "control_center" && st.cfg.show_osd {
                 st.slider_icon = "brightness".to_string();
@@ -4813,13 +4860,13 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 .args(["radio", "wifi", if on { "on" } else { "off" }])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
+                .spawn_background();
         } else if let Some(rfkill) = which_bin("rfkill") {
             let _ = Command::new(rfkill)
                 .args([if on { "unblock" } else { "block" }, "wifi"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
+                .spawn_background();
         }
         if on {
             let eng = Arc::clone(self);
@@ -4851,13 +4898,13 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 .args([if on { "unblock" } else { "block" }, "bluetooth"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
+                .spawn_background();
         } else if let Some(btctl) = which_bin("bluetoothctl") {
             let _ = Command::new(btctl)
                 .args(["power", if on { "on" } else { "off" }])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
+                .spawn_background();
         }
         if on {
             let eng = Arc::clone(self);
@@ -4884,7 +4931,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 .arg(if dark { "BreezeDark" } else { "BreezeLight" })
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
+                .spawn_background();
         } else if let Some(gs) = which_bin("gsettings") {
             let _ = Command::new(gs)
                 .args([
@@ -4895,7 +4942,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
+                .spawn_background();
         }
     }
 
@@ -4975,7 +5022,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                         .args(["-t", "4000", "-T", "4001"])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .spawn();
+                        .spawn_background();
                 } else {
                     let _ = Command::new("pkill").args(["-x", "wlsunset"]).status();
                 }
@@ -4997,7 +5044,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                         .args(["-t", "4000"])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .spawn();
+                        .spawn_background();
                 } else {
                     let _ = Command::new("pkill").args(["-x", "hyprsunset"]).status();
                 }
@@ -5110,8 +5157,8 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             let (vol_pct, vol_muted) = get_system_volume();
             {
                 let mut st = eng.state.lock().unwrap();
-                st.audio_outputs = outputs;
-                st.audio_inputs = inputs;
+                st.audio_outputs = if st.mode == "control_center" { outputs } else { Vec::new() };
+                st.audio_inputs = if st.mode == "control_center" { inputs } else { Vec::new() };
                 st.mic_pct = mic_pct;
                 st.mic_muted = mic_muted;
                 st.vol_pct = vol_pct;
@@ -5206,7 +5253,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             }
         }
         self.emit_groups(SIG_AUDIO_DEVICES, 0);
-        thread::spawn(move || {
+        queue_control_write(ControlWrite::Microphone, move || {
             if let Some(wpctl) = which_bin("wpctl") {
                 let _ = cmd_c(&wpctl)
                     .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"])
@@ -5232,7 +5279,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             st.mic_muted
         };
         self.emit_groups(SIG_AUDIO_DEVICES, 0);
-        thread::spawn(move || {
+        queue_control_write(ControlWrite::Toggle, move || {
             if let Some(wpctl) = which_bin("wpctl") {
                 let _ = cmd_c(&wpctl)
                     .args([
@@ -5291,19 +5338,18 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
 
             let (wifi_on, wifi_ssid, wifi_sig) = query_wifi_status();
 
-            let mut bt_on = true;
-            if let Some(rfkill) = which_bin("rfkill") {
-                if let Ok(out) = cmd_c(rfkill)
-                    .args(["list", "bluetooth"])
-                    .stderr(Stdio::null())
-                    .output()
-                {
-                    let s = String::from_utf8_lossy(&out.stdout);
-                    if s.contains("Soft blocked:") {
-                        bt_on = s.contains("Soft blocked: no");
+            let bt_on = fs::read_dir("/sys/class/rfkill").ok().and_then(|entries| {
+                let mut enabled = None;
+                for entry in entries.flatten() {
+                    let dir = entry.path();
+                    if fs::read_to_string(dir.join("type")).unwrap_or_default().trim() == "bluetooth" {
+                        if let Ok(soft) = fs::read_to_string(dir.join("soft")) {
+                            enabled = Some(enabled.unwrap_or(false) || soft.trim() == "0");
+                        }
                     }
                 }
-            }
+                enabled
+            }).unwrap_or(true);
             let (bt_cnt, bt_name, bt_bat) = if bt_on {
                 let devs = Self::collect_bluez_devices();
                 summarize_bt_connected(&devs)
@@ -5472,7 +5518,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             let outs = crate::display::collect_displays_json();
             {
                 let mut st = eng.state.lock().unwrap();
-                st.display_outputs = outs;
+                st.display_outputs = if st.mode == "control_center" || st.display_confirm_sec > 0 { outs } else { Vec::new() };
                 st.display_scanning = false;
             }
             eng.emit_groups(SIG_DISPLAY_LIST, 0);
@@ -5623,9 +5669,12 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         };
         if !active {
             stop_qt_timer(TIMER_X11_OUTSIDE);
+            self.state.lock().unwrap().outside_probe = None;
             return;
         }
-        let Some(pointer) = primary_x11_pointer() else {
+        let pointer = CursorProbe::sample(&mut self.state.lock().unwrap().outside_probe, None, true, true)
+            .and_then(|sample| sample.position);
+        let Some(pointer) = pointer else {
             return;
         };
         let (rx, ry, sw, mask) = (pointer.x, pointer.y, pointer.width, pointer.buttons);
@@ -5658,6 +5707,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 return;
             }
             st.tm_active = active;
+            st.tm_session = st.tm_session.wrapping_add(1);
             if active {
                 arm_qt_timer(TIMER_TM_DEBOUNCE, 40, true);
                 arm_qt_timer(TIMER_TM_WARMUP, 480, true);
@@ -5667,14 +5717,19 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 stop_qt_timer(TIMER_TM_DEBOUNCE);
                 stop_qt_timer(TIMER_TM_WARMUP);
                 stop_qt_timer(TIMER_TM_LIVE);
-                if !st.task_list.is_empty() {
-                    st.task_list.clear();
-                    true
-                } else {
-                    false
-                }
+                let changed = !st.task_list.is_empty() || st.net_total_text != "—";
+                st.task_list = Vec::new();
+                st.net_total_text = "—".into();
+                changed
             }
         };
+        if !active {
+            // A running sampler owns the mutex until its snapshot is complete.
+            // Release it on that worker or here, without waiting on the GUI.
+            if let Ok(mut sampler) = self.tm_sampler.try_lock() {
+                *sampler = TaskManagerSampler::default();
+            }
+        }
         if should_clear {
             self.emit_groups(SIG_TASK_LIST, 0);
         }
@@ -5691,33 +5746,59 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
     }
 
     fn poll_task_manager_async(self: &Arc<Self>) {
-        let (sort_key, prev_net) = {
+        let (sort_key, session) = {
             let mut st = self.state.lock().unwrap();
-            if st.tm_busy {
+            if st.tm_busy || !st.tm_active || st.mode != "control_center" {
                 return;
             }
             st.tm_busy = true;
-            (st.task_sort.clone(), st.net_total_text.clone())
+            (st.task_sort.clone(), st.tm_session)
         };
         let eng = Arc::clone(self);
         thread::spawn(move || {
-            let (mut rows, net_str) = eng.tm_sampler.lock().unwrap().sample(&sort_key, &prev_net);
+            let (mut rows, net_str) = {
+                let mut sampler = eng.tm_sampler.lock().unwrap();
+                let current = || {
+                    let st = eng.state.lock().unwrap();
+                    st.tm_active && st.tm_session == session
+                };
+                if current() {
+                    sampler.begin_session(session);
+                    let result = sampler.sample(&sort_key);
+                    if !current() { *sampler = TaskManagerSampler::default(); }
+                    result
+                } else {
+                    *sampler = TaskManagerSampler::default();
+                    (Vec::new(), String::new())
+                }
+            };
             for r in &mut rows {
-                let ak = r.get("app_key").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let cmd = r.get("cmd").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let nm = r.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let ic = resolve_icon_to_url(&ak, &cmd, &nm);
+                let ak = r.get("app_key").and_then(|v| v.as_str()).unwrap_or("");
+                let cmd = r.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+                let nm = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let ic = resolve_icon_to_url(ak, cmd, nm);
                 if let Some(obj) = r.as_object_mut() {
                     obj.insert("iconUrl".to_string(), Value::String(ic));
                 }
             }
-            {
+            let changed = {
                 let mut st = eng.state.lock().unwrap();
                 st.tm_busy = false;
-                st.task_list = rows;
-                st.net_total_text = net_str;
+                if !st.tm_active
+                    || st.tm_session != session
+                    || st.task_sort != sort_key
+                    || (st.task_list == rows && st.net_total_text == net_str)
+                {
+                    false
+                } else {
+                    st.task_list = rows;
+                    st.net_total_text = net_str;
+                    true
+                }
+            };
+            if changed {
+                eng.emit_groups(SIG_TASK_LIST, 0);
             }
-            eng.emit_groups(SIG_TASK_LIST, 0);
         });
     }
 }
@@ -5871,13 +5952,19 @@ impl DynaisState {
         )
     }
 
-    fn apply_selected_player_inner(&mut self) -> Option<(String, String, String)> {
+    fn apply_selected_player_inner(&mut self) -> Option<MediaArtRequest> {
         if self.all_players.is_empty() {
             return None;
         }
         self.primary_player_idx %= self.all_players.len();
         let sel = self.all_players[self.primary_player_idx].clone();
-        let art_changed = sel.art_url != self.raw_art_url || sel.title != self.track_title;
+        let art_changed = !self.has_media
+            || sel.service != self.active_service
+            || sel.art_url != self.raw_art_url
+            || sel.track_id != self.track_id
+            || sel.title != self.track_title
+            || sel.artist != self.track_artist
+            || (sel.art_url.is_empty() && sel.icon_url != self.player_icon_url);
 
         self.active_service = sel.service.clone();
         self.selected_service = sel.service;
@@ -5896,7 +5983,13 @@ impl DynaisState {
 
         if art_changed {
             self.raw_art_url = sel.art_url.clone();
-            Some((sel.art_url, sel.icon_url, self.cfg.accent_color.clone()))
+            self.media_art_generation = self.media_art_generation.wrapping_add(1);
+            Some(MediaArtRequest {
+                generation: self.media_art_generation,
+                art_url: sel.art_url,
+                fallback_icon: sel.icon_url,
+                accent_hex: self.cfg.accent_color.clone(),
+            })
         } else {
             None
         }
@@ -6110,6 +6203,10 @@ impl DynaisState {
             m.insert("notifActions".into(), json!(self.notif_actions));
         }
 
+        if mask & SIG_LANGUAGE != 0 {
+            m.insert("calWeekdayHeaders".into(), json!(weekday_headers(&self.cfg.language)));
+            m.insert("tr".into(), translations_to_json(&self.tr));
+        }
         if mask & SIG_CONFIG != 0 {
             m.insert("btHideUnnamed".into(), json!(self.cfg.bt_hide_unnamed));
             m.insert("searchWidth".into(), json!(self.cfg.search_width.max(140)));
@@ -6138,7 +6235,6 @@ impl DynaisState {
             }
             m.insert("powerButtons".into(), json!(pbtns));
             m.insert("powerCompact".into(), json!(self.cfg.power_compact));
-            m.insert("calWeekdayHeaders".into(), json!(weekday_headers(&self.cfg.language)));
             m.insert("defaultCcTab".into(), json!(self.cfg.default_cc_tab));
             m.insert("showShortcutLabels".into(), json!(self.cfg.show_shortcut_labels));
             m.insert("showCcTileLabels".into(), json!(self.cfg.show_cc_tile_labels));
@@ -6148,7 +6244,6 @@ impl DynaisState {
             m.insert("clock24h".into(), json!(self.cfg.clock_24h));
             m.insert("clockFontUrl".into(), json!(self.clock_font_url));
             m.insert("clockFontFamily".into(), json!(self.clock_font_family));
-            m.insert("tr".into(), translations_to_json(&self.tr));
             m.insert("marginTop".into(), json!(self.cfg.margin_top));
             m.insert("idleWidth".into(), json!(self.cfg.idle_width));
             m.insert("idleHeight".into(), json!(self.cfg.idle_height));
@@ -6316,7 +6411,7 @@ impl DynaisState {
             m.insert("mutedNotifApps".into(), json!(muted));
         }
 
-        if mask & (SIG_CALENDAR | SIG_CONFIG) != 0 {
+        if mask & SIG_CALENDAR != 0 {
             m.insert(
                 "calMonthTitle".into(),
                 json!(build_cal_month_title(self.cal_year, self.cal_month, &self.cfg.language)),
@@ -6486,6 +6581,7 @@ function cursorInPeekZone(w) {
 }
 
 function updateCursorPeek() {
+    if (!fullscreenWindow) return;
     var inZone = cursorInPeekZone(fullscreenWindow);
     if (inZone === lastKwinPeek) return;
     lastKwinPeek = inZone;
@@ -6602,6 +6698,35 @@ evaluateWindow(workspace.activeWindow);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reaping_finished_commands_leaves_running_children_alone() {
+        let mut running = Command::new("cat")
+            .stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let input = running.stdin.take().unwrap();
+        let running_pid = running.id();
+        let done = Command::new("true").spawn().unwrap();
+        let mut children = vec![running, done];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while children.len() == 2 && Instant::now() < deadline {
+            reap_finished_children(&mut children);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].id(), running_pid);
+        drop(input);
+        children[0].wait().unwrap();
+    }
+
+    #[test]
+    fn fullscreen_query_drains_large_output_and_reaps_a_stalled_helper() {
+        let output = fullscreen_query_output(Path::new("/bin/sh"), &["-c", "head -c 524288 /dev/zero"], Duration::from_secs(3)).unwrap();
+        assert_eq!(output.len(), 524288);
+        for command in ["exec sleep 30", "exec 1>&-; exec sleep 30"] {
+            let err = fullscreen_query_output(Path::new("/bin/sh"), &["-c", command], Duration::from_millis(100)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        }
+    }
 
     #[test]
     fn kwin_peek_recovers_when_the_cursor_reappears_in_place() {
