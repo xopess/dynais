@@ -12,21 +12,21 @@ use std::time::Duration;
 use dynais_core::config::{
     create_quick_backup, default_shortcuts, export_backup_to_file, get_latest_quick_backup_path,
     import_backup_from_file, load_config, load_custom_themes, load_shortcuts_raw,
-    save_config, save_custom_themes, save_shortcuts_raw, socket_path, translations_to_json,
+    normalize_media_effect, save_config, save_custom_themes, save_shortcuts_raw, socket_path, translations_to_json,
     CustomTheme, DynaisConfig, Shortcut, BUILTIN_THEMES,
 };
-use dynais_core::desktop::{scan_desktop_apps, DesktopApp};
+use dynais_core::desktop::{shared_desktop_apps, DesktopApp};
 use dynais_core::fonts::{ensure_clock_font_cached, CLOCK_FONTS};
-use dynais_core::i18n::{get_translations, LANGUAGES};
+use dynais_core::i18n::{shared_translations, LANGUAGES};
 use dynais_core::updater::{check_github_update, install_github_update, ReleaseInfo};
 use dynais_core::{APP_VERSION, DEFAULT_GITHUB_REPO};
 
-const SETTINGS_QML: &str = include_str!("../qml/settings.qml");
 const SETTINGS_ICON_PNG: &[u8] = include_bytes!("../assets/dynais-settings.png");
 
 extern "C" {
     fn qt_settings_push_patch(json_ptr: *const c_char, json_len: usize);
-    fn qt_settings_add_app_font(ttf_path_utf8: *const c_char);
+    fn qt_settings_apps_ready();
+    fn qt_settings_defer_save();
     fn qt_settings_raise_window(token_ptr: *const c_char, token_len: usize);
     fn qt_run_settings_app(
         argc: c_int,
@@ -35,8 +35,6 @@ extern "C" {
         rust_ctx: *mut c_void,
         initial_json_ptr: *const c_char,
         initial_json_len: usize,
-        qml_ptr: *const c_char,
-        qml_len: usize,
         icon_png_ptr: *const u8,
         icon_png_len: usize,
     ) -> c_int;
@@ -44,9 +42,10 @@ extern "C" {
 
 struct SettingsState {
     cfg: DynaisConfig,
-    tr: BTreeMap<String, String>,
+    tr: Arc<BTreeMap<String, String>>,
     shortcuts: Vec<Shortcut>,
-    installed_apps: Vec<DesktopApp>,
+    installed_apps: Arc<[DesktopApp]>,
+    loading_apps: bool,
     custom_themes: Vec<CustomTheme>,
     latest_release: Option<ReleaseInfo>,
     backup_status: String,
@@ -62,9 +61,8 @@ struct SettingsApp {
 impl SettingsApp {
     fn new() -> Arc<Self> {
         let cfg = load_config();
-        let tr = get_translations(&cfg.language);
+        let tr = shared_translations(&cfg.language);
         let shortcuts = load_shortcuts_raw();
-        let installed_apps = scan_desktop_apps();
         let custom_themes = load_custom_themes();
         let update_status = tr
             .get("upd_status_idle")
@@ -76,7 +74,8 @@ impl SettingsApp {
                 cfg,
                 tr,
                 shortcuts,
-                installed_apps,
+                installed_apps: Arc::from([]),
+                loading_apps: false,
                 custom_themes,
                 latest_release: None,
                 backup_status: String::new(),
@@ -85,6 +84,30 @@ impl SettingsApp {
                 update_available: false,
             }),
         })
+    }
+
+    fn installed_apps_json(st: &SettingsState) -> Value {
+        let pick_ph = st
+            .tr
+            .get("sc_pick_placeholder")
+            .cloned()
+            .unwrap_or_else(|| "— Yüklü Uygulamalardan Seçin —".into());
+        let mut apps_list = Vec::with_capacity(st.installed_apps.len() + 1);
+        apps_list.push(json!({"label": pick_ph, "name": "", "icon": "", "cmd": ""}));
+        for app in st.installed_apps.iter() {
+            let short_cmd: String = if app.cmd.chars().count() <= 32 {
+                app.cmd.clone()
+            } else {
+                format!("{}...", app.cmd.chars().take(29).collect::<String>())
+            };
+            apps_list.push(json!({
+                "label": format!("{} — {}", app.name, short_cmd),
+                "name": app.name,
+                "icon": app.icon,
+                "cmd": app.cmd,
+            }));
+        }
+        json!(apps_list)
     }
 
     fn build_snapshot(&self, include_static_lists: bool) -> String {
@@ -142,7 +165,7 @@ impl SettingsApp {
 
         let mut map = serde_json::Map::new();
         map.insert("cfg".into(), serde_json::to_value(&st.cfg).unwrap_or(json!({})));
-        map.insert("tr".into(), translations_to_json(&st.tr));
+        if include_static_lists { map.insert("tr".into(), translations_to_json(&st.tr)); }
         map.insert("shortcuts".into(), serde_json::to_value(&st.shortcuts).unwrap_or(json!([])));
         map.insert("clockFonts".into(), json!(clock_fonts));
         map.insert("themes".into(), json!(themes));
@@ -154,35 +177,23 @@ impl SettingsApp {
         map.insert("updateAvailable".into(), json!(st.update_available));
 
         if include_static_lists {
-            let pick_ph = st
-                .tr
-                .get("sc_pick_placeholder")
-                .cloned()
-                .unwrap_or_else(|| "— Yüklü Uygulamalardan Seçin —".into());
-            let mut apps_list = Vec::with_capacity(st.installed_apps.len() + 1);
-            apps_list.push(json!({"label": pick_ph, "name": "", "icon": "", "cmd": ""}));
-            for app in &st.installed_apps {
-                let short_cmd: String = if app.cmd.chars().count() <= 32 {
-                    app.cmd.clone()
-                } else {
-                    format!("{}...", app.cmd.chars().take(29).collect::<String>())
-                };
-                apps_list.push(json!({
-                    "label": format!("{} — {}", app.name, short_cmd),
-                    "name": app.name,
-                    "icon": app.icon,
-                    "cmd": app.cmd,
-                }));
-            }
             let langs: Vec<Value> = LANGUAGES
                 .iter()
                 .map(|&(code, lbl)| json!({"label": lbl, "value": code}))
                 .collect();
-            map.insert("installedApps".into(), json!(apps_list));
+            map.insert("installedApps".into(), Self::installed_apps_json(&st));
             map.insert("languages".into(), json!(langs));
         }
 
         serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    fn push_slider_config(&self) {
+        let patch = json!({"cfg": &self.state.lock().unwrap().cfg}).to_string();
+        unsafe {
+            qt_settings_push_patch(patch.as_ptr().cast(), patch.len());
+            qt_settings_defer_save();
+        }
     }
 
     fn push(&self, include_static: bool) {
@@ -202,29 +213,51 @@ impl SettingsApp {
         let b1 = || args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
 
         match method {
+            "loadInstalledApps" => {
+                let mut st = self.state.lock().unwrap();
+                if st.loading_apps { return; }
+                st.loading_apps = true;
+                drop(st);
+                let app = Arc::clone(self);
+                thread::spawn(move || {
+                    let apps = shared_desktop_apps();
+                    let mut st = app.state.lock().unwrap();
+                    st.loading_apps = false;
+                    if Arc::ptr_eq(&st.installed_apps, &apps) { return; }
+                    st.installed_apps = apps;
+                    drop(st);
+                    unsafe { qt_settings_apps_ready(); }
+                });
+            }
+            "publishInstalledApps" => {
+                let patch = json!({"installedApps": Self::installed_apps_json(&self.state.lock().unwrap())}).to_string();
+                unsafe { qt_settings_push_patch(patch.as_ptr().cast(), patch.len()); }
+            }
+            "flushConfig" => { let _ = save_config(&self.state.lock().unwrap().cfg); }
             "setIntKey" => {
                 let (k, v) = (s0(), i1());
                 {
                     let mut st = self.state.lock().unwrap();
-                    match k.as_str() {
-                        "scale_pct" => st.cfg.scale_pct = v.clamp(60, 150),
-                        "idle_width" => st.cfg.idle_width = v.clamp(64, 180),
-                        "idle_height" => st.cfg.idle_height = v.clamp(18, 42),
-                        "search_width" => st.cfg.search_width = v.clamp(140, 460),
-                        "margin_top" => st.cfg.margin_top = v.clamp(0, 50),
-                        "font_size" => st.cfg.font_size = v.clamp(9, 18),
-                        "anim_duration_ms" => st.cfg.anim_duration_ms = v.clamp(60, 600),
-                        "cc_btn_anim_speed_ms" => st.cfg.cc_btn_anim_speed_ms = v.clamp(80, 800),
-                        "dnd_glow_thickness" => st.cfg.dnd_glow_thickness = v.clamp(1, 10),
-                        "dnd_glow_speed_ms" => st.cfg.dnd_glow_speed_ms = v.clamp(500, 6000),
-                        "slider_timeout_ms" => st.cfg.slider_timeout_ms = v.clamp(600, 6000),
-                        "notification_timeout_ms" => st.cfg.notification_timeout_ms = v.clamp(1000, 15000),
-                        "media_collapse_ms" => st.cfg.media_collapse_ms = v.clamp(1000, 15000),
-                        _ => {}
-                    }
-                    let _ = save_config(&st.cfg);
+                    let (field, value) = match k.as_str() {
+                        "scale_pct" => (&mut st.cfg.scale_pct, v.clamp(60, 150)),
+                        "idle_width" => (&mut st.cfg.idle_width, v.clamp(64, 180)),
+                        "idle_height" => (&mut st.cfg.idle_height, v.clamp(18, 42)),
+                        "search_width" => (&mut st.cfg.search_width, v.clamp(140, 460)),
+                        "margin_top" => (&mut st.cfg.margin_top, v.clamp(0, 50)),
+                        "font_size" => (&mut st.cfg.font_size, v.clamp(9, 18)),
+                        "anim_duration_ms" => (&mut st.cfg.anim_duration_ms, v.clamp(60, 600)),
+                        "cc_btn_anim_speed_ms" => (&mut st.cfg.cc_btn_anim_speed_ms, v.clamp(80, 800)),
+                        "dnd_glow_thickness" => (&mut st.cfg.dnd_glow_thickness, v.clamp(1, 10)),
+                        "dnd_glow_speed_ms" => (&mut st.cfg.dnd_glow_speed_ms, v.clamp(500, 6000)),
+                        "slider_timeout_ms" => (&mut st.cfg.slider_timeout_ms, v.clamp(600, 6000)),
+                        "notification_timeout_ms" => (&mut st.cfg.notification_timeout_ms, v.clamp(1000, 15000)),
+                        "media_collapse_ms" => (&mut st.cfg.media_collapse_ms, v.clamp(1000, 15000)),
+                        _ => return,
+                    };
+                    if *field == value { return; }
+                    *field = value;
                 }
-                self.push(false);
+                self.push_slider_config();
             }
             "setBoolKey" => {
                 let (k, v) = (s0(), b1());
@@ -266,7 +299,11 @@ impl SettingsApp {
                     let mut st = self.state.lock().unwrap();
                     match k.as_str() {
                         "idle_mode" => st.cfg.idle_mode = v,
-                        "media_effect" => st.cfg.media_effect = v,
+                        "media_effect" => {
+                            if let Some(effect) = normalize_media_effect(&v) {
+                                st.cfg.media_effect = effect.to_string();
+                            }
+                        }
                         "dnd_glow_effect" => st.cfg.dnd_glow_effect = v,
                         "cc_btn_anim" => st.cfg.cc_btn_anim = v,
                         "hotkey_search" => st.cfg.hotkey_search = v,
@@ -290,10 +327,11 @@ impl SettingsApp {
                 let pct = i0().clamp(30, 100);
                 {
                     let mut st = self.state.lock().unwrap();
-                    st.cfg.bg_opacity = (pct as f64) / 100.0;
-                    let _ = save_config(&st.cfg);
+                    let value = f64::from(pct) / 100.0;
+                    if st.cfg.bg_opacity == value { return; }
+                    st.cfg.bg_opacity = value;
                 }
-                self.push(false);
+                self.push_slider_config();
             }
             "selectClockFont" => {
                 let fid = s0();
@@ -304,19 +342,7 @@ impl SettingsApp {
                 }
                 self.push(false);
                 if fid != "original" && !fid.is_empty() {
-                    let app = Arc::clone(self);
-                    thread::spawn(move || {
-                        let (url, _) = ensure_clock_font_cached(&fid, true);
-                        if let Some(local_p) = url.strip_prefix("file://") {
-                            if let Ok(cs) = CString::new(local_p) {
-                                unsafe {
-                                    qt_settings_add_app_font(cs.as_ptr());
-                                }
-                            }
-                            let st = app.state.lock().unwrap();
-                            let _ = save_config(&st.cfg);
-                        }
-                    });
+                    thread::spawn(move || { ensure_clock_font_cached(&fid, true); });
                 }
             }
             "selectLanguage" => {
@@ -327,7 +353,7 @@ impl SettingsApp {
                         return;
                     }
                     st.cfg.language = code.clone();
-                    st.tr = get_translations(&code);
+                    st.tr = shared_translations(&code);
                     st.update_status = st.tr.get("upd_status_idle").cloned().unwrap_or_default();
                     let _ = save_config(&st.cfg);
                 }
@@ -476,7 +502,7 @@ impl SettingsApp {
                     match import_backup_from_file(Path::new(&src)) {
                         Ok((new_cfg, new_sc)) => {
                             lang_changed = new_cfg.language != st.cfg.language;
-                            st.tr = get_translations(&new_cfg.language);
+                            st.tr = shared_translations(&new_cfg.language);
                             st.cfg = new_cfg;
                             if !new_sc.is_empty() {
                                 st.shortcuts = new_sc;
@@ -518,7 +544,7 @@ impl SettingsApp {
                         match import_backup_from_file(&latest) {
                             Ok((new_cfg, new_sc)) => {
                                 lang_changed = new_cfg.language != st.cfg.language;
-                                st.tr = get_translations(&new_cfg.language);
+                                st.tr = shared_translations(&new_cfg.language);
                                 st.cfg = new_cfg;
                                 if !new_sc.is_empty() {
                                     st.shortcuts = new_sc;
@@ -747,8 +773,6 @@ fn main() {
             ctx_ptr,
             init_json.as_ptr() as *const c_char,
             init_json.len(),
-            SETTINGS_QML.as_ptr() as *const c_char,
-            SETTINGS_QML.len(),
             SETTINGS_ICON_PNG.as_ptr(),
             SETTINGS_ICON_PNG.len(),
         )
