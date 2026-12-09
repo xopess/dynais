@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QObject>
+#include <QTimer>
 #include <QString>
 #include <QVariantList>
 #include <QVariantMap>
@@ -13,22 +14,25 @@ void rust_settings_on_slot(void *rust_ctx, const char *method_utf8, const char *
 class SettingsQtBridge : public QObject {
     Q_OBJECT
 
-    Q_PROPERTY(QVariantMap cfg READ cfg NOTIFY stateChanged)
-    Q_PROPERTY(QVariantMap tr READ tr NOTIFY stateChanged)
-    Q_PROPERTY(QVariantList shortcuts READ shortcuts NOTIFY stateChanged)
-    Q_PROPERTY(QVariantList installedApps READ installedApps NOTIFY stateChanged)
-    Q_PROPERTY(QVariantList clockFonts READ clockFonts NOTIFY stateChanged)
-    Q_PROPERTY(QVariantList languages READ languages NOTIFY stateChanged)
-    Q_PROPERTY(QVariantList themes READ themes NOTIFY stateChanged)
-    Q_PROPERTY(int selectedThemeIdx READ selectedThemeIdx NOTIFY stateChanged)
-    Q_PROPERTY(QString appVersion READ appVersion NOTIFY stateChanged)
-    Q_PROPERTY(QString backupStatus READ backupStatus NOTIFY stateChanged)
-    Q_PROPERTY(QString updateStatus READ updateStatus NOTIFY stateChanged)
-    Q_PROPERTY(bool updateBusy READ updateBusy NOTIFY stateChanged)
-    Q_PROPERTY(bool updateAvailable READ updateAvailable NOTIFY stateChanged)
+    Q_PROPERTY(QVariantMap cfg READ cfg NOTIFY cfgChanged)
+    Q_PROPERTY(QVariantMap tr READ tr NOTIFY trChanged)
+    Q_PROPERTY(QVariantList shortcuts READ shortcuts NOTIFY shortcutsChanged)
+    Q_PROPERTY(QVariantList installedApps READ installedApps NOTIFY installedAppsChanged)
+    Q_PROPERTY(QVariantList clockFonts READ clockFonts NOTIFY clockFontsChanged)
+    Q_PROPERTY(QVariantList languages READ languages NOTIFY languagesChanged)
+    Q_PROPERTY(QVariantList themes READ themes NOTIFY themesChanged)
+    Q_PROPERTY(int selectedThemeIdx READ selectedThemeIdx NOTIFY themesChanged)
+    Q_PROPERTY(QString appVersion READ appVersion NOTIFY appVersionChanged)
+    Q_PROPERTY(QString backupStatus READ backupStatus NOTIFY statusChanged)
+    Q_PROPERTY(QString updateStatus READ updateStatus NOTIFY statusChanged)
+    Q_PROPERTY(bool updateBusy READ updateBusy NOTIFY statusChanged)
+    Q_PROPERTY(bool updateAvailable READ updateAvailable NOTIFY statusChanged)
 
 public:
     explicit SettingsQtBridge(void *rustCtx, QObject *parent = nullptr);
+    void publishInstalledApps() { callRust("publishInstalledApps"); }
+    void deferSave() { m_saveTimer.start(); }
+    Q_INVOKABLE void loadInstalledApps();
     void applyPatch(const QByteArray &jsonBytes);
 
     QVariantMap cfg() const { return m_props.value(QStringLiteral("cfg")).toMap(); }
@@ -39,7 +43,7 @@ public:
     QVariantList languages() const { return m_props.value(QStringLiteral("languages")).toList(); }
     QVariantList themes() const { return m_props.value(QStringLiteral("themes")).toList(); }
     int selectedThemeIdx() const { return m_props.value(QStringLiteral("selectedThemeIdx"), -1).toInt(); }
-    QString appVersion() const { return m_props.value(QStringLiteral("appVersion"), QStringLiteral("3.0.2")).toString(); }
+    QString appVersion() const { return m_props.value(QStringLiteral("appVersion"), QStringLiteral("3.1.0")).toString(); }
     QString backupStatus() const { return m_props.value(QStringLiteral("backupStatus")).toString(); }
     QString updateStatus() const { return m_props.value(QStringLiteral("updateStatus")).toString(); }
     bool updateBusy() const { return m_props.value(QStringLiteral("updateBusy")).toBool(); }
@@ -71,11 +75,20 @@ public:
     Q_INVOKABLE void sendPreviewCmd(const QString &cmd, const QString &a1 = QString(), const QString &a2 = QString());
 
 signals:
-    void stateChanged();
+    void cfgChanged();
+    void trChanged();
+    void shortcutsChanged();
+    void installedAppsChanged();
+    void clockFontsChanged();
+    void languagesChanged();
+    void themesChanged();
+    void appVersionChanged();
+    void statusChanged();
 
 private:
     void callRust(const char *method, const QVariantList &args = QVariantList());
 
+    QTimer m_saveTimer;
     void *m_rust = nullptr;
     QVariantMap m_props;
 };
