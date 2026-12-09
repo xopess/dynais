@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -37,6 +39,10 @@ pub struct DesktopApp {
     pub name: String,
     pub name_low: String,
     pub generic: String,
+    #[serde(default)]
+    pub generic_low: String,
+    #[serde(default)]
+    pub actions: Vec<AppAction>,
     pub keywords: String,
     pub icon: String,
     pub cmd: String,
@@ -50,6 +56,16 @@ pub struct AppAction {
 }
 
 pub fn which_bin(bin_name: &str) -> Option<PathBuf> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap();
+    if let Some(path) = cache.get(bin_name) { return path.clone(); }
+    let path = locate_bin(bin_name);
+    if cache.len() >= 1024 { cache.clear(); }
+    cache.insert(bin_name.to_owned(), path.clone());
+    path
+}
+
+fn locate_bin(bin_name: &str) -> Option<PathBuf> {
     if bin_name.is_empty() {
         return None;
     }
@@ -153,12 +169,53 @@ pub fn strip_desktop_exec_placeholders(exec_raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+struct DesktopCatalog {
+    apps: Arc<[DesktopApp]>,
+    file_actions: Vec<(String, Vec<AppAction>)>,
+}
+
+struct CachedCatalog {
+    checked: Instant,
+    directories: Vec<(PathBuf, Option<SystemTime>)>,
+    catalog: Arc<DesktopCatalog>,
+}
+
+fn desktop_catalog() -> Arc<DesktopCatalog> {
+    static CACHE: OnceLock<Mutex<Option<CachedCatalog>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap();
+    if let Some(hit) = cache.as_ref() {
+        if hit.checked.elapsed() < Duration::from_secs(2) { return Arc::clone(&hit.catalog); }
+    }
+    let directories: Vec<_> = desktop_app_dirs().into_iter().map(|dir| {
+        let modified = dir.metadata().and_then(|m| m.modified()).ok();
+        (dir, modified)
+    }).collect();
+    if let Some(hit) = cache.as_mut() {
+        if hit.directories == directories {
+            hit.checked = Instant::now();
+            return Arc::clone(&hit.catalog);
+        }
+    }
+    let catalog = Arc::new(read_catalog(&directories));
+    *cache = Some(CachedCatalog { checked: Instant::now(), directories, catalog: Arc::clone(&catalog) });
+    catalog
+}
+
+pub fn shared_desktop_apps() -> Arc<[DesktopApp]> {
+    Arc::clone(&desktop_catalog().apps)
+}
+
 pub fn scan_desktop_apps() -> Vec<DesktopApp> {
+    shared_desktop_apps().to_vec()
+}
+
+fn read_catalog(directories: &[(PathBuf, Option<SystemTime>)]) -> DesktopCatalog {
+    let mut file_actions = Vec::new();
     let mut apps = Vec::new();
     let mut seen_names = HashSet::new();
 
-    for dir in desktop_app_dirs() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
+    for (dir, _) in directories {
+        let Ok(rd) = fs::read_dir(dir) else { continue };
         let mut entries: Vec<PathBuf> = rd
             .filter_map(|e| e.ok().map(|x| x.path()))
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("desktop"))
@@ -169,7 +226,10 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
             let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
-            let Some(app) = parse_main_desktop_entry(&path, &content) else {
+            let (app, raw_actions) = parse_main_desktop_entry(&path, &content);
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+            file_actions.push((stem, raw_actions));
+            let Some(app) = app else {
                 continue;
             };
             if seen_names.insert(app.name_low.clone()) {
@@ -179,10 +239,29 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     }
 
     apps.sort_by(|a, b| a.name_low.cmp(&b.name_low));
-    apps
+    DesktopCatalog { apps: Arc::from(apps), file_actions }
 }
 
-fn parse_main_desktop_entry(path: &Path, content: &str) -> Option<DesktopApp> {
+fn parse_main_desktop_entry(path: &Path, content: &str) -> (Option<DesktopApp>, Vec<AppAction>) {
+    let mut raw_actions = Vec::new();
+    let mut in_action = false;
+    let mut action_tr = String::new();
+    let mut action_en = String::new();
+    let mut action_cmd = String::new();
+    let flush = |out: &mut Vec<AppAction>, tr: &mut String, en: &mut String, cmd: &mut String| {
+        let label = if tr.is_empty() { &*en } else { &*tr };
+        if !label.is_empty() && !cmd.is_empty() {
+            let label = match label.to_lowercase().as_str() {
+                "yeni gizli pencere" => "Yeni Gizli Pencere Aç",
+                "yeni pencere" => "Yeni Pencere Aç",
+                _ => label,
+            };
+            out.push(AppAction { label: label.to_string(), cmd: std::mem::take(cmd) });
+        }
+        tr.clear();
+        en.clear();
+        cmd.clear();
+    };
     let mut in_main = false;
     let mut no_display = false;
     let mut hidden = false;
@@ -200,16 +279,9 @@ fn parse_main_desktop_entry(path: &Path, content: &str) -> Option<DesktopApp> {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            if line == "[Desktop Entry]" {
-                in_main = true;
-                continue;
-            } else if in_main {
-                break;
-            } else {
-                continue;
-            }
-        }
-        if !in_main {
+            if in_action { flush(&mut raw_actions, &mut action_tr, &mut action_en, &mut action_cmd); }
+            in_main = line == "[Desktop Entry]";
+            in_action = line.starts_with("[Desktop Action ");
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
@@ -217,6 +289,15 @@ fn parse_main_desktop_entry(path: &Path, content: &str) -> Option<DesktopApp> {
         };
         let k = k.trim();
         let v = v.trim();
+        if in_action {
+            match k {
+                "Name[tr]" => action_tr = v.into(),
+                "Name" => action_en = v.into(),
+                "Exec" => action_cmd = strip_desktop_exec_placeholders(v),
+                _ => {}
+            }
+        }
+        if !in_main { continue; }
         match k {
             "NoDisplay" if v.eq_ignore_ascii_case("true") => no_display = true,
             "Hidden" if v.eq_ignore_ascii_case("true") => hidden = true,
@@ -233,8 +314,9 @@ fn parse_main_desktop_entry(path: &Path, content: &str) -> Option<DesktopApp> {
         }
     }
 
+    if in_action { flush(&mut raw_actions, &mut action_tr, &mut action_en, &mut action_cmd); }
     if no_display || hidden {
-        return None;
+        return (None, raw_actions);
     }
     let name = if !name_tr.is_empty() {
         name_tr
@@ -242,7 +324,7 @@ fn parse_main_desktop_entry(path: &Path, content: &str) -> Option<DesktopApp> {
         name_def
     };
     if name.is_empty() || exec_val.is_empty() {
-        return None;
+        return (None, raw_actions);
     }
     let generic = if !generic_tr.is_empty() {
         generic_tr
@@ -260,19 +342,37 @@ fn parse_main_desktop_entry(path: &Path, content: &str) -> Option<DesktopApp> {
         .unwrap_or("")
         .to_string();
 
-    Some(DesktopApp {
+    let actions = context_actions(&name, &exec_val, &icon, &raw_actions);
+    (Some(DesktopApp {
         id,
         name_low: name.to_lowercase(),
         name,
+        generic_low: generic.to_lowercase(),
         generic,
+        actions,
         keywords,
         icon,
         cmd_low: exec_val.to_lowercase(),
         cmd: exec_val,
-    })
+    }), raw_actions)
 }
 
 pub fn get_app_context_actions(name: &str, cmd: &str, icon: &str) -> Vec<AppAction> {
+    let catalog = desktop_catalog();
+    let first_tok = cmd.split_whitespace().next().unwrap_or("");
+    let base_bin = Path::new(first_tok)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let icon_low = icon.to_lowercase();
+    let raw = catalog.file_actions.iter().find(|(stem, _)| {
+        !base_bin.is_empty() && (base_bin == *stem || stem.contains(&base_bin) || icon_low == *stem)
+    });
+    context_actions(name, cmd, icon, raw.map_or(&[], |(_, actions)| actions.as_slice()))
+}
+
+fn context_actions(name: &str, cmd: &str, icon: &str, raw: &[AppAction]) -> Vec<AppAction> {
     let mut actions = Vec::new();
     let mut seen = HashSet::new();
     let mut add_act = |label: &str, exec_cmd: &str| {
@@ -290,11 +390,6 @@ pub fn get_app_context_actions(name: &str, cmd: &str, icon: &str) -> Vec<AppActi
     };
 
     let first_tok = cmd.split_whitespace().next().unwrap_or("");
-    let base_bin = Path::new(first_tok)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase();
     let low_all = format!("{} {} {}", name, cmd, icon).to_lowercase();
 
     if [
@@ -350,82 +445,7 @@ pub fn get_app_context_actions(name: &str, cmd: &str, icon: &str) -> Vec<AppActi
         add_act("Yeni Pencere Aç", &format!("{} --new-window", first_tok));
     }
 
-    // Parse [Desktop Action ...] sections from matching .desktop file
-    let icon_low = icon.to_lowercase();
-    let mut matched_content = None;
-    'outer: for dir in desktop_app_dirs() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("desktop") {
-                continue;
-            }
-            let stem_low = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if !base_bin.is_empty()
-                && (base_bin == stem_low || stem_low.contains(&base_bin) || icon_low == stem_low)
-            {
-                if let Ok(txt) = fs::read_to_string(&p) {
-                    matched_content = Some(txt);
-                    break 'outer;
-                }
-            }
-        }
-    }
-
-    if let Some(content) = matched_content {
-        let mut in_action = false;
-        let mut act_tr = String::new();
-        let mut act_en = String::new();
-        let mut act_exec = String::new();
-        let flush = |act_tr: &mut String, act_en: &mut String, act_exec: &mut String, add: &mut dyn FnMut(&str, &str)| {
-            let raw_name = if !act_tr.is_empty() {
-                act_tr.as_str()
-            } else {
-                act_en.as_str()
-            };
-            if !raw_name.is_empty() && !act_exec.is_empty() {
-                let norm = match raw_name.to_lowercase().as_str() {
-                    "yeni gizli pencere" => "Yeni Gizli Pencere Aç",
-                    "yeni pencere" => "Yeni Pencere Aç",
-                    _ => raw_name,
-                };
-                add(norm, act_exec);
-            }
-            act_tr.clear();
-            act_en.clear();
-            act_exec.clear();
-        };
-
-        for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.starts_with('[') && line.ends_with(']') {
-                if in_action {
-                    flush(&mut act_tr, &mut act_en, &mut act_exec, &mut add_act);
-                }
-                in_action = line.starts_with("[Desktop Action ");
-                continue;
-            }
-            if !in_action {
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=') {
-                match k.trim() {
-                    "Name[tr]" => act_tr = v.trim().to_string(),
-                    "Name" => act_en = v.trim().to_string(),
-                    "Exec" => act_exec = strip_desktop_exec_placeholders(v),
-                    _ => {}
-                }
-            }
-        }
-        if in_action {
-            flush(&mut act_tr, &mut act_en, &mut act_exec, &mut add_act);
-        }
-    }
-
+    for action in raw { add_act(&action.label, &action.cmd); }
     drop(add_act);
     if actions.is_empty() && !cmd.trim().is_empty() {
         actions.push(AppAction {
