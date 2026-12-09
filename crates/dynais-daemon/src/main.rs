@@ -7,9 +7,9 @@ use serde_json::{json, Value};
 use std::env;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -24,40 +24,6 @@ use dynais_core::APP_VERSION;
 use crate::engine::{get_system_volume, DynaisEngine};
 use crate::ffi::{qt_kde_register_notif_watcher, qt_run_daemon_app};
 use crate::proc_monitor::{sample_cursor, CURSOR_PROBE_ARG};
-
-const QML_SOURCE: &str = include_str!("../qml/main.qml");
-
-pub fn build_qml_for_environment(use_layer_shell: bool) -> String {
-    if use_layer_shell {
-        return QML_SOURCE.to_string();
-    }
-    let mut fallback = QML_SOURCE.replace("import org.kde.layershell 1.0 as LayerShell\n", "");
-    let mut out_lines = Vec::new();
-    let mut skipping_kb_block = false;
-    for line in fallback.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("LayerShell.Window.keyboardInteractivity:") {
-            skipping_kb_block = true;
-            continue;
-        }
-        if skipping_kb_block {
-            if trimmed.starts_with("LayerShell.Window.scope:") {
-                skipping_kb_block = false;
-            }
-            continue;
-        }
-        if trimmed.starts_with("LayerShell.Window.") {
-            continue;
-        }
-        out_lines.push(line);
-    }
-    fallback = out_lines.join("\n") + "\n";
-    fallback = fallback.replace(
-        "flags: Qt.FramelessWindowHint",
-        "x: Bridge.screenGeomX + Math.round((Bridge.screenGeomW - width) / 2)\n    y: Bridge.screenGeomY + Bridge.screenTopInset\n    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.BypassWindowManagerHint | (Bridge.fullscreenActive ? Qt.WindowDoesNotAcceptFocus : 0) | (Bridge.gamePointerGrabbed ? Qt.WindowTransparentForInput : 0)",
-    );
-    fallback
-}
 
 #[no_mangle]
 pub extern "C" fn rust_dynais_on_slot(
@@ -159,20 +125,59 @@ export default class DynaisBridgeExtension extends Extension {
         this._configMonitor.connect('changed', (_monitor, file) => {
             if (file.equal(this._config)) this._refreshDesktopSearch();
         });
-        this._sampleCount = 0;
+        this._focusTimer = 0;
+        this._window = null;
+        this._windowSignals = [];
         this._lastFullscreen = '';
         this._lastDesktop = null;
         this._inZone = false;
-        this._focusTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-            this._syncFocusState();
-            return GLib.SOURCE_CONTINUE;
-        });
+        this._focusId = global.display.connect('notify::focus-window', () => this._watchFocus());
+        this._fullscreenId = global.display.connect('in-fullscreen-changed', () => this._syncFocusState());
+        this._busWatch = Gio.bus_watch_name(Gio.BusType.SESSION, 'org.dynais.Daemon',
+            Gio.BusNameWatcherFlags.NONE, () => {
+                this._lastFullscreen = '';
+                this._lastDesktop = null;
+                this._syncFocusState();
+            }, null);
+        this._watchFocus();
+    }
+
+    _disconnectWindow() {
+        for (const id of this._windowSignals) this._window.disconnect(id);
+        this._windowSignals = [];
+        this._window = null;
+    }
+
+    _watchFocus() {
+        this._disconnectWindow();
+        this._window = global.display.focus_window;
+        if (this._window) {
+            for (const signal of ['notify::fullscreen', 'size-changed']) {
+                this._windowSignals.push(this._window.connect(signal, () => this._syncFocusState()));
+            }
+        }
         this._syncFocusState();
     }
 
+    _watchPointer(active) {
+        if (active && !this._focusTimer) {
+            this._focusTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+                this._syncFocusState();
+                return GLib.SOURCE_CONTINUE;
+            });
+        } else if (!active && this._focusTimer) {
+            GLib.Source.remove(this._focusTimer);
+            this._focusTimer = 0;
+        }
+    }
+
     disable() {
+        this._disconnectWindow();
+        global.display.disconnect(this._focusId);
+        global.display.disconnect(this._fullscreenId);
+        Gio.bus_unwatch_name(this._busWatch);
         if (this._keyId) global.stage.disconnect(this._keyId);
-        if (this._focusTimer) GLib.Source.remove(this._focusTimer);
+        this._watchPointer(false);
         this._configMonitor?.cancel();
         this._keyId = 0;
         this._focusTimer = 0;
@@ -194,10 +199,12 @@ export default class DynaisBridgeExtension extends Extension {
     _syncFocusState() {
         const win = global.display.focus_window;
         const wmClass = win ? `${win.get_wm_class() ?? ''} ${win.get_gtk_application_id() ?? ''}` : '';
-        if (wmClass.toLowerCase().includes('dynais')) return;
-        const heartbeat = (++this._sampleCount % 10) === 0;
+        if (wmClass.toLowerCase().includes('dynais')) {
+            this._watchPointer(false);
+            return;
+        }
         const desktop = win === null;
-        if (desktop !== this._lastDesktop || heartbeat) {
+        if (desktop !== this._lastDesktop) {
             this._lastDesktop = desktop;
             this._callDynais('setDesktopFocused', new GLib.Variant('(b)', [desktop]));
         }
@@ -207,6 +214,7 @@ export default class DynaisBridgeExtension extends Extension {
             const frame = win.get_frame_rect();
             isFs = ['x', 'y', 'width', 'height'].every(key => Math.abs(frame[key] - monitor[key]) <= 2);
         }
+        this._watchPointer(isFs && monitor !== null);
         let inZone = false;
         if (isFs && monitor) {
             const [x, y] = global.get_pointer();
@@ -216,7 +224,7 @@ export default class DynaisBridgeExtension extends Extension {
         this._inZone = inZone;
         const state = [isFs, wmClass, isFs ? String(win.get_stable_sequence()) : '', isFs ? win.get_pid() : 0, inZone];
         const key = JSON.stringify(state);
-        if (key !== this._lastFullscreen || heartbeat) {
+        if (key !== this._lastFullscreen) {
             this._lastFullscreen = key;
             this._callDynais('setGnomeFullscreenInfo', new GLib.Variant('(bssib)', state));
         }
@@ -394,51 +402,83 @@ fn start_ipc_server(eng: Arc<DynaisEngine>) {
     });
 }
 
+fn watch_config_dir(dir: &Path) -> io::Result<fs::File> {
+    let path = CString::new(dir.as_os_str().as_encoded_bytes())?;
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_MOVED_FROM | libc::IN_CREATE | libc::IN_DELETE;
+    if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+fn config_events_changed(mut bytes: &[u8]) -> bool {
+    let header = std::mem::size_of::<libc::inotify_event>();
+    while bytes.len() >= header {
+        // The read buffer is byte-aligned. Each kernel header is followed by a padded name.
+        let event = unsafe { bytes.as_ptr().cast::<libc::inotify_event>().read_unaligned() };
+        let Some(name) = bytes.get(header..header + event.len as usize) else { break };
+        let name = name.split(|&b| b == 0).next().unwrap_or_default();
+        if event.mask & libc::IN_Q_OVERFLOW != 0 || name == b"config.toml" || name == b"shortcuts.json" {
+            return true;
+        }
+        bytes = &bytes[header + event.len as usize..];
+    }
+    false
+}
+
+fn wait_for_config_change(file: &mut fs::File) -> io::Result<()> {
+    let mut events = [0; 4096];
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let wait_ms = match deadline {
+            None => -1,
+            Some(end) => {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Ok(());
+                }
+                left.as_millis() as i32 + 1
+            }
+        };
+        let mut pfd = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let ready = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        if ready == 0 {
+            return Ok(());
+        }
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted { continue; }
+            return Err(err);
+        }
+        let n = match file.read(&mut events) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if deadline.is_none() && config_events_changed(&events[..n]) {
+            // Bound reload latency even if a slider keeps writing. The next batch
+            // starts immediately on the next change, including writes during reload.
+            deadline = Some(Instant::now() + Duration::from_millis(90));
+        }
+    }
+}
+
 fn start_inotify_config_watcher(eng: Arc<DynaisEngine>) {
     thread::spawn(move || {
         let dir = config_dir();
-        let _ = fs::create_dir_all(&dir);
-        let Ok(c_dir) = CString::new(dir.to_string_lossy().as_bytes()) else {
-            return;
-        };
-        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
-        if fd < 0 {
-            return;
-        }
-        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE;
-        let wd = unsafe { libc::inotify_add_watch(fd, c_dir.as_ptr(), mask) };
-        if wd < 0 {
-            unsafe { libc::close(fd) };
-            return;
-        }
-
-        let mut buf = [0u8; 4096];
-        let mut last_reload = Instant::now() - Duration::from_secs(5);
-        loop {
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
-            if n <= 0 {
-                thread::sleep(Duration::from_millis(200));
-                continue;
-            }
-            // Check if event filename relates to config.toml or shortcuts.json
-            let slice = &buf[..n as usize];
-            let relevant = slice.windows(6).any(|w| w == b"config" || w == b"shortc");
-            if relevant && last_reload.elapsed() >= Duration::from_millis(80) {
-                thread::sleep(Duration::from_millis(90));
-                // Drain queued burst events
-                unsafe {
-                    let mut pfd = libc::pollfd {
-                        fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    while libc::poll(&mut pfd, 1, 0) > 0 {
-                        let _ = libc::read(fd, buf.as_mut_ptr() as *mut c_void, buf.len());
-                    }
-                }
-                last_reload = Instant::now();
-                eng.reload_config_from_disk();
-            }
+        let result: io::Result<()> = fs::create_dir_all(&dir).and_then(|_| watch_config_dir(&dir)).and_then(|mut file| loop {
+            wait_for_config_change(&mut file)?;
+            eng.reload_config_from_disk();
+        });
+        if let Err(err) = result {
+            eprintln!("DynaIS: {}: {}", dir.display(), err);
         }
     });
 }
@@ -447,34 +487,69 @@ fn start_volume_watcher(eng: Arc<DynaisEngine>) {
     thread::spawn(move || {
         let Some(pactl) = which_bin("pactl") else { return };
         let mut last_val = get_system_volume();
-        let Ok(mut child) = ({
-            let mut c = Command::new(pactl);
-            c.env("LC_ALL", "C")
-                .arg("subscribe")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            unsafe {
-                use std::os::unix::process::CommandExt;
-                c.pre_exec(|| {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                    Ok(())
-                });
-            }
-            c.spawn()
-        }) else {
-            return;
-        };
-        let Some(stdout) = child.stdout.take() else { return };
-        let reader = BufReader::new(stdout);
-        for line_res in reader.lines() {
-            let Ok(line) = line_res else { break };
-            if line.contains("'change'") && (line.contains("sink") || line.contains("server")) {
-                let cur = get_system_volume();
-                if cur != last_val {
-                    last_val = cur;
-                    eng.show_vol_osd(cur.0, cur.1, false);
+        // Re-spawn `pactl subscribe` whenever it exits (pipewire-pulse restart, suspend/resume,
+        // audio server reconnect) so volume OSD never silently dies in long-running sessions.
+        loop {
+            let spawned = {
+                let mut c = Command::new(&pactl);
+                c.env("LC_ALL", "C")
+                    .arg("subscribe")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                unsafe {
+                    use std::os::unix::process::CommandExt;
+                    c.pre_exec(|| {
+                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                        Ok(())
+                    });
                 }
+                c.spawn()
+            };
+            if let Ok(mut child) = spawned {
+                if let Some(stdout) = child.stdout.take() {
+                    // Resync after (re)connect in case volume changed while disconnected.
+                    let cur = get_system_volume();
+                    if cur != last_val {
+                        last_val = cur;
+                    }
+                    let mut reader = BufReader::new(stdout);
+                    let mut line = String::new();
+                    let mut deadline: Option<Instant> = None;
+                    loop {
+                        if let Some(end) = deadline {
+                            let left = end.saturating_duration_since(Instant::now());
+                            let mut fd = libc::pollfd { fd: reader.get_ref().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                            if left.is_zero() || (reader.buffer().is_empty()
+                                && unsafe { libc::poll(&mut fd, 1, left.as_millis() as i32) } == 0)
+                            {
+                                deadline = None;
+                                let ignored = {
+                                    let st = eng.state.lock().unwrap();
+                                    st.ignoring_vol_watch.then_some((st.vol_pct, st.vol_muted))
+                                };
+                                if let Some(own_value) = ignored {
+                                    last_val = own_value;
+                                } else {
+                                    let cur = get_system_volume();
+                                    if cur != last_val {
+                                        last_val = cur;
+                                        eng.show_vol_osd(cur.0, cur.1, false);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        line.clear();
+                        if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) { break; }
+                        if line.contains("'change'") && (line.contains("sink") || line.contains("server")) {
+                            deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(30));
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
             }
+            thread::sleep(Duration::from_secs(2));
         }
     });
 }
@@ -598,7 +673,11 @@ fn start_notification_watcher(eng: Arc<DynaisEngine>) {
         }) else {
             return;
         };
-        let Some(stdout) = child.stdout.take() else { return };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        };
         let reader = BufReader::new(stdout);
 
         let mut in_notify = false;
@@ -744,6 +823,8 @@ fn start_notification_watcher(eng: Arc<DynaisEngine>) {
                 }
             }
         }
+        let _ = child.kill();
+        let _ = child.wait();
     });
 }
 
@@ -752,7 +833,15 @@ fn start_desktop_krunner_watcher(eng: Arc<DynaisEngine>) {
         return;
     };
     thread::spawn(move || {
-        let mut child = match Command::new(dbus_mon)
+        use std::os::unix::process::CommandExt;
+        let mut command = Command::new(dbus_mon);
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        let mut child = match command
             .env("LC_ALL", "C")
             .args([
                 "--session",
@@ -767,6 +856,8 @@ fn start_desktop_krunner_watcher(eng: Arc<DynaisEngine>) {
             Err(_) => return,
         };
         let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
             return;
         };
         let reader = BufReader::new(stdout);
@@ -829,6 +920,8 @@ fn start_desktop_krunner_watcher(eng: Arc<DynaisEngine>) {
                 _ => {}
             }
         }
+        let _ = child.kill();
+        let _ = child.wait();
     });
 }
 
@@ -924,6 +1017,10 @@ fn main() {
         std::process::exit(code);
     }
     if args.get(1).is_some_and(|arg| arg == CURSOR_PROBE_ARG) {
+        if args.get(2).is_some_and(|arg| arg == "--stream") {
+            proc_monitor::run_cursor_stream();
+            return;
+        }
         let pid = args.get(2).and_then(|arg| arg.parse().ok());
         let include_position = args.get(3).is_some_and(|arg| arg == "position");
         let sample = sample_cursor(pid, include_position);
@@ -935,7 +1032,7 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--dump-fallback-qml") {
-        print!("{}", build_qml_for_environment(false));
+        print!("{}", include_str!(concat!(env!("OUT_DIR"), "/fallback.qml")));
         return;
     }
 
@@ -988,8 +1085,6 @@ fn main() {
     let engine = DynaisEngine::new();
     engine.state.lock().unwrap().use_layer_shell = use_layer_shell;
     let initial_json = engine.build_full_json();
-    let primary_qml = build_qml_for_environment(use_layer_shell);
-    let fallback_qml = build_qml_for_environment(false);
 
     let c_args: Vec<CString> = args
         .iter()
@@ -1010,10 +1105,6 @@ fn main() {
             ctx_ptr,
             initial_json.as_ptr() as *const c_char,
             initial_json.len(),
-            primary_qml.as_ptr() as *const c_char,
-            primary_qml.len(),
-            fallback_qml.as_ptr() as *const c_char,
-            fallback_qml.len(),
             use_layer_shell,
             on_qt_app_ready,
         )
@@ -1080,8 +1171,32 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn config_watcher_ignores_temp_files_and_delivers_consecutive_batches() {
+        use std::sync::mpsc;
+        let dir = std::env::temp_dir().join(format!("dynais-watch-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut file = watch_config_dir(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            for _ in 0..2 {
+                wait_for_config_change(&mut file).unwrap();
+                tx.send(()).unwrap();
+            }
+        });
+        let temp = dir.join(".config_toml_pending");
+        fs::write(&temp, "first").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_millis(180)), Err(mpsc::RecvTimeoutError::Timeout));
+        fs::rename(temp, dir.join("config.toml")).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        fs::write(dir.join("shortcuts.json"), "[]").unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn test_all_95_qml_properties_and_fallback_qml() {
-        let fb = build_qml_for_environment(false);
+        let fb = include_str!(concat!(env!("OUT_DIR"), "/fallback.qml"));
         assert!(!fb.contains("LayerShell"));
         assert!(fb.contains("Qt.BypassWindowManagerHint"));
 
@@ -1195,10 +1310,10 @@ mod tests {
 
         // 4. Native Rust /proc Task Manager two-pass CPU% sampling
         let mut sampler = crate::proc_monitor::TaskManagerSampler::default();
-        let (rows1, _) = sampler.sample("cpu", "0 B/s");
+        let (rows1, _) = sampler.sample("cpu");
         assert!(!rows1.is_empty(), "Task Manager must find current user processes");
         std::thread::sleep(Duration::from_millis(60));
-        let (rows2, _) = sampler.sample("mem", "0 B/s");
+        let (rows2, _) = sampler.sample("mem");
         assert!(!rows2.is_empty());
 
         // 5. Verify display backend collects resolutions & refresh rates cleanly
