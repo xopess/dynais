@@ -12,6 +12,8 @@
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/extensions/Xfixes.h>
+#include <algorithm>
+#include <optional>
 #include <cstdio>
 #include <cerrno>
 #include <cstdint>
@@ -177,8 +179,21 @@ extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) {
     QByteArray commands;
     QRectF region;
     struct pollfd fds[] = {{STDIN_FILENO, POLLIN, 0}, {ConnectionNumber(display), POLLIN, 0}};
+    std::optional<XMotionEvent> pendingMove;
+    qint64 lastMove = -16;
+    const auto flushMove = [&] {
+        if (!pendingMove) return;
+        const auto &event = *pendingMove;
+        send(QJsonArray{QStringLiteral("move"), double(event.x_root) / width,
+                        double(event.y_root) / height, int(event.state)});
+        pendingMove.reset();
+        lastMove = clock.elapsed();
+    };
     for (;;) {
-        if (poll(fds, 2, 20) < 0 && errno != EINTR) break;
+        int timeout = region.isEmpty() && !active
+            ? int(std::clamp<qint64>(250 - (clock.elapsed() - lastHeartbeat), 0, 250)) : 20;
+        if (pendingMove) timeout = std::min(timeout, int(std::max<qint64>(0, lastMove + 16 - clock.elapsed())));
+        if (poll(fds, 2, timeout) < 0 && errno != EINTR) break;
         if (fds[0].revents & (POLLIN | POLLHUP)) {
             char buffer[1024];
             const auto size = read(STDIN_FILENO, buffer, sizeof(buffer));
@@ -201,21 +216,22 @@ extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) {
             XNextEvent(display, &event);
             if (!active) continue;
             if (event.type == MotionNotify) {
-                send(QJsonArray{QStringLiteral("move"), double(event.xmotion.x_root) / width,
-                    double(event.xmotion.y_root) / height, int(event.xmotion.state)});
+                pendingMove = event.xmotion;
             } else if (event.type == ButtonPress || event.type == ButtonRelease) {
+                flushMove();
                 send(QJsonArray{event.type == ButtonPress ? QStringLiteral("press") : QStringLiteral("release"),
                     double(event.xbutton.x_root) / width, double(event.xbutton.y_root) / height,
                     int(event.xbutton.state), int(event.xbutton.button)});
             }
         }
         const auto now = clock.elapsed();
+        if (now - lastMove >= 16) flushMove();
         if (now - lastHeartbeat >= 250) {
             send(QJsonArray{QStringLiteral("heartbeat")});
             lastHeartbeat = now;
         }
         if (region.isEmpty()) {
-            if (active) capture(false);
+            if (active) { flushMove(); capture(false); }
             continue;
         }
         if (now < nextProbe) continue;
@@ -224,7 +240,7 @@ extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) {
         int x, y, localX, localY;
         unsigned int mask;
         if (!XQueryPointer(display, root, &reportedRoot, &child, &x, &y, &localX, &localY, &mask)) {
-            if (active) capture(false);
+            if (active) { flushMove(); capture(false); }
             continue;
         }
         const bool inside = region.contains(x, y);
@@ -238,7 +254,7 @@ extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) {
                 nextOverlayCheck = now + 250;
                 overlayBusy = overlayOwnsInput();
             }
-            if (overlayBusy || (!buttonsHeld && (!inside || now - lastVisible > 1250))) capture(false);
+            if (overlayBusy || (!buttonsHeld && (!inside || now - lastVisible > 1250))) { flushMove(); capture(false); }
         } else if (inside && cursorVisible && !buttonsHeld && !overlayOwnsInput()) {
             capture(true, x, y);
         }
