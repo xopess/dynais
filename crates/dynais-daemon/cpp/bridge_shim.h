@@ -101,11 +101,11 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(QString playerIconUrl READ playerIconUrl NOTIFY mediaChanged)
     Q_PROPERTY(QString coverColor1 READ coverColor1 NOTIFY mediaChanged)
     Q_PROPERTY(QString coverColor2 READ coverColor2 NOTIFY mediaChanged)
-    Q_PROPERTY(int trackPosSec READ trackPosSec NOTIFY mediaChanged)
-    Q_PROPERTY(int trackLenSec READ trackLenSec NOTIFY mediaChanged)
-    Q_PROPERTY(QString trackPosText READ trackPosText NOTIFY mediaChanged)
-    Q_PROPERTY(QString trackLenText READ trackLenText NOTIFY mediaChanged)
-    Q_PROPERTY(double trackProgressRatio READ trackProgressRatio NOTIFY mediaChanged)
+    Q_PROPERTY(int trackPosSec READ trackPosSec NOTIFY mediaProgressChanged)
+    Q_PROPERTY(int trackLenSec READ trackLenSec NOTIFY mediaProgressChanged)
+    Q_PROPERTY(QString trackPosText READ trackPosText NOTIFY mediaProgressChanged)
+    Q_PROPERTY(QString trackLenText READ trackLenText NOTIFY mediaProgressChanged)
+    Q_PROPERTY(double trackProgressRatio READ trackProgressRatio NOTIFY mediaProgressChanged)
 
     Q_PROPERTY(QString primaryTaskKind READ primaryTaskKind NOTIFY mediaChanged)
     Q_PROPERTY(QVariantList secondaryTasks READ secondaryTasks NOTIFY mediaChanged)
@@ -202,6 +202,7 @@ class DynaisQtBridge : public QObject {
 
 public:
     explicit DynaisQtBridge(void *rustCtx, bool useLayerShell = true, QObject *parent = nullptr);
+    void startMediaWatch();
     void attachWindow(QQuickWindow *win);
     QQuickWindow *window() const { return m_window; }
     void applyPatch(uint32_t sigMask, int taskSwitchDir, const QByteArray &jsonBytes);
@@ -209,176 +210,176 @@ public:
     void stopTimer(int timerId);
 
     // Property getters
-    QString strProp(const char *k, const QString &def = QString()) const {
-        auto it = m_props.constFind(QLatin1String(k));
+    QString strProp(const QString &k, const QString &def = QString()) const {
+        auto it = m_props.constFind(k);
         return it != m_props.constEnd() ? it->toString() : def;
     }
-    bool boolProp(const char *k, bool def = false) const {
-        auto it = m_props.constFind(QLatin1String(k));
+    bool boolProp(const QString &k, bool def = false) const {
+        auto it = m_props.constFind(k);
         return it != m_props.constEnd() ? it->toBool() : def;
     }
-    int intProp(const char *k, int def = 0) const {
-        auto it = m_props.constFind(QLatin1String(k));
+    int intProp(const QString &k, int def = 0) const {
+        auto it = m_props.constFind(k);
         return it != m_props.constEnd() ? it->toInt() : def;
     }
-    double dblProp(const char *k, double def = 0.0) const {
-        auto it = m_props.constFind(QLatin1String(k));
+    double dblProp(const QString &k, double def = 0.0) const {
+        auto it = m_props.constFind(k);
         return it != m_props.constEnd() ? it->toDouble() : def;
     }
-    QVariantList listProp(const char *k) const {
-        auto it = m_props.constFind(QLatin1String(k));
+    QVariantList listProp(const QString &k) const {
+        auto it = m_props.constFind(k);
         return it != m_props.constEnd() ? it->toList() : QVariantList();
     }
-    QVariantMap mapProp(const char *k) const {
-        auto it = m_props.constFind(QLatin1String(k));
+    QVariantMap mapProp(const QString &k) const {
+        auto it = m_props.constFind(k);
         return it != m_props.constEnd() ? it->toMap() : QVariantMap();
     }
 
-    QString mode() const { return strProp("mode", QStringLiteral("idle")); }
-    QString ccSubMenu() const { return strProp("ccSubMenu"); }
-    QString wifiPasswordSsid() const { return strProp("wifiPasswordSsid"); }
-    QVariantList wifiNetworks() const { return listProp("wifiNetworks"); }
-    QVariantList btDevices() const { return listProp("btDevices"); }
-    bool btHideUnnamed() const { return boolProp("btHideUnnamed"); }
-    bool wifiScanning() const { return boolProp("wifiScanning"); }
-    bool btScanning() const { return boolProp("btScanning"); }
+    QString mode() const { return strProp(QStringLiteral("mode"), QStringLiteral("idle")); }
+    QString ccSubMenu() const { return strProp(QStringLiteral("ccSubMenu")); }
+    QString wifiPasswordSsid() const { return strProp(QStringLiteral("wifiPasswordSsid")); }
+    QVariantList wifiNetworks() const { return listProp(QStringLiteral("wifiNetworks")); }
+    QVariantList btDevices() const { return listProp(QStringLiteral("btDevices")); }
+    bool btHideUnnamed() const { return boolProp(QStringLiteral("btHideUnnamed")); }
+    bool wifiScanning() const { return boolProp(QStringLiteral("wifiScanning")); }
+    bool btScanning() const { return boolProp(QStringLiteral("btScanning")); }
 
-    bool fullscreenActive() const { return boolProp("fullscreenActive"); }
-    bool fullscreenHidden() const { return boolProp("fullscreenHidden"); }
-    bool cursorPeek() const { return boolProp("cursorPeek"); }
-    bool gameCursorBlocked() const { return boolProp("gameCursorBlocked"); }
-    bool gamePointerGrabbed() const { return boolProp("gamePointerGrabbed"); }
+    bool fullscreenActive() const { return boolProp(QStringLiteral("fullscreenActive")); }
+    bool fullscreenHidden() const { return boolProp(QStringLiteral("fullscreenHidden")); }
+    bool cursorPeek() const { return boolProp(QStringLiteral("cursorPeek")); }
+    bool gameCursorBlocked() const { return boolProp(QStringLiteral("gameCursorBlocked")); }
+    bool gamePointerGrabbed() const { return boolProp(QStringLiteral("gamePointerGrabbed")); }
     QUrl gamescopeCursorImage() const { return m_gamescopeCursorImage; }
     QPointF gamescopeCursorPosition() const;
     bool gamescopeCursorVisible() const;
-    bool desktopFocused() const { return boolProp("desktopFocused"); }
-    bool desktopTypeSearch() const { return boolProp("desktopTypeSearch", true); }
-    bool searchForced() const { return boolProp("searchForced"); }
-    double fsCursorX() const { return dblProp("fsCursorX"); }
-    double fsCursorY() const { return dblProp("fsCursorY"); }
-    bool fsCursorVisible() const { return boolProp("fsCursorVisible"); }
+    bool desktopFocused() const { return boolProp(QStringLiteral("desktopFocused")); }
+    bool desktopTypeSearch() const { return boolProp(QStringLiteral("desktopTypeSearch"), true); }
+    bool searchForced() const { return boolProp(QStringLiteral("searchForced")); }
+    double fsCursorX() const { return dblProp(QStringLiteral("fsCursorX")); }
+    double fsCursorY() const { return dblProp(QStringLiteral("fsCursorY")); }
+    bool fsCursorVisible() const { return boolProp(QStringLiteral("fsCursorVisible")); }
 
-    QString searchQuery() const { return strProp("searchQuery"); }
-    QVariantList searchResults() const { return listProp("searchResults"); }
-    int searchWidth() const { return intProp("searchWidth", 260); }
-    QString sliderIcon() const { return strProp("sliderIcon", QStringLiteral("volume")); }
-    int sliderPct() const { return intProp("sliderPct", 75); }
-    QString sliderText() const { return strProp("sliderText", QStringLiteral("75%")); }
-    bool osdPopupActive() const { return boolProp("osdPopupActive"); }
-    QString dndGlowEffect() const { return strProp("dndGlowEffect", QStringLiteral("breathe_inner")); }
-    int dndGlowThickness() const { return intProp("dndGlowThickness", 3); }
-    int dndGlowSpeedMs() const { return intProp("dndGlowSpeedMs", 2100); }
-    QString dndGlowColor1() const { return strProp("dndGlowColor1", QStringLiteral("#89b4fa")); }
-    QString dndGlowColor2() const { return strProp("dndGlowColor2", QStringLiteral("#cba6f7")); }
-    QVariantList audioOutputs() const { return listProp("audioOutputs"); }
-    QVariantList audioInputs() const { return listProp("audioInputs"); }
-    int micPct() const { return intProp("micPct", 75); }
-    bool micMuted() const { return boolProp("micMuted"); }
-    bool audioScanning() const { return boolProp("audioScanning"); }
-    QString notifTitle() const { return strProp("notifTitle"); }
-    QString notifBody() const { return strProp("notifBody"); }
-    QString notifIconUrl() const { return strProp("notifIconUrl"); }
-    int notifDbusId() const { return intProp("notifDbusId"); }
-    QVariantList notifActions() const { return listProp("notifActions"); }
-    bool notifClickActivate() const { return boolProp("notifClickActivate", true); }
+    QString searchQuery() const { return strProp(QStringLiteral("searchQuery")); }
+    QVariantList searchResults() const { return listProp(QStringLiteral("searchResults")); }
+    int searchWidth() const { return intProp(QStringLiteral("searchWidth"), 260); }
+    QString sliderIcon() const { return strProp(QStringLiteral("sliderIcon"), QStringLiteral("volume")); }
+    int sliderPct() const { return intProp(QStringLiteral("sliderPct"), 75); }
+    QString sliderText() const { return strProp(QStringLiteral("sliderText"), QStringLiteral("75%")); }
+    bool osdPopupActive() const { return boolProp(QStringLiteral("osdPopupActive")); }
+    QString dndGlowEffect() const { return strProp(QStringLiteral("dndGlowEffect"), QStringLiteral("breathe_inner")); }
+    int dndGlowThickness() const { return intProp(QStringLiteral("dndGlowThickness"), 3); }
+    int dndGlowSpeedMs() const { return intProp(QStringLiteral("dndGlowSpeedMs"), 2100); }
+    QString dndGlowColor1() const { return strProp(QStringLiteral("dndGlowColor1"), QStringLiteral("#89b4fa")); }
+    QString dndGlowColor2() const { return strProp(QStringLiteral("dndGlowColor2"), QStringLiteral("#cba6f7")); }
+    QVariantList audioOutputs() const { return listProp(QStringLiteral("audioOutputs")); }
+    QVariantList audioInputs() const { return listProp(QStringLiteral("audioInputs")); }
+    int micPct() const { return intProp(QStringLiteral("micPct"), 75); }
+    bool micMuted() const { return boolProp(QStringLiteral("micMuted")); }
+    bool audioScanning() const { return boolProp(QStringLiteral("audioScanning")); }
+    QString notifTitle() const { return strProp(QStringLiteral("notifTitle")); }
+    QString notifBody() const { return strProp(QStringLiteral("notifBody")); }
+    QString notifIconUrl() const { return strProp(QStringLiteral("notifIconUrl")); }
+    int notifDbusId() const { return intProp(QStringLiteral("notifDbusId")); }
+    QVariantList notifActions() const { return listProp(QStringLiteral("notifActions")); }
+    bool notifClickActivate() const { return boolProp(QStringLiteral("notifClickActivate"), true); }
 
-    bool hasMedia() const { return boolProp("hasMedia"); }
-    bool isPlaying() const { return boolProp("isPlaying"); }
-    QString trackTitle() const { return strProp("trackTitle"); }
-    QString trackArtist() const { return strProp("trackArtist"); }
-    QString trackArt() const { return strProp("trackArt"); }
-    QString playerIconUrl() const { return strProp("playerIconUrl"); }
-    QString coverColor1() const { return strProp("coverColor1", QStringLiteral("#89b4fa")); }
-    QString coverColor2() const { return strProp("coverColor2", QStringLiteral("#cba6f7")); }
-    int trackPosSec() const { return intProp("trackPosSec"); }
-    int trackLenSec() const { return intProp("trackLenSec"); }
-    QString trackPosText() const { return strProp("trackPosText", QStringLiteral("00:00")); }
-    QString trackLenText() const { return strProp("trackLenText", QStringLiteral("00:00")); }
-    double trackProgressRatio() const { return dblProp("trackProgressRatio"); }
+    bool hasMedia() const { return boolProp(QStringLiteral("hasMedia")); }
+    bool isPlaying() const { return boolProp(QStringLiteral("isPlaying")); }
+    QString trackTitle() const { return strProp(QStringLiteral("trackTitle")); }
+    QString trackArtist() const { return strProp(QStringLiteral("trackArtist")); }
+    QString trackArt() const { return strProp(QStringLiteral("trackArt")); }
+    QString playerIconUrl() const { return strProp(QStringLiteral("playerIconUrl")); }
+    QString coverColor1() const { return strProp(QStringLiteral("coverColor1"), QStringLiteral("#89b4fa")); }
+    QString coverColor2() const { return strProp(QStringLiteral("coverColor2"), QStringLiteral("#cba6f7")); }
+    int trackPosSec() const { return intProp(QStringLiteral("trackPosSec")); }
+    int trackLenSec() const { return intProp(QStringLiteral("trackLenSec")); }
+    QString trackPosText() const { return strProp(QStringLiteral("trackPosText"), QStringLiteral("00:00")); }
+    QString trackLenText() const { return strProp(QStringLiteral("trackLenText"), QStringLiteral("00:00")); }
+    double trackProgressRatio() const { return dblProp(QStringLiteral("trackProgressRatio")); }
 
-    QString primaryTaskKind() const { return strProp("primaryTaskKind", QStringLiteral("clock")); }
-    QVariantList secondaryTasks() const { return listProp("secondaryTasks"); }
-    bool expandedShowClock() const { return boolProp("expandedShowClock"); }
-    QVariantList expandedBackTasks() const { return listProp("expandedBackTasks"); }
-    QString todayDateStr() const { return strProp("todayDateStr"); }
-    QString secondaryIconUrl() const { return strProp("secondaryIconUrl"); }
-    bool secondaryIsClock() const { return boolProp("secondaryIsClock"); }
+    QString primaryTaskKind() const { return strProp(QStringLiteral("primaryTaskKind"), QStringLiteral("clock")); }
+    QVariantList secondaryTasks() const { return listProp(QStringLiteral("secondaryTasks")); }
+    bool expandedShowClock() const { return boolProp(QStringLiteral("expandedShowClock")); }
+    QVariantList expandedBackTasks() const { return listProp(QStringLiteral("expandedBackTasks")); }
+    QString todayDateStr() const { return strProp(QStringLiteral("todayDateStr")); }
+    QString secondaryIconUrl() const { return strProp(QStringLiteral("secondaryIconUrl")); }
+    bool secondaryIsClock() const { return boolProp(QStringLiteral("secondaryIsClock")); }
 
-    int volPct() const { return intProp("volPct", 75); }
-    bool volMuted() const { return boolProp("volMuted"); }
-    int briPct() const { return intProp("briPct", 75); }
-    bool wifiOn() const { return boolProp("wifiOn", true); }
-    QString wifiSsid() const { return strProp("wifiSsid"); }
-    int wifiSignalPct() const { return intProp("wifiSignalPct"); }
-    bool btOn() const { return boolProp("btOn", true); }
-    int btConnectedCount() const { return intProp("btConnectedCount"); }
-    QString btConnectedName() const { return strProp("btConnectedName"); }
-    int btBatteryPct() const { return intProp("btBatteryPct", -1); }
-    bool darkTheme() const { return boolProp("darkTheme", true); }
-    bool hotspotOn() const { return boolProp("hotspotOn"); }
-    bool nightLightOn() const { return boolProp("nightLightOn"); }
-    bool caffeineOn() const { return boolProp("caffeineOn"); }
-    QString powerProfile() const { return strProp("powerProfile", QStringLiteral("balanced")); }
-    bool airplaneOn() const { return boolProp("airplaneOn"); }
-    bool dndOn() const { return boolProp("dndOn"); }
-    int batPct() const { return intProp("batPct", 100); }
-    bool batCharging() const { return boolProp("batCharging"); }
-    int cpuPct() const { return intProp("cpuPct"); }
-    int ramPct() const { return intProp("ramPct"); }
-    bool showBattery() const { return boolProp("showBattery", true); }
-    bool hasSystemStats() const { return boolProp("hasSystemStats", true); }
-    QString headerStatusText() const { return strProp("headerStatusText", QStringLiteral("DynaIS")); }
-    QString compactStatusText() const { return strProp("compactStatusText", QStringLiteral("DynaIS")); }
+    int volPct() const { return intProp(QStringLiteral("volPct"), 75); }
+    bool volMuted() const { return boolProp(QStringLiteral("volMuted")); }
+    int briPct() const { return intProp(QStringLiteral("briPct"), 75); }
+    bool wifiOn() const { return boolProp(QStringLiteral("wifiOn"), true); }
+    QString wifiSsid() const { return strProp(QStringLiteral("wifiSsid")); }
+    int wifiSignalPct() const { return intProp(QStringLiteral("wifiSignalPct")); }
+    bool btOn() const { return boolProp(QStringLiteral("btOn"), true); }
+    int btConnectedCount() const { return intProp(QStringLiteral("btConnectedCount")); }
+    QString btConnectedName() const { return strProp(QStringLiteral("btConnectedName")); }
+    int btBatteryPct() const { return intProp(QStringLiteral("btBatteryPct"), -1); }
+    bool darkTheme() const { return boolProp(QStringLiteral("darkTheme"), true); }
+    bool hotspotOn() const { return boolProp(QStringLiteral("hotspotOn")); }
+    bool nightLightOn() const { return boolProp(QStringLiteral("nightLightOn")); }
+    bool caffeineOn() const { return boolProp(QStringLiteral("caffeineOn")); }
+    QString powerProfile() const { return strProp(QStringLiteral("powerProfile"), QStringLiteral("balanced")); }
+    bool airplaneOn() const { return boolProp(QStringLiteral("airplaneOn")); }
+    bool dndOn() const { return boolProp(QStringLiteral("dndOn")); }
+    int batPct() const { return intProp(QStringLiteral("batPct"), 100); }
+    bool batCharging() const { return boolProp(QStringLiteral("batCharging")); }
+    int cpuPct() const { return intProp(QStringLiteral("cpuPct")); }
+    int ramPct() const { return intProp(QStringLiteral("ramPct")); }
+    bool showBattery() const { return boolProp(QStringLiteral("showBattery"), true); }
+    bool hasSystemStats() const { return boolProp(QStringLiteral("hasSystemStats"), true); }
+    QString headerStatusText() const { return strProp(QStringLiteral("headerStatusText"), QStringLiteral("DynaIS")); }
+    QString compactStatusText() const { return strProp(QStringLiteral("compactStatusText"), QStringLiteral("DynaIS")); }
 
-    QVariantList shortcuts() const { return listProp("shortcuts"); }
-    QVariantList taskList() const { return listProp("taskList"); }
-    QString taskSort() const { return strProp("taskSort", QStringLiteral("cpu")); }
-    QString netTotalText() const { return strProp("netTotalText", QStringLiteral("0 B/s")); }
-    QVariantList powerButtons() const { return listProp("powerButtons"); }
-    bool powerCompact() const { return boolProp("powerCompact"); }
-    QVariantList notifHistory() const { return listProp("notifHistory"); }
-    QVariantList mutedNotifApps() const { return listProp("mutedNotifApps"); }
-    QString calMonthTitle() const { return strProp("calMonthTitle"); }
-    QVariantList calWeekdayHeaders() const { return listProp("calWeekdayHeaders"); }
-    QVariantList calDays() const { return listProp("calDays"); }
-    QString calSelectedDateText() const { return strProp("calSelectedDateText"); }
-    QVariantList calSelectedEvents() const { return listProp("calSelectedEvents"); }
+    QVariantList shortcuts() const { return listProp(QStringLiteral("shortcuts")); }
+    QVariantList taskList() const { return listProp(QStringLiteral("taskList")); }
+    QString taskSort() const { return strProp(QStringLiteral("taskSort"), QStringLiteral("cpu")); }
+    QString netTotalText() const { return strProp(QStringLiteral("netTotalText"), QStringLiteral("—")); }
+    QVariantList powerButtons() const { return listProp(QStringLiteral("powerButtons")); }
+    bool powerCompact() const { return boolProp(QStringLiteral("powerCompact")); }
+    QVariantList notifHistory() const { return listProp(QStringLiteral("notifHistory")); }
+    QVariantList mutedNotifApps() const { return listProp(QStringLiteral("mutedNotifApps")); }
+    QString calMonthTitle() const { return strProp(QStringLiteral("calMonthTitle")); }
+    QVariantList calWeekdayHeaders() const { return listProp(QStringLiteral("calWeekdayHeaders")); }
+    QVariantList calDays() const { return listProp(QStringLiteral("calDays")); }
+    QString calSelectedDateText() const { return strProp(QStringLiteral("calSelectedDateText")); }
+    QVariantList calSelectedEvents() const { return listProp(QStringLiteral("calSelectedEvents")); }
 
-    QVariantList ccTabOrder() const { return listProp("ccTabOrder"); }
-    QVariantList ccControlsTiles() const { return listProp("ccControlsTiles"); }
-    QVariantList ccAppsTiles() const { return listProp("ccAppsTiles"); }
-    QString ccControlsTileStyle() const { return strProp("ccControlsTileStyle", QStringLiteral("normal")); }
-    QString ccAppsTileStyle() const { return strProp("ccAppsTileStyle", QStringLiteral("normal")); }
-    QVariantList ccControlsSections() const { return listProp("ccControlsSections"); }
-    QVariantList ccAppsSections() const { return listProp("ccAppsSections"); }
-    QString ccShortcutSize() const { return strProp("ccShortcutSize", QStringLiteral("normal")); }
-    QString defaultCcTab() const { return strProp("defaultCcTab", QStringLiteral("controls")); }
-    bool showShortcutLabels() const { return boolProp("showShortcutLabels", true); }
-    bool showCcTileLabels() const { return boolProp("showCcTileLabels", true); }
-    QString ccBtnAnim() const { return strProp("ccBtnAnim", QStringLiteral("bounce")); }
-    int ccBtnAnimSpeedMs() const { return intProp("ccBtnAnimSpeedMs", 240); }
-    QVariantList displayOutputs() const { return listProp("displayOutputs"); }
-    bool displayScanning() const { return boolProp("displayScanning"); }
-    int displayConfirmSec() const { return intProp("displayConfirmSec", 0); }
-    bool clock24h() const { return boolProp("clock24h", true); }
-    QString clockFontUrl() const { return strProp("clockFontUrl"); }
-    QString clockFontFamily() const { return strProp("clockFontFamily"); }
-    QVariantMap tr() const { return mapProp("tr"); }
+    QVariantList ccTabOrder() const { return listProp(QStringLiteral("ccTabOrder")); }
+    QVariantList ccControlsTiles() const { return listProp(QStringLiteral("ccControlsTiles")); }
+    QVariantList ccAppsTiles() const { return listProp(QStringLiteral("ccAppsTiles")); }
+    QString ccControlsTileStyle() const { return strProp(QStringLiteral("ccControlsTileStyle"), QStringLiteral("normal")); }
+    QString ccAppsTileStyle() const { return strProp(QStringLiteral("ccAppsTileStyle"), QStringLiteral("normal")); }
+    QVariantList ccControlsSections() const { return listProp(QStringLiteral("ccControlsSections")); }
+    QVariantList ccAppsSections() const { return listProp(QStringLiteral("ccAppsSections")); }
+    QString ccShortcutSize() const { return strProp(QStringLiteral("ccShortcutSize"), QStringLiteral("normal")); }
+    QString defaultCcTab() const { return strProp(QStringLiteral("defaultCcTab"), QStringLiteral("controls")); }
+    bool showShortcutLabels() const { return boolProp(QStringLiteral("showShortcutLabels"), true); }
+    bool showCcTileLabels() const { return boolProp(QStringLiteral("showCcTileLabels"), true); }
+    QString ccBtnAnim() const { return strProp(QStringLiteral("ccBtnAnim"), QStringLiteral("bounce")); }
+    int ccBtnAnimSpeedMs() const { return intProp(QStringLiteral("ccBtnAnimSpeedMs"), 240); }
+    QVariantList displayOutputs() const { return listProp(QStringLiteral("displayOutputs")); }
+    bool displayScanning() const { return boolProp(QStringLiteral("displayScanning")); }
+    int displayConfirmSec() const { return intProp(QStringLiteral("displayConfirmSec"), 0); }
+    bool clock24h() const { return boolProp(QStringLiteral("clock24h"), true); }
+    QString clockFontUrl() const { return strProp(QStringLiteral("clockFontUrl")); }
+    QString clockFontFamily() const { return strProp(QStringLiteral("clockFontFamily")); }
+    QVariantMap tr() const { return mapProp(QStringLiteral("tr")); }
 
-    int marginTop() const { return intProp("marginTop", 6); }
-    int idleWidth() const { return intProp("idleWidth", 92); }
-    int idleHeight() const { return intProp("idleHeight", 24); }
-    double scaleFactor() const { return dblProp("scaleFactor", 1.0); }
-    int animDuration() const { return intProp("animDuration", 220); }
-    QString mediaEffect() const { return strProp("mediaEffect", QStringLiteral("prism")); }
-    bool hoverExpand() const { return boolProp("hoverExpand", true); }
-    QString mediaCcClickMode() const { return strProp("mediaCcClickMode", QStringLiteral("double")); }
-    QString bgColor() const { return strProp("bgColor", QStringLiteral("#0d0e13")); }
-    double bgOpacity() const { return dblProp("bgOpacity", 0.95); }
-    QString accentColor() const { return strProp("accentColor", QStringLiteral("#89b4fa")); }
-    QString textColor() const { return strProp("textColor", QStringLiteral("#f8fafc")); }
-    int fontSize() const { return intProp("fontSize", 11); }
-    bool reduceMotion() const { return boolProp("reduceMotion"); }
+    int marginTop() const { return intProp(QStringLiteral("marginTop"), 6); }
+    int idleWidth() const { return intProp(QStringLiteral("idleWidth"), 92); }
+    int idleHeight() const { return intProp(QStringLiteral("idleHeight"), 24); }
+    double scaleFactor() const { return dblProp(QStringLiteral("scaleFactor"), 1.0); }
+    int animDuration() const { return intProp(QStringLiteral("animDuration"), 220); }
+    QString mediaEffect() const { return strProp(QStringLiteral("mediaEffect"), QStringLiteral("aurora")); }
+    bool hoverExpand() const { return boolProp(QStringLiteral("hoverExpand"), true); }
+    QString mediaCcClickMode() const { return strProp(QStringLiteral("mediaCcClickMode"), QStringLiteral("double")); }
+    QString bgColor() const { return strProp(QStringLiteral("bgColor"), QStringLiteral("#0d0e13")); }
+    double bgOpacity() const { return dblProp(QStringLiteral("bgOpacity"), 0.95); }
+    QString accentColor() const { return strProp(QStringLiteral("accentColor"), QStringLiteral("#89b4fa")); }
+    QString textColor() const { return strProp(QStringLiteral("textColor"), QStringLiteral("#f8fafc")); }
+    int fontSize() const { return intProp(QStringLiteral("fontSize"), 11); }
+    bool reduceMotion() const { return boolProp(QStringLiteral("reduceMotion")); }
     double screenRefreshRate() const { return m_refreshRate; }
     int frameIntervalMs() const {
         double hz = m_refreshRate > 1.0 ? m_refreshRate : 60.0;
@@ -391,6 +392,7 @@ public:
     int screenTopInset() const { return m_screenTopInset; }
 
     // Invokable Slots (100% parity with QML Bridge.* calls)
+    Q_INVOKABLE void trimClosedCenter();
     Q_INVOKABLE void setInputRegion(int x, int y, int w, int h);
     Q_INVOKABLE void setFullscreen(bool isFs);
     Q_INVOKABLE void setFullscreenInfo(bool isFs, const QString &winClass);
@@ -494,6 +496,7 @@ signals:
     void stateChanged();
     void configChanged();
     void mediaChanged();
+    void mediaProgressChanged();
     void systemChanged();
     void shortcutsChanged();
     void wifiListChanged();
@@ -513,6 +516,8 @@ signals:
     void displayListChanged();
 
 private slots:
+    void mediaOwnerChanged(const QString &name, const QString &oldOwner, const QString &newOwner);
+    void mediaUpdated();
     void updateScreenRefreshRate();
     void scheduleLayerSurfaceRecovery();
     void onKGlobalAccelPressed(const QString &componentUnique, const QString &actionUnique, qlonglong timestamp);
@@ -520,6 +525,8 @@ private slots:
 
 private:
     void callRust(const char *method, const QVariantList &args = QVariantList());
+    void syncMediaTimer();
+    bool m_mediaWatchStarted = false;
     void syncGamescopeInput();
     void stopGamescopeInput();
     void onGamescopeInputMessage(const QJsonArray &message);
@@ -548,7 +555,7 @@ private:
     QUrl m_gamescopeCursorImage;
     QPointF m_gamescopeMousePosition;
     QPointF m_gamescopeCursorHotspot;
-    QVariantMap m_props;
+    QHash<QString, QVariant> m_props;
     QMap<int, QTimer *> m_timers;
 };
 
