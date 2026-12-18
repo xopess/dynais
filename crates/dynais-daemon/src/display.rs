@@ -1,12 +1,13 @@
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::{c_char, CString};
+use std::ffi::CString;
 use std::process::{Command, Stdio};
 
 use dynais_core::desktop::which_bin;
 
-use crate::ffi::{qt_mutter_apply, qt_mutter_collect_json};
+mod mutter;
+use crate::ffi::qt_mutter_apply;
 
 fn cmd_c(bin: &std::path::Path) -> Command {
     let mut c = Command::new(bin);
@@ -244,100 +245,7 @@ fn outputs_to_json(outputs: &[OutputEntry]) -> Vec<Value> {
     arr
 }
 
-fn query_mutter() -> Option<Vec<OutputEntry>> {
-    let mut buf = vec![0u8; 131072];
-    let n = unsafe { qt_mutter_collect_json(buf.as_mut_ptr() as *mut c_char, buf.len()) };
-    if n == 0 {
-        return None;
-    }
-    let arr: Vec<Value> = serde_json::from_slice(&buf[..n]).ok()?;
-    let mut res = Vec::new();
-    for o in arr {
-        let name = o
-            .get("connector")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if name.is_empty() {
-            continue;
-        }
-        let cur_hw_id = o
-            .get("curModeId")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let cur_scale = o.get("curScale").and_then(|v| v.as_f64()).unwrap_or(1.0);
-        let tr_num = o.get("curTransform").and_then(|v| v.as_i64()).unwrap_or(0);
-        let cur_rot = match tr_num {
-            1 | 5 => "left",
-            2 | 7 => "inverted",
-            3 | 6 => "right",
-            _ => "normal",
-        }
-        .to_string();
-
-        let mut raw_modes = Vec::new();
-        let mut mutter_scales: Vec<f64> = Vec::new();
-        if let Some(marr) = o.get("modes").and_then(|v| v.as_array()) {
-            for m in marr {
-                let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let w = m.get("width").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let h = m.get("height").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let raw_hz = m.get("hz").and_then(|v| v.as_f64()).unwrap_or(60.0);
-                let is_vrr = m.get("isVrr").and_then(|v| v.as_bool()).unwrap_or(false);
-                if id.is_empty() || w <= 0 || h <= 0 {
-                    continue;
-                }
-                if mutter_scales.is_empty() {
-                    if let Some(sarr) = m.get("scales").and_then(|v| v.as_array()) {
-                        for sv in sarr {
-                            if let Some(sf) = sv.as_f64() {
-                                mutter_scales.push(sf);
-                            }
-                        }
-                    }
-                }
-                let (hz, hz_label) = fmt_hz(raw_hz);
-                raw_modes.push(ModeEntry {
-                    id,
-                    width: w,
-                    height: h,
-                    hz,
-                    hz_label,
-                    is_vrr,
-                });
-            }
-        }
-        if raw_modes.is_empty() {
-            continue;
-        }
-        let default_scales = [1.0, 1.25, 1.5, 2.0];
-        let use_scales = if mutter_scales.is_empty() {
-            &default_scales[..]
-        } else {
-            &mutter_scales[..]
-        };
-        let (modes, cur_res, cur_hz_num, cur_hz_label, cur_mode_id) =
-            expand_wayland_scaled_modes(&raw_modes, &cur_hw_id, cur_scale, use_scales);
-
-        if !modes.is_empty() {
-            res.push(OutputEntry {
-                backend: "mutter".to_string(),
-                name,
-                cur_res,
-                cur_hz_num,
-                cur_hz_label,
-                cur_mode_id,
-                cur_rot,
-                modes,
-            });
-        }
-    }
-    if res.is_empty() { None } else { Some(res) }
-}
-
-fn query_kscreen_doctor() -> Option<Vec<OutputEntry>> {
+fn query_kscreen_doctor() -> Option<Vec<Value>> {
     let bin = which_bin("kscreen-doctor")?;
     let out = cmd_c(&bin)
         .arg("-j")
@@ -348,12 +256,15 @@ fn query_kscreen_doctor() -> Option<Vec<OutputEntry>> {
         return None;
     }
     let root: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let outs = root.get("outputs")?.as_array()?;
+    kscreen_outputs(root.get("outputs")?.as_array()?)
+}
+
+fn kscreen_outputs(outs: &[Value]) -> Option<Vec<Value>> {
     let mut res = Vec::new();
     for o in outs {
         let connected = o.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
-        let enabled = o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-        if !connected || !enabled {
+        let enabled = o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+        if !connected {
             continue;
         }
         let name = o.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -407,7 +318,11 @@ fn query_kscreen_doctor() -> Option<Vec<OutputEntry>> {
             expand_wayland_scaled_modes(&raw_modes, &cur_hw_id, cur_scale, &kde_scales);
 
         if !modes.is_empty() {
-            res.push(OutputEntry {
+            let active_mode = raw_modes.iter().find(|m| m.id == cur_hw_id)
+                .or_else(|| raw_modes.iter().find(|m| Some(m.id.as_str()) == o["preferredModes"][0].as_str()))
+                .unwrap_or(&raw_modes[0]);
+            let panel_width = if matches!(rot_num, 2 | 8 | 32 | 128) { active_mode.height } else { active_mode.width };
+            let entry = OutputEntry {
                 backend: "kscreen".to_string(),
                 name,
                 cur_res,
@@ -416,7 +331,18 @@ fn query_kscreen_doctor() -> Option<Vec<OutputEntry>> {
                 cur_mode_id,
                 cur_rot,
                 modes,
-            });
+            };
+            let mut obj = outputs_to_json(std::slice::from_ref(&entry)).remove(0);
+            obj["enabled"] = json!(enabled);
+            obj["primary"] = json!(o["priority"] == 1);
+            obj["priority"] = o["priority"].clone();
+            obj["outputId"] = o["id"].clone();
+            obj["mirrorId"] = o["replicationSource"].clone();
+            obj["position"] = o["pos"].clone();
+            obj["logicalWidth"] = json!((f64::from(panel_width) / cur_scale.max(0.1)).round() as i64);
+            // KScreen serializes hdr (including false) only on HDR-capable outputs.
+            obj["hdr"] = o["hdr"].clone();
+            res.push(obj);
         }
     }
     if res.is_empty() { None } else { Some(res) }
@@ -690,15 +616,15 @@ pub fn collect_displays_json() -> Vec<Value> {
 
     // 1. GNOME / Ubuntu / Budgie / Cinnamon (Mutter / Muffin DisplayConfig D-Bus — Wayland & X11!)
     if de.contains("gnome") || de.contains("ubuntu") || de.contains("budgie") {
-        if let Some(outs) = query_mutter() {
-            return outputs_to_json(&outs);
+        if let Some(outs) = mutter::query() {
+            return outs;
         }
     }
 
     // 2. KDE Plasma (Wayland & X11)
     if de.contains("kde") || de.contains("plasma") {
         if let Some(outs) = query_kscreen_doctor() {
-            return outputs_to_json(&outs);
+            return outs;
         }
     }
 
@@ -710,11 +636,11 @@ pub fn collect_displays_json() -> Vec<Value> {
         if let Some(outs) = query_wlr_randr() {
             return outputs_to_json(&outs);
         }
-        if let Some(outs) = query_mutter() {
-            return outputs_to_json(&outs);
+        if let Some(outs) = mutter::query() {
+            return outs;
         }
         if let Some(outs) = query_kscreen_doctor() {
-            return outputs_to_json(&outs);
+            return outs;
         }
     }
 
@@ -722,11 +648,11 @@ pub fn collect_displays_json() -> Vec<Value> {
     if let Some(outs) = query_xrandr() {
         return outputs_to_json(&outs);
     }
-    if let Some(outs) = query_mutter() {
-        return outputs_to_json(&outs);
+    if let Some(outs) = mutter::query() {
+        return outs;
     }
     if let Some(outs) = query_kscreen_doctor() {
-        return outputs_to_json(&outs);
+        return outs;
     }
     Vec::new()
 }
@@ -857,5 +783,134 @@ pub fn apply_display_config(
             }
             false
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum DisplayChange {
+    Mode { backend: String, name: String, resolution: String, hz: f64, mode_id: String, rotation: String },
+    KScreen(Vec<String>),
+    Mutter(mutter::Change),
+}
+
+impl DisplayChange {
+    pub fn apply(&self) -> bool {
+        match self {
+            Self::Mode { backend, name, resolution, hz, mode_id, rotation } =>
+                apply_display_config(backend, name, resolution, *hz, mode_id, rotation),
+            Self::Mutter(change) => change.apply(),
+            Self::KScreen(args) => which_bin("kscreen-doctor").is_some_and(|bin|
+                cmd_c(&bin).args(args).status().is_ok_and(|status| status.success())),
+        }
+    }
+}
+
+// Build both halves from the same configuration; the compositor receives one atomic command.
+pub fn output_change(outputs: &[Value], name: &str, action: &str) -> Option<(DisplayChange, DisplayChange)> {
+    let target = outputs.iter().find(|o| o["name"] == name)?;
+    if target["backend"] == "mutter" { return mutter::plan(name, action); }
+    if target["backend"] != "kscreen" { return None; }
+    let mut apply = Vec::new();
+    let mut undo = Vec::new();
+    match action {
+        "hdr-on" | "hdr-off" => {
+            let old = target["hdr"].as_bool()?;
+            let on = action == "hdr-on";
+            if !target["enabled"].as_bool()? || old == on { return None; }
+            let hdr = |on| format!("output.{name}.hdr.{}", if on { "enable" } else { "disable" });
+            apply.push(hdr(on));
+            undo.push(hdr(old));
+        }
+        "primary" if outputs.len() > 1 && target["enabled"] == true && target["primary"] != true && target["mirrorId"] == 0 => {
+            let priority = target["priority"].as_u64()?;
+            let previous_primary = outputs.iter().find(|o| o["primary"] == true)?["name"].as_str()?;
+            apply.push(format!("output.{name}.priority.1"));
+            undo.push(if priority > 0 {
+                format!("output.{name}.priority.{priority}")
+            } else {
+                format!("output.{previous_primary}.priority.1")
+            });
+        }
+        "extend" | "mirror" if outputs.len() > 1 => {
+            let source = outputs.iter().find(|o| o["primary"] == true && o["enabled"] == true)?;
+            let source_id = source["outputId"].as_i64()?;
+            let source_name = source["name"].as_str()?;
+            let mut right = outputs.iter().filter(|o| o["enabled"] == true && o["mirrorId"] == 0)
+                .filter_map(|o| Some(o["position"]["x"].as_i64()? + o["logicalWidth"].as_i64()?)).max()?;
+            let top = source["position"]["y"].as_i64()?;
+            for out in outputs {
+                if out["outputId"] == source_id { continue; }
+                let prefix = format!("output.{}.", out["name"].as_str()?);
+                let active = out["enabled"].as_bool()?;
+                let old_source = out["mirrorId"].as_i64()?;
+                if !active {
+                    apply.push(format!("{prefix}enable"));
+                    undo.push(format!("{prefix}disable"));
+                }
+                let desired = if action == "mirror" { source_id } else { 0 };
+                if old_source != desired {
+                    let previous = if old_source == 0 { "none" } else {
+                        outputs.iter().find(|o| o["outputId"] == old_source)?["name"].as_str()?
+                    };
+                    let new_source = if desired == 0 { "none" } else { source_name };
+                    apply.push(format!("{prefix}mirror.{new_source}"));
+                    undo.push(format!("{prefix}mirror.{previous}"));
+                }
+                if action == "extend" && (!active || old_source != 0) {
+                    apply.push(format!("{prefix}position.{right},{top}"));
+                    right += out["logicalWidth"].as_i64()?;
+                }
+                if active && (old_source != desired) {
+                    let x = out["position"]["x"].as_i64()?;
+                    let y = out["position"]["y"].as_i64()?;
+                    undo.push(format!("{prefix}position.{x},{y}"));
+                }
+            }
+        }
+        _ => return None,
+    }
+    if apply.is_empty() { return None; }
+    Some((DisplayChange::KScreen(apply), DisplayChange::KScreen(undo)))
+}
+
+#[cfg(test)]
+mod output_option_tests {
+    use super::*;
+
+    fn connector(id: i32, name: &str) -> Value {
+        json!({"name":name,"id":id,"connected":true,"enabled":true,"priority":id,
+            "pos":{"x":(id-1)*960,"y":0},"replicationSource":0,"currentModeId":"1","scale":2,
+            "modes":[{"id":"1","size":{"width":1920,"height":1080},"refreshRate":60}]})
+    }
+
+    fn commands(change: DisplayChange) -> Vec<String> {
+        match change {
+            DisplayChange::KScreen(args) => args,
+            _ => panic!("expected a KScreen output option"),
+        }
+    }
+
+    #[test]
+    fn hdr_requires_a_reported_capability_and_restores_its_original_value() {
+        let mut hdmi = connector(1, "HDMI-1");
+        hdmi["hdr"] = json!(false);
+        let panel = connector(2, "eDP-1");
+        let outputs = kscreen_outputs(&[hdmi, panel]).unwrap();
+        assert!(output_change(&outputs, "eDP-1", "hdr-on").is_none());
+        let (apply, undo) = output_change(&outputs, "HDMI-1", "hdr-on").unwrap();
+        assert_eq!(commands(apply), ["output.HDMI-1.hdr.enable"]);
+        assert_eq!(commands(undo), ["output.HDMI-1.hdr.disable"]);
+        assert!(output_change(&outputs[..1], "HDMI-1", "mirror").is_none());
+    }
+
+    #[test]
+    fn extension_enables_a_connected_output_and_uses_logical_coordinates() {
+        let main = connector(1, "eDP-1");
+        let mut external = connector(2, "HDMI-1");
+        external["enabled"] = json!(false);
+        let outputs = kscreen_outputs(&[main, external]).unwrap();
+        let (apply, undo) = output_change(&outputs, "eDP-1", "extend").unwrap();
+        assert_eq!(commands(apply), ["output.HDMI-1.enable", "output.HDMI-1.position.960,0"]);
+        assert_eq!(commands(undo), ["output.HDMI-1.disable"]);
     }
 }

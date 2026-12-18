@@ -74,12 +74,13 @@ fn x11_qml(source: &str) -> String {
     fallback = out_lines.join("\n") + "\n";
     fallback.replace(
         "flags: Qt.FramelessWindowHint",
-        "x: Bridge.screenGeomX + Math.round((Bridge.screenGeomW - width) / 2)\n    y: Bridge.screenGeomY + Bridge.screenTopInset\n    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.BypassWindowManagerHint | (Bridge.fullscreenActive ? Qt.WindowDoesNotAcceptFocus : 0) | (Bridge.gamePointerGrabbed ? Qt.WindowTransparentForInput : 0)",
+        "x: Bridge.screenGeomX + Math.round((Bridge.screenGeomW - width) / 2)\n    y: Bridge.screenGeomY + (Bridge.fullscreenActive ? 0 : Bridge.screenTopInset)\n    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.BypassWindowManagerHint | (Bridge.fullscreenActive ? Qt.WindowDoesNotAcceptFocus : 0) | (Bridge.gamePointerGrabbed ? Qt.WindowTransparentForInput : 0)",
     )
 }
 
 fn build_qml_resources(out: &Path) {
     let source = fs::read_to_string("qml/main.qml").expect("Failed to read main QML");
+    fs::copy("qml/progress.frag.qsb", out.join("progress.frag.qsb")).expect("Failed to stage progress shader");
     fs::write(out.join("main.qml"), &source).expect("Failed to stage main QML");
     fs::write(out.join("fallback.qml"), x11_qml(&source)).expect("Failed to stage X11 QML");
     fs::write(
@@ -87,6 +88,7 @@ fn build_qml_resources(out: &Path) {
         r#"<RCC><qresource prefix="/dynais">
     <file>main.qml</file>
     <file>fallback.qml</file>
+    <file>progress.frag.qsb</file>
 </qresource></RCC>"#,
     )
     .expect("Failed to write the QML resource manifest");
@@ -142,13 +144,41 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/bridge_shim.cpp");
     println!("cargo:rerun-if-changed=cpp/gamescope_input.cpp");
     println!("cargo:rerun-if-changed=qml/main.qml");
+    println!("cargo:rerun-if-changed=qml/progress.frag.qsb");
     println!("cargo:rerun-if-env-changed=QT_MOC");
     println!("cargo:rerun-if-env-changed=QT_RCC");
 
-    let qt_pkgs = ["Qt6Core", "Qt6Gui", "Qt6Qml", "Qt6Quick", "Qt6DBus"];
-    let (cflags, libs) = pkg_config_flags(&qt_pkgs);
+    let qt_pkgs = ["Qt6Core", "Qt6Gui", "Qt6Qml", "Qt6Quick", "Qt6DBus", "xcb"];
+    let (mut cflags, mut libs) = pkg_config_flags(&qt_pkgs);
+    let gio = Command::new("pkg-config").args(["--exists", "gio-2.0"]).status().is_ok_and(|s| s.success());
+    if gio {
+        let (includes, flags) = pkg_config_flags(&["gio-2.0"]);
+        cflags.extend(includes);
+        libs.extend(flags);
+    }
+    println!("cargo:rerun-if-changed=cpp/progress_bus.cpp");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    // X11-only builds don't need the Wayland SDK.
+    let wayland = ["Qt6WaylandClient", "wayland-client"];
+    let with_order = Command::new("pkg-config").arg("--exists").args(wayland)
+        .status().is_ok_and(|status| status.success()) &&
+        Command::new("wayland-scanner").arg("--version").output().is_ok_and(|out| out.status.success());
+    if with_order {
+        let (flags, links) = pkg_config_flags(&wayland);
+        cflags.extend_from_slice(&flags);
+        libs.extend(links);
+        for (mode, file) in [("client-header", "output-order-client.h"), ("private-code", "output-order.c")] {
+            let status = Command::new("wayland-scanner").args([mode, "cpp/kde-output-order-v1.xml"])
+                .arg(out_dir.join(file)).status().expect("wayland-scanner");
+            assert!(status.success(), "Cannot generate the KDE output-order client");
+        }
+        let mut protocol = cc::Build::new();
+        for flag in flags { protocol.flag(&flag); }
+        protocol.file(out_dir.join("output-order.c")).compile("dynais_output_order");
+    }
+    println!("cargo:rerun-if-changed=cpp/output_order.h");
+    println!("cargo:rerun-if-changed=cpp/kde-output-order-v1.xml");
     build_qml_resources(&out_dir);
     let moc_bin = find_qt_tool("moc", "QT_MOC");
     let moc_out = out_dir.join("moc_bridge_shim.cpp");
@@ -177,7 +207,10 @@ fn main() {
         .include(&out_dir)
         .include("cpp")
         .file("cpp/bridge_shim.cpp")
-        .file("cpp/gamescope_input.cpp");
+        .file("cpp/gamescope_input.cpp")
+        .file("cpp/progress_bus.cpp");
+    if with_order { build.define("DYNAIS_HAVE_OUTPUT_ORDER", None); }
+    if gio { build.define("DYNAIS_HAVE_GIO", None); }
 
     for f in &cflags {
         build.flag(f);

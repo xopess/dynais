@@ -41,6 +41,8 @@ mod tests {
             time: "14:30".into(),
             title: "Rust Port".into(),
             done: false,
+            remind_before_min: 15,
+            reminded: false,
         }];
         let days = calendar::build_cal_days(2026, 11, "2026-11-29", &evs);
         assert_eq!(days.len(), 42);

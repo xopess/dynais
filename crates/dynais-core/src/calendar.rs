@@ -5,6 +5,10 @@ use std::path::PathBuf;
 
 use crate::config::config_dir;
 
+fn default_remind_before() -> i32 {
+    -1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalendarEvent {
     pub id: i64,
@@ -12,6 +16,46 @@ pub struct CalendarEvent {
     pub time: String,
     pub title: String,
     pub done: bool,
+    #[serde(default = "default_remind_before")]
+    pub remind_before_min: i32,
+    #[serde(default)]
+    pub reminded: bool,
+}
+
+pub fn event_timestamp_local(date: &str, time: &str) -> Option<i64> {
+    let mut dp = date.trim().split('-');
+    let y: i32 = dp.next()?.parse().ok()?;
+    let m: i32 = dp.next()?.parse().ok()?;
+    let d: i32 = dp.next()?.parse().ok()?;
+    let mut tp = time.trim().split(':');
+    let hh: i32 = tp.next()?.parse().ok()?;
+    let mm: i32 = tp.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(0..=23).contains(&hh) || !(0..=59).contains(&mm) {
+        return None;
+    }
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        tm.tm_year = y - 1900;
+        tm.tm_mon = m - 1;
+        tm.tm_mday = d;
+        tm.tm_hour = hh;
+        tm.tm_min = mm;
+        tm.tm_sec = 0;
+        tm.tm_isdst = -1;
+        let ts = libc::mktime(&mut tm);
+        if ts == -1 { None } else { Some(ts as i64) }
+    }
+}
+
+pub fn is_reminder_due(ev: &CalendarEvent, now_epoch: i64) -> bool {
+    if ev.done || ev.reminded || ev.remind_before_min < 0 || ev.time.trim().is_empty() {
+        return false;
+    }
+    let Some(ev_ts) = event_timestamp_local(&ev.date, &ev.time) else {
+        return false;
+    };
+    let remind_ts = ev_ts - (ev.remind_before_min as i64) * 60;
+    now_epoch >= remind_ts && now_epoch <= ev_ts + 300
 }
 
 /// Returns `(year, month 1..=12, day 1..=31, hour 0..=23, min 0..=59, sec 0..=60, weekday_mon0 0..=6)`
@@ -252,5 +296,40 @@ pub fn save_cal_events(events: &[CalendarEvent]) {
     let _ = fs::create_dir_all(&dir);
     if let Ok(txt) = serde_json::to_string_pretty(events) {
         let _ = fs::write(cal_events_path(), txt);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reminder_triggers_at_lead_time_and_respects_done_and_reminded() {
+        let ev = CalendarEvent {
+            id: 1,
+            date: "2026-12-20".into(),
+            time: "14:30".into(),
+            title: "Meeting".into(),
+            done: false,
+            remind_before_min: 15,
+            reminded: false,
+        };
+        let ev_ts = event_timestamp_local(&ev.date, &ev.time).unwrap();
+        assert!(!is_reminder_due(&ev, ev_ts - 16 * 60));
+        assert!(is_reminder_due(&ev, ev_ts - 15 * 60));
+        assert!(is_reminder_due(&ev, ev_ts));
+        assert!(!is_reminder_due(&ev, ev_ts + 600));
+
+        let mut done_ev = ev.clone();
+        done_ev.done = true;
+        assert!(!is_reminder_due(&done_ev, ev_ts - 15 * 60));
+
+        let mut rem_ev = ev.clone();
+        rem_ev.reminded = true;
+        assert!(!is_reminder_due(&rem_ev, ev_ts - 15 * 60));
+
+        let mut off_ev = ev;
+        off_ev.remind_before_min = -1;
+        assert!(!is_reminder_due(&off_ev, ev_ts));
     }
 }

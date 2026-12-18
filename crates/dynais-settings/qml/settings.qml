@@ -5,12 +5,12 @@ import QtQuick.Window
 
 Window {
     id: win
-    width: 960
+    width: 980
     height: 740
-    minimumWidth: 480
+    minimumWidth: 520
     minimumHeight: 560
     visible: true
-    color: "#11151c"
+    color: "#0c0f14"
     title: t("win_title", "DynaIS — Ayarlar")
 
     property int activeTab: 0
@@ -18,36 +18,93 @@ Window {
     property string scNameDraft: ""
     property string scIconDraft: "application-x-executable"
     property string scCmdDraft: ""
+    property string navFilter: ""
 
     function t(k, fallback) {
         return (Settings.tr && Settings.tr[k]) ? Settings.tr[k] : fallback;
     }
 
     readonly property bool compact: width < 720
-    readonly property color sidebarColor: "#151b24"
-    readonly property color surfaceColor: "#1a212c"
-    readonly property color fieldColor: "#222c3b"
-    readonly property color lineColor: "#303c4e"
-    readonly property color hoverColor: "#252f40"
-    readonly property color selectionColor: "#213650"
-    readonly property color accentColor: "#a8cfff"
-    readonly property color textColor: "#eef2f8"
-    readonly property color mutedColor: "#b2bfd0"
+    readonly property color sidebarColor: "#10141c"
+    readonly property color surfaceColor: "#151b25"
+    readonly property color fieldColor: "#1c2432"
+    readonly property color lineColor: "#232c3b"
+    readonly property color hoverColor: "#212a3a"
+    readonly property color accentColor: (Settings.cfg && Settings.cfg.accent_color && String(Settings.cfg.accent_color).startsWith("#"))
+        ? Settings.cfg.accent_color : "#89b4fa"
+    readonly property color selectionColor: Qt.rgba(accentColor.r, accentColor.g, accentColor.b, 0.15)
+    readonly property color textColor: "#f1f5f9"
+    readonly property color mutedColor: "#94a3b8"
     readonly property var categories: [
-        { title: t("settings_island", "Dinamik Ada"), page: islandPage },
-        { title: t("settings_theme", "Tema ve Renkler"), page: themesPage },
-        { title: t("tab_opt_controls", "Kontrol Merkezi"), page: controlsPage },
-        { title: t("settings_app_shortcuts", "Uygulama Kısayolları"), page: shortcutsPage },
-        { title: t("media", "Medya"), page: mediaPage },
-        { title: t("tab_opt_notifications", "Bildirimler"), page: notificationsPage },
-        { title: t("settings_search", "Arama ve Klavye"), page: searchPage },
-        { title: t("settings_power", "Güç ve Göstergeler"), page: powerPage },
-        { title: t("settings_general", "Genel"), page: generalPage }
+        { icon: "island", title: t("settings_island", "Dinamik Ada"), keywords: "ada island boyut size konum position saat clock font animasyon animation görünürlük visibility ölçek scale tam ekran fullscreen", page: islandPage },
+        { icon: "theme", title: t("settings_theme", "Tema ve Renkler"), keywords: "tema theme renk color opaklık opacity arka plan background vurgu accent ilerleme progress", page: themesPage },
+        { icon: "controls", title: t("tab_opt_controls", "Kontrol Merkezi"), keywords: "kontrol control panel bluetooth wifi düğme button animasyon animation pil battery cpu ram", page: controlsPage },
+        { icon: "shortcuts", title: t("settings_app_shortcuts", "Uygulama Kısayolları"), keywords: "kısayol shortcut uygulama app başlatıcı launcher komut command ikon icon", page: shortcutsPage },
+        { icon: "media", title: t("media", "Medya"), keywords: "medya media müzik music şarkı track oynatıcı player efekt effect albüm album", page: mediaPage },
+        { icon: "notifications", title: t("tab_opt_notifications", "Bildirimler"), keywords: "bildirim notification ışık light glow efekt effect rahatsız dnd", page: notificationsPage },
+        { icon: "search", title: t("settings_search", "Arama ve Klavye"), keywords: "arama search klavye keyboard kısayol hotkey tuş masaüstü desktop", page: searchPage },
+        { icon: "power", title: t("settings_power", "Güç ve Göstergeler"), keywords: "güç power kapat shutdown uyku sleep kilit lock ses volume parlaklık brightness şarj charge bar klasik classic tam dolgu fill", page: powerPage },
+        { icon: "general", title: t("settings_general", "Genel"), keywords: "genel general dil language yedek backup geri yükle restore güncelleme update servis service sürüm version", page: generalPage }
     ]
+
+    function categoryMatches(cat) {
+        var q = win.navFilter.trim().toLowerCase();
+        if (q === "") return true;
+        return cat.title.toLowerCase().indexOf(q) >= 0 || cat.keywords.indexOf(q) >= 0;
+    }
 
     onActiveTabChanged: {
         pageFlick.cancelFlick();
         pageFlick.contentY = 0;
+    }
+
+    component CatIcon: Image {
+        id: cico
+        property string kind: "island"
+        property color iconColor: win.mutedColor
+        width: 16
+        height: 16
+        fillMode: Image.PreserveAspectFit
+        smooth: true
+        asynchronous: true
+        sourceSize.width: 32
+        sourceSize.height: 32
+
+        function svgFor(k, colStr) {
+            var b = "";
+            if (k === "island") {
+                b = "<rect x='3' y='7.5' width='18' height='9' rx='4.5' fill='none' stroke='" + colStr + "' stroke-width='2'/>"
+                  + "<circle cx='8.5' cy='12' r='1.5' fill='" + colStr + "'/>";
+            } else if (k === "theme") {
+                b = "<path d='M12 3a9 9 0 0 0 0 18h1.5a2.5 2.5 0 0 0 0-5H12a2 2 0 0 1 0-4h4.5A4.5 4.5 0 0 0 12 3z' fill='none' stroke='" + colStr + "' stroke-width='1.9' stroke-linejoin='round'/>"
+                  + "<circle cx='8' cy='10' r='1.1' fill='" + colStr + "'/><circle cx='11.5' cy='7.5' r='1.1' fill='" + colStr + "'/><circle cx='15.5' cy='9' r='1.1' fill='" + colStr + "'/>";
+            } else if (k === "controls") {
+                b = "<path d='M4 7h16M4 17h16' stroke='" + colStr + "' stroke-width='2' stroke-linecap='round'/>"
+                  + "<circle cx='9' cy='7' r='2.5' fill='" + colStr + "'/><circle cx='15' cy='17' r='2.5' fill='" + colStr + "'/>";
+            } else if (k === "shortcuts") {
+                b = "<rect x='3.5' y='3.5' width='7' height='7' rx='2' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>"
+                  + "<rect x='13.5' y='3.5' width='7' height='7' rx='2' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>"
+                  + "<rect x='3.5' y='13.5' width='7' height='7' rx='2' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>"
+                  + "<rect x='13.5' y='13.5' width='7' height='7' rx='2' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>";
+            } else if (k === "media") {
+                b = "<path d='M9 17.5V6.5l10-2v11' fill='none' stroke='" + colStr + "' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/>"
+                  + "<circle cx='6.8' cy='17.5' r='2.3' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>"
+                  + "<circle cx='16.8' cy='15.5' r='2.3' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>";
+            } else if (k === "notifications") {
+                b = "<path d='M18 15.5H6l1.5-2V10a4.5 4.5 0 0 1 9 0v3.5z' fill='none' stroke='" + colStr + "' stroke-width='1.9' stroke-linejoin='round'/>"
+                  + "<path d='M10 18.5a2 2 0 0 0 4 0' fill='none' stroke='" + colStr + "' stroke-width='1.9' stroke-linecap='round'/>";
+            } else if (k === "search") {
+                b = "<circle cx='10.5' cy='10.5' r='6' fill='none' stroke='" + colStr + "' stroke-width='2'/>"
+                  + "<path d='M15.2 15.2L20 20' stroke='" + colStr + "' stroke-width='2' stroke-linecap='round'/>";
+            } else if (k === "power") {
+                b = "<path d='M12 3.5v7.5M17.2 6.8a7.5 7.5 0 1 1-10.4 0' fill='none' stroke='" + colStr + "' stroke-width='2' stroke-linecap='round'/>";
+            } else {
+                b = "<circle cx='12' cy='12' r='3' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>"
+                  + "<path d='M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2M5.8 5.8l1.4 1.4M16.8 16.8l1.4 1.4M18.2 5.8l-1.4 1.4M7.2 16.8l-1.4 1.4' stroke='" + colStr + "' stroke-width='1.9' stroke-linecap='round'/>";
+            }
+            return "data:image/svg+xml;utf8," + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>" + b + "</svg>");
+        }
+        source: svgFor(kind, iconColor.toString())
     }
 
     component ActionGrid: GridLayout {
@@ -63,8 +120,8 @@ Window {
         default property alias content: innerCol.data
 
         Layout.fillWidth: true
-        implicitHeight: outerCol.implicitHeight + 32
-        radius: 14
+        implicitHeight: outerCol.implicitHeight + 36
+        radius: 16
         color: win.surfaceColor
         border.width: 1
         border.color: win.lineColor
@@ -74,17 +131,17 @@ Window {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
-            anchors.margins: 16
-            spacing: 12
+            anchors.margins: 18
+            spacing: 14
 
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 4
+                spacing: 3
                 Label {
                     Layout.fillWidth: true
                     text: cardTitle
                     color: win.textColor
-                    font.pixelSize: 16
+                    font.pixelSize: 15
                     font.weight: Font.DemiBold
                     wrapMode: Text.WordWrap
                     Accessible.role: Accessible.Heading
@@ -93,7 +150,7 @@ Window {
                     Layout.fillWidth: true
                     text: cardSub
                     color: win.mutedColor
-                    font.pixelSize: 13
+                    font.pixelSize: 12
                     wrapMode: Text.WordWrap
                     visible: cardSub !== ""
                 }
@@ -102,7 +159,7 @@ Window {
             ColumnLayout {
                 id: innerCol
                 Layout.fillWidth: true
-                spacing: 4
+                spacing: 6
             }
         }
     }
@@ -116,10 +173,12 @@ Window {
         hoverEnabled: true
         focusPolicy: Qt.StrongFocus
         verticalPadding: 8
-        leftPadding: 10
-        rightPadding: 10
+        leftPadding: 12
+        rightPadding: 12
         spacing: 12
         implicitHeight: Math.max(44, implicitContentHeight + topPadding + bottomPadding)
+
+        HoverHandler { cursorShape: Qt.PointingHandCursor }
 
         contentItem: Text {
             rightPadding: toggle.indicator.width + toggle.spacing
@@ -131,29 +190,31 @@ Window {
         }
 
         indicator: Rectangle {
-            width: 42
-            height: 24
+            width: 40
+            height: 22
             x: toggle.width - width - toggle.rightPadding
             y: (toggle.height - height) / 2
             radius: height / 2
             color: toggle.checked ? win.accentColor : win.fieldColor
+            Behavior on color { enabled: !Settings.cfg.reduce_motion; ColorAnimation { duration: 140; easing.type: Easing.OutCubic } }
             border.width: 1
-            border.color: toggle.checked ? win.accentColor : "#65758a"
+            border.color: toggle.checked ? win.accentColor : "#3a4659"
 
             Rectangle {
                 width: 16
                 height: 16
-                x: toggle.checked ? parent.width - width - 4 : 4
+                x: toggle.checked ? parent.width - width - 3 : 3
                 anchors.verticalCenter: parent.verticalCenter
                 radius: width / 2
-                color: toggle.checked ? "#182943" : win.mutedColor
-                Behavior on x { NumberAnimation { duration: 120 } }
+                color: toggle.checked ? "#0d1320" : "#cbd5e1"
+                Behavior on x { enabled: !Settings.cfg.reduce_motion; NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
             }
         }
 
         background: Rectangle {
-            radius: 8
+            radius: 10
             color: toggle.hovered ? win.hoverColor : "transparent"
+            Behavior on color { enabled: !Settings.cfg.reduce_motion; ColorAnimation { duration: 100 } }
             border.width: toggle.visualFocus ? 1 : 0
             border.color: win.accentColor
         }
@@ -246,7 +307,7 @@ Window {
             M3Btn {
                 id: recordButton
                 Layout.maximumWidth: Math.max(120, hotkeyLayout.width / 2)
-                text: hkRow.recording ? win.t("hk_press", "Tuşa basın... (Esc: İptal)")
+                text: hkRow.recording ? win.t("hk_press", "Bir tuşa basın...")
                     : hkRow.shortcutText || win.t("hk_assign", "Tuş Ata")
                 Accessible.name: hkRow.label + " · " + text
                 kind: hkRow.recording ? "tonal" : "outline"
@@ -328,27 +389,27 @@ Window {
                     x: sldCtrl.leftPadding
                     y: sldCtrl.topPadding + sldCtrl.availableHeight / 2 - height / 2
                     implicitWidth: 200
-                    implicitHeight: 6
+                    implicitHeight: 5
                     width: sldCtrl.availableWidth
                     height: implicitHeight
-                    radius: 3
-                    color: "#33353C"
+                    radius: 2.5
+                    color: "#263041"
 
                     Rectangle {
                         width: sldCtrl.visualPosition * parent.width
                         height: parent.height
                         color: win.accentColor
-                        radius: 3
+                        radius: 2.5
                     }
                 }
                 handle: Rectangle {
                     x: sldCtrl.leftPadding + sldCtrl.visualPosition * (sldCtrl.availableWidth - width)
                     y: sldCtrl.topPadding + sldCtrl.availableHeight / 2 - height / 2
-                    implicitWidth: 18
-                    implicitHeight: 18
-                    radius: 9
-                    color: sldCtrl.pressed ? "#FFFFFF" : win.accentColor
-                    border.color: sldCtrl.visualFocus ? win.accentColor : "#182943"
+                    implicitWidth: sldCtrl.pressed ? 18 : 16
+                    implicitHeight: sldCtrl.pressed ? 18 : 16
+                    radius: width / 2
+                    color: sldCtrl.pressed ? "#ffffff" : win.accentColor
+                    border.color: "#0c0f14"
                     border.width: 2
                 }
             }
@@ -385,35 +446,51 @@ Window {
                 wrapMode: Text.WordWrap
             }
 
-            M3Btn {
-                text: "−"
-                kind: "outline"
-                enabledBtn: spBox.curVal > spBox.fromVal
-                Accessible.name: spBox.label + " −"
-                onClicked: spBox.changedTo(Math.max(spBox.fromVal, spBox.curVal - spBox.stepVal))
-            }
-
             Rectangle {
                 radius: 10
-                color: win.selectionColor
-                implicitWidth: Math.max(72, spValTxt.implicitWidth + 18)
-                implicitHeight: 28
-                Text {
-                    id: spValTxt
-                    anchors.centerIn: parent
-                    text: spBox.curVal + spBox.suffix
-                    color: win.accentColor
-                    font.pixelSize: 13
-                    font.bold: true
-                }
-            }
+                color: win.fieldColor
+                border.width: 1
+                border.color: win.lineColor
+                implicitWidth: stepPillRow.implicitWidth + 8
+                implicitHeight: 34
 
-            M3Btn {
-                text: "+"
-                kind: "outline"
-                enabledBtn: spBox.curVal < spBox.toVal
-                Accessible.name: spBox.label + " +"
-                onClicked: spBox.changedTo(Math.min(spBox.toVal, spBox.curVal + spBox.stepVal))
+                RowLayout {
+                    id: stepPillRow
+                    anchors.centerIn: parent
+                    spacing: 2
+
+                    M3Btn {
+                        text: "−"
+                        kind: "ghost"
+                        implicitHeight: 28
+                        leftPadding: 10
+                        rightPadding: 10
+                        enabledBtn: spBox.curVal > spBox.fromVal
+                        Accessible.name: spBox.label + " −"
+                        onClicked: spBox.changedTo(Math.max(spBox.fromVal, spBox.curVal - spBox.stepVal))
+                    }
+
+                    Text {
+                        id: spValTxt
+                        Layout.minimumWidth: 64
+                        horizontalAlignment: Text.AlignHCenter
+                        text: spBox.curVal + spBox.suffix
+                        color: win.accentColor
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                    }
+
+                    M3Btn {
+                        text: "+"
+                        kind: "ghost"
+                        implicitHeight: 28
+                        leftPadding: 10
+                        rightPadding: 10
+                        enabledBtn: spBox.curVal < spBox.toVal
+                        Accessible.name: spBox.label + " +"
+                        onClicked: spBox.changedTo(Math.min(spBox.toVal, spBox.curVal + spBox.stepVal))
+                    }
+                }
             }
         }
     }
@@ -444,16 +521,18 @@ Window {
         }
 
         background: Rectangle {
-            radius: 8
+            radius: 10
             color: {
-                if (btn.kind === "filled") return btn.down ? "#84b6ef" : btn.hovered ? "#c1ddff" : win.accentColor;
+                if (btn.kind === "filled") return btn.down ? Qt.darker(win.accentColor, 1.15) : btn.hovered ? Qt.lighter(win.accentColor, 1.08) : win.accentColor;
                 if (btn.kind === "error") return btn.hovered ? "#663944" : "#452b36";
+                if (btn.kind === "ghost") return btn.hovered ? win.hoverColor : "transparent";
                 if (btn.hovered) return win.hoverColor;
                 return btn.kind === "tonal" ? win.selectionColor : win.fieldColor;
             }
-            opacity: btn.enabled ? 1 : 0.55
-            border.width: 1
-            border.color: btn.visualFocus ? win.accentColor : win.lineColor
+            Behavior on color { enabled: !Settings.cfg.reduce_motion; ColorAnimation { duration: 110 } }
+            opacity: btn.enabled ? 1 : 0.48
+            border.width: btn.kind === "ghost" ? (btn.visualFocus ? 1 : 0) : 1
+            border.color: btn.visualFocus ? win.accentColor : (btn.kind === "filled" ? "transparent" : win.lineColor)
         }
 
         HoverHandler { cursorShape: btn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
@@ -617,8 +696,9 @@ Window {
         property int currentIdx: 0
         signal picked(int idx, var option)
 
+        readonly property bool useSegmented: comboRow.modelList && comboRow.modelList.length === 2
         Layout.fillWidth: true
-        implicitHeight: fields.implicitHeight + 10
+        implicitHeight: fields.implicitHeight + 8
 
         GridLayout {
             id: fields
@@ -626,24 +706,78 @@ Window {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             anchors.margins: 10
-            columns: width >= 480 ? 2 : 1
+            columns: width >= 460 ? 2 : 1
             columnSpacing: 16
-            rowSpacing: 6
+            rowSpacing: 8
 
             Label {
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                Layout.preferredWidth: fields.columns === 2 ? fields.width * 0.42 : fields.width
+                Layout.preferredWidth: fields.columns === 2 ? fields.width * 0.44 : fields.width
                 text: comboRow.label
                 color: win.textColor
                 font.pixelSize: 13
                 wrapMode: Text.WordWrap
             }
 
-            SettingsCombo {
+            // Sleek inline 2-option Segmented Control (zero dropdown clicks!)
+            Rectangle {
+                visible: comboRow.useSegmented
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                Layout.preferredWidth: fields.columns === 2 ? fields.width * 0.58 : fields.width
+                Layout.preferredWidth: fields.columns === 2 ? fields.width * 0.56 : fields.width
+                implicitHeight: 36
+                radius: 10
+                color: win.fieldColor
+                border.width: 1
+                border.color: win.lineColor
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.margins: 3
+                    spacing: 3
+
+                    Repeater {
+                        model: comboRow.useSegmented ? comboRow.modelList : []
+                        delegate: Rectangle {
+                            id: segBtn
+                            required property int index
+                            required property var modelData
+                            readonly property bool active: comboRow.currentIdx === index
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            radius: 7
+                            color: active ? win.accentColor : (segMa.containsMouse ? win.hoverColor : "transparent")
+                            Behavior on color { enabled: !Settings.cfg.reduce_motion; ColorAnimation { duration: 120; easing.type: Easing.OutCubic } }
+
+                            Text {
+                                anchors.centerIn: parent
+                                width: parent.width - 12
+                                text: segBtn.modelData.label || ""
+                                color: segBtn.active ? "#0d1320" : win.textColor
+                                font.pixelSize: 12
+                                font.weight: segBtn.active ? Font.DemiBold : Font.Normal
+                                horizontalAlignment: Text.AlignHCenter
+                                elide: Text.ElideRight
+                            }
+
+                            MouseArea {
+                                id: segMa
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: comboRow.picked(segBtn.index, segBtn.modelData)
+                            }
+                        }
+                    }
+                }
+            }
+
+            SettingsCombo {
+                visible: !comboRow.useSegmented
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: fields.columns === 2 ? fields.width * 0.56 : fields.width
                 model: comboRow.modelList
                 textRole: "label"
                 currentIndex: comboRow.currentIdx
@@ -707,13 +841,13 @@ Window {
                 }
 
                 M3ToggleRow {
-                    label: win.t("tgl_fs_hide", "Tam ekran uygulamalarda gizle, imleç yaklaşınca ve bildirimde göster")
+                    label: win.t("tgl_fs_hide", "Tam ekranda gizle, imleç yaklaşınca göster")
                     checked: Settings.cfg.hide_in_fullscreen !== false
                     onToggled: Settings.setBoolKey("hide_in_fullscreen", checked)
                 }
                 M3ToggleRow {
                     visible: Settings.cfg.hide_in_fullscreen !== false
-                    label: win.t("tgl_browser_fs_show", "Tarayıcılarda tam ekran video izlerken Dinamik Ada'yı göster")
+                    label: win.t("tgl_browser_fs_show", "Tarayıcıda tam ekran video izlerken adayı göster")
                     checked: Boolean(Settings.cfg.show_in_browser_fullscreen)
                     onToggled: Settings.setBoolKey("show_in_browser_fullscreen", checked)
                 }
@@ -756,7 +890,7 @@ Window {
                 cardTitle: win.t("settings_motion", "Animasyonlar")
 
                 M3ToggleRow {
-                    label: win.t("tgl_reduce_motion", "Animasyonları tamamen kapat")
+                    label: win.t("tgl_reduce_motion", "Animasyonları kapat")
                     checked: Boolean(Settings.cfg.reduce_motion)
                     onToggled: Settings.setBoolKey("reduce_motion", checked)
                 }
@@ -823,6 +957,62 @@ Window {
                     onClicked: Settings.pickColor("text_color", text)
                 }
             }
+
+            M3Card {
+                cardTitle: win.t("progress_appearance", "İlerleme Çubuğu")
+
+                M3ComboRow {
+                    label: win.t("progress_effect", "Efekt")
+                    readonly property var opts: [
+                        { label: win.t("progress_gradient", "Akan Gradyan"), value: "gradient" },
+                        { label: win.t("progress_wave", "Sıvı Dalga"), value: "wave" },
+                        { label: win.t("progress_shimmer", "Işıltı"), value: "shimmer" },
+                        { label: win.t("progress_neon", "Neon Nabız"), value: "neon" },
+                        { label: win.t("progress_particles", "Parçacık İzi"), value: "particles" },
+                        { label: win.t("fx_none", "Kapalı"), value: "none" }
+                    ]
+                    modelList: opts
+                    currentIdx: Math.max(0, opts.findIndex(item => item.value === Settings.cfg.progress_effect))
+                    onPicked: function(_, item) { Settings.setStrKey("progress_effect", item.value); }
+                }
+
+                M3ComboRow {
+                    label: win.t("progress_edge_effect", "Kenar efekti")
+                    readonly property var opts: [
+                        { label: win.t("fx_none", "Kapalı"), value: "none" },
+                        { label: win.t("fx_orbit", "Yörünge"), value: "orbit" },
+                        { label: win.t("fx_neon", "Neon"), value: "neon" },
+                        { label: win.t("fx_spectrum", "Spektrum"), value: "spectrum" }
+                    ]
+                    modelList: opts
+                    currentIdx: Math.max(0, opts.findIndex(item => item.value === Settings.cfg.progress_edge_effect))
+                    onPicked: function(_, item) { Settings.setStrKey("progress_edge_effect", item.value); }
+                }
+
+                M3ComboRow {
+                    label: win.t("progress_color", "Renk")
+                    modelList: [
+                        { label: win.t("progress_theme", "Tema rengi"), value: "theme" },
+                        { label: win.t("progress_custom", "Özel renk"), value: "custom" }
+                    ]
+                    currentIdx: Settings.cfg.progress_color_mode === "custom" ? 1 : 0
+                    onPicked: function(_, item) { Settings.setStrKey("progress_color_mode", item.value); }
+                }
+
+                ColorButton {
+                    visible: Settings.cfg.progress_color_mode === "custom"
+                    text: win.t("progress_custom", "Özel renk")
+                    colorValue: Settings.cfg.progress_custom_color || "#89b4fa"
+                    onClicked: Settings.pickColor("progress_custom_color", text)
+                }
+
+                M3Btn {
+                    Layout.fillWidth: true
+                    text: win.t("progress_preview", "Önizle")
+                    kind: "tonal"
+                    onClicked: Settings.sendPreviewCmd("PROGRESS_PREVIEW", "", "")
+                }
+            }
         }
     }
 
@@ -854,17 +1044,17 @@ Window {
                 }
 
                 M3ToggleRow {
-                    label: win.t("tgl_cc_outside_close", "Kontrol Merkezi harici bir yere tıklandığında otomatik kapat")
+                    label: win.t("tgl_cc_outside_close", "Dışarı tıklayınca Kontrol Merkezini kapat")
                     checked: Settings.cfg.cc_close_on_outside_click !== false
                     onToggled: Settings.setBoolKey("cc_close_on_outside_click", checked)
                 }
                 M3ToggleRow {
-                    label: win.t("tgl_show_cc_tile_labels", "Kontrol Merkezindeki butonların (Wi-Fi, Bluetooth vb.) altındaki yazıları göster")
+                    label: win.t("tgl_show_cc_tile_labels", "Butonların altında isim göster")
                     checked: Settings.cfg.show_cc_tile_labels !== false
                     onToggled: Settings.setBoolKey("show_cc_tile_labels", checked)
                 }
                 M3ToggleRow {
-                    label: win.t("tgl_bt_unnamed", "Bluetooth menüsünde ismi görünmeyen cihazları gizle")
+                    label: win.t("tgl_bt_unnamed", "İsmi olmayan Bluetooth cihazlarını gizle")
                     checked: Boolean(Settings.cfg.bt_hide_unnamed)
                     onToggled: Settings.setBoolKey("bt_hide_unnamed", checked)
                 }
@@ -872,17 +1062,17 @@ Window {
 
             M3Card {
                 cardTitle: win.t("settings_tile_animation", "Düğme Animasyonları")
-                cardSub: win.t("cc_anim_card_sub", "Hızlı kontrol butonlarına tıkladığınızda uygulanacak animasyon stilini ve hızını seçin")
+                cardSub: win.t("cc_anim_card_sub", "Butonlara tıklayınca çalışacak animasyon")
 
                 M3ComboRow {
-                    label: win.t("cc_anim_card_title", "Kontrol Merkezi Buton Animasyonu")
+                    label: win.t("cc_anim_card_title", "Buton Animasyonu")
                     readonly property var btnAnimOpts: [
-                        { label: win.t("cc_anim_bounce", "Yaylanma (Bounce)"), value: "bounce" },
-                        { label: win.t("cc_anim_pulse", "Dalga Halkası (Pulse)"), value: "pulse" },
-                        { label: win.t("cc_anim_flip", "3B Dönüş (Flip)"), value: "flip" },
-                        { label: win.t("cc_anim_glow", "Işıma (Glow)"), value: "glow" },
-                        { label: win.t("cc_anim_shake", "Elastik Titreşim (Shake)"), value: "shake" },
-                        { label: win.t("cc_anim_press", "Yumuşak Basma (Press)"), value: "press" },
+                        { label: win.t("cc_anim_bounce", "Yaylanma"), value: "bounce" },
+                        { label: win.t("cc_anim_pulse", "Dalga Halkası"), value: "pulse" },
+                        { label: win.t("cc_anim_flip", "3B Dönüş"), value: "flip" },
+                        { label: win.t("cc_anim_glow", "Parlama"), value: "glow" },
+                        { label: win.t("cc_anim_shake", "Titreşim"), value: "shake" },
+                        { label: win.t("cc_anim_press", "Yumuşak Basış"), value: "press" },
                         { label: win.t("cc_anim_none", "Kapalı"), value: "none" }
                     ]
                     modelList: btnAnimOpts
@@ -895,7 +1085,7 @@ Window {
                 }
 
                 M3SliderRow {
-                    label: win.t("lbl_cc_anim_speed", "Buton Animasyon Süresi (Hız)")
+                    label: win.t("lbl_cc_anim_speed", "Buton Animasyon Hızı")
                     fromVal: 80; toVal: 800
                     curVal: Settings.cfg.cc_btn_anim_speed_ms || 240
                     suffix: " ms"
@@ -905,7 +1095,7 @@ Window {
 
             M3Card {
                 cardTitle: win.t("settings_indicators", "Sistem Göstergeleri")
-                cardSub: win.t("sys_metrics_sub", "Kontrol Merkezi alt satırında yer alacak göstergeleri seçin")
+                cardSub: win.t("sys_metrics_sub", "Alt satırda görünecek göstergeler")
 
                 M3ToggleRow {
                     label: win.t("tgl_show_bat", "Pil Yüzdesini ve Şarj Durumunu Göster")
@@ -1048,7 +1238,7 @@ Window {
 
             M3Card {
                 cardTitle: win.t("sc_add_title", "Kısayol Ekle veya Düzenle")
-                cardSub: win.t("sc_add_sub", "Sistemdeki yüklü uygulamalardan seçin veya özel bir komut tanımlayın")
+                cardSub: win.t("sc_add_sub", "Yüklü uygulamalardan seçin veya komut yazın")
 
                 M3ComboRow {
                     label: win.t("settings_installed_apps", "Yüklü Uygulamalar")
@@ -1110,12 +1300,12 @@ Window {
                 cardTitle: win.t("settings_playback", "Oynatıcı Davranışı")
 
                 M3ToggleRow {
-                    label: win.t("tgl_hover_exp", "Müzik çalarken fareyle üzerine gelindiğinde medya kontrollerini aç")
+                    label: win.t("tgl_hover_exp", "Üzerine gelince medya kontrollerini aç")
                     checked: Settings.cfg.hover_expand !== false
                     onToggled: Settings.setBoolKey("hover_expand", checked)
                 }
                 M3ToggleRow {
-                    label: win.t("tgl_expand_on_track", "Parça değiştiğinde medya oynatıcıyı otomatik büyüt")
+                    label: win.t("tgl_expand_on_track", "Şarkı değişince oynatıcıyı büyüt")
                     checked: Settings.cfg.expand_on_track_change !== false
                     onToggled: Settings.setBoolKey("expand_on_track_change", checked)
                 }
@@ -1176,13 +1366,13 @@ Window {
                 cardTitle: win.t("settings_delivery", "Bildirim Davranışı")
 
                 M3ToggleRow {
-                    label: win.t("tgl_notif_click_activate", "Bildirime tıklandığında ilgili uygulamaya yönlendir")
+                    label: win.t("tgl_notif_click_activate", "Bildirime tıklayınca uygulamayı aç")
                     checked: Settings.cfg.notif_click_activate !== false
                     onToggled: Settings.setBoolKey("notif_click_activate", checked)
                 }
 
                 M3SpinRow {
-                    label: win.t("lbl_notif_timeout", "Bildirim Otomatik Kapanma Süresi")
+                    label: win.t("lbl_notif_timeout", "Bildirim Kapanma Süresi")
                     fromVal: 1000; toVal: 15000; stepVal: 500
                     curVal: Settings.cfg.notification_timeout_ms || 3200
                     suffix: " ms"
@@ -1193,23 +1383,23 @@ Window {
                     Layout.fillWidth: true
                     text: win.t("test_notif", "Bildirim Testi")
                     kind: "filled"
-                    onClicked: Settings.sendPreviewCmd("notify", "DynaIS", win.t("test_notif_body", "Yeni temalar ve efektler aktif!"))
+                    onClicked: Settings.sendPreviewCmd("notify", "DynaIS", win.t("test_notif_body", "Örnek bildirim metni."))
                 }
             }
 
             M3Card {
                 cardTitle: win.t("dnd_fx_card_title", "Bildirim Işığı")
-                cardSub: win.t("dnd_fx_card_sub", "Bildirim geldiğinde dinamik ada uygulama logosu renginde parlar (Rahatsız Etmeyin açıkken bildirim gizlenir, sadece ışık efekti çalışır)")
+                cardSub: win.t("dnd_fx_card_sub", "Bildirim geldiğinde ada uygulama renginde parlar. Rahatsız Etme açıkken yalnızca ışık görünür.")
 
                 M3ComboRow {
                     label: win.t("settings_glow_style", "Işık Efekti")
                     readonly property var dndOpts: [
-                        { label: win.t("dnd_fx_breathe_inner", "Nefes Alma (İç)"), value: "breathe_inner" },
-                        { label: win.t("dnd_fx_breathe_edge", "Nefes Alma (Kenar)"), value: "breathe_edge" },
+                        { label: win.t("dnd_fx_breathe_inner", "İç Nefes"), value: "breathe_inner" },
+                        { label: win.t("dnd_fx_breathe_edge", "Kenar Nefes"), value: "breathe_edge" },
                         { label: win.t("dnd_fx_orbit", "Yörünge Işığı"), value: "orbit" },
-                        { label: win.t("dnd_fx_wave_inner", "Dalga (İç)"), value: "wave_inner" },
-                        { label: win.t("dnd_fx_shimmer_inner", "Çift Renk Akışı (İç)"), value: "shimmer_inner" },
-                        { label: win.t("dnd_fx_shimmer_edge", "Çift Renk Akışı (Kenar)"), value: "shimmer_edge" },
+                        { label: win.t("dnd_fx_wave_inner", "İç Dalga"), value: "wave_inner" },
+                        { label: win.t("dnd_fx_shimmer_inner", "İç Renk Akışı"), value: "shimmer_inner" },
+                        { label: win.t("dnd_fx_shimmer_edge", "Kenar Renk Akışı"), value: "shimmer_edge" },
                         { label: win.t("dnd_fx_none", "Kapalı"), value: "none" }
                     ]
                     modelList: dndOpts
@@ -1240,7 +1430,7 @@ Window {
                 }
 
                 M3SpinRow {
-                    label: win.t("lbl_dnd_glow_speed", "Efekt Animasyon Süresi (Hız)")
+                    label: win.t("lbl_dnd_glow_speed", "Efekt Süresi")
                     fromVal: 500; toVal: 6000; stepVal: 150
                     curVal: Settings.cfg.dnd_glow_speed_ms || 2100
                     suffix: " ms"
@@ -1280,12 +1470,12 @@ Window {
                 }
 
                 M3ToggleRow {
-                    label: win.t("tgl_desktop_type_search", "Masaüstüne tıklayıp yazmaya başlayınca aramayı aç (KDE tarzı)")
+                    label: win.t("tgl_desktop_type_search", "Masaüstünde yazmaya başlayınca aramayı aç")
                     checked: Settings.cfg.desktop_type_search !== false
                     onToggled: Settings.setBoolKey("desktop_type_search", checked)
                 }
                 M3ToggleRow {
-                    label: win.t("tgl_suppress_de_search", "Masaüstünde yazarken sistemin dahili aramasını (KRunner vb.) gizle")
+                    label: win.t("tgl_suppress_de_search", "Masaüstünde yazarken sistem aramasını gizle")
                     checked: Settings.cfg.suppress_de_search !== false
                     onToggled: Settings.setBoolKey("suppress_de_search", checked)
                 }
@@ -1379,9 +1569,22 @@ Window {
                 cardTitle: win.t("settings_osd", "Ses, Parlaklık ve Şarj")
 
                 M3ToggleRow {
-                    label: win.t("tgl_show_osd", "Ses ve parlaklık değiştiğinde Dinamik Ada içinde göster")
+                    label: win.t("tgl_show_osd", "Ses ve parlaklığı adada göster")
                     checked: Settings.cfg.show_osd !== false
                     onToggled: Settings.setBoolKey("show_osd", checked)
+                }
+
+                M3ComboRow {
+                    label: win.t("lbl_osd_style", "Ses ve Parlaklık Bar Şekli")
+                    modelList: [
+                        { label: win.t("osd_style_classic", "Klasik"), value: "classic" },
+                        { label: win.t("osd_style_fill", "Tam Dolgu"), value: "fill" }
+                    ]
+                    currentIdx: (Settings.cfg.osd_style || "classic") === "fill" ? 1 : 0
+                    onPicked: function(_, item) {
+                        Settings.setStrKey("osd_style", String(item.value));
+                        Settings.sendPreviewCmd("volume", "65", "");
+                    }
                 }
 
                 M3SpinRow {
@@ -1421,7 +1624,7 @@ Window {
 
             M3Card {
                 cardTitle: win.t("lang_card_title", "Uygulama Dili")
-                cardSub: win.t("lang_card_sub", "Dinamik Ada ve Özelleştirme Merkezi arayüz dilini seçin")
+                cardSub: win.t("lang_card_sub", "Uygulama arayüz dili")
 
                 M3ComboRow {
                     label: win.t("lbl_language", "Arayüz Dili")
@@ -1434,6 +1637,26 @@ Window {
                         return 0;
                     }
                     onPicked: function(_, item) { Settings.selectLanguage(String(item.value)); }
+                }
+            }
+
+            M3Card {
+                cardTitle: win.t("service_title", "DynaIS servisi")
+
+                ActionButton {
+                    objectName: "restartServiceButton"
+                    text: win.t("service_restart", "Servisi yeniden başlat")
+                    enabledBtn: Settings.restartStatus !== "service_restarting"
+                    onClicked: Settings.restartService()
+                }
+                Text {
+                    Layout.fillWidth: true
+                    visible: Settings.restartStatus !== ""
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                    text: visible ? win.t(Settings.restartStatus, "") : ""
+                    color: win.textColor
+                    wrapMode: Text.WordWrap
                 }
             }
 
@@ -1475,8 +1698,8 @@ Window {
             }
 
             M3Card {
-                cardTitle: win.t("upd_card_title", "GitHub Güncelleme Merkezi")
-                cardSub: win.t("upd_card_sub", "GitHub proje deposundan yeni sürüm sorgulayın ve ayarlarınız korunarak güncelleyin")
+                cardTitle: win.t("upd_card_title", "Güncellemeler")
+                cardSub: win.t("upd_card_sub", "Yeni sürümleri denetleyin ve ayarlar bozulmadan güncelleyin")
 
                 Rectangle {
                     Layout.fillWidth: true
@@ -1506,6 +1729,32 @@ Window {
                             }
                         }
                     }
+                }
+
+                M3ToggleRow {
+                    label: win.t("tgl_auto_update", "Otomatik Güncelleme")
+                    checked: Settings.cfg.auto_update !== false
+                    onToggled: Settings.setBoolKey("auto_update", checked)
+                }
+
+                M3ComboRow {
+                    visible: Settings.cfg.auto_update !== false
+                    label: win.t("lbl_update_interval", "Kontrol Sıklığı")
+                    modelList: [
+                        { label: win.t("upd_interval_1h", "Saatlik"), value: "1" },
+                        { label: win.t("upd_interval_6h", "6 saatte bir"), value: "6" },
+                        { label: win.t("upd_interval_12h", "12 saatte bir"), value: "12" },
+                        { label: win.t("upd_interval_24h", "Günlük"), value: "24" },
+                        { label: win.t("upd_interval_168h", "Haftalık"), value: "168" }
+                    ]
+                    currentIdx: {
+                        var cur = String(Settings.cfg.update_check_interval_hours || 24);
+                        for (let i = 0; i < modelList.length; i++) {
+                            if (modelList[i].value === cur) return i;
+                        }
+                        return 3;
+                    }
+                    onPicked: function(_, item) { Settings.setStrKey("update_check_interval_hours", String(item.value)); }
                 }
 
                 ActionGrid {
@@ -1538,9 +1787,11 @@ Window {
         anchors.fill: parent
         spacing: 0
 
+        // Compact mobile/narrow top bar only
         Rectangle {
+            visible: win.compact
             Layout.fillWidth: true
-            implicitHeight: 64
+            implicitHeight: 56
             color: win.sidebarColor
 
             Rectangle {
@@ -1552,20 +1803,20 @@ Window {
 
             RowLayout {
                 anchors.fill: parent
-                anchors.leftMargin: win.compact ? 16 : 24
-                anchors.rightMargin: win.compact ? 16 : 24
-                spacing: 12
+                anchors.leftMargin: 16
+                anchors.rightMargin: 16
+                spacing: 10
 
                 Rectangle {
-                    implicitWidth: 34
-                    implicitHeight: 34
-                    radius: 10
+                    implicitWidth: 30
+                    implicitHeight: 30
+                    radius: 9
                     color: win.selectionColor
 
                     Rectangle {
-                        width: 20
-                        height: 8
-                        radius: 4
+                        width: 18
+                        height: 7
+                        radius: 3.5
                         anchors.centerIn: parent
                         color: win.accentColor
                     }
@@ -1575,7 +1826,7 @@ Window {
                     Layout.fillWidth: true
                     text: win.t("win_title", "DynaIS — Ayarlar")
                     color: win.textColor
-                    font.pixelSize: 17
+                    font.pixelSize: 16
                     font.weight: Font.DemiBold
                     elide: Text.ElideRight
                 }
@@ -1593,9 +1844,10 @@ Window {
             Layout.fillHeight: true
             spacing: 0
 
+            // Refined Sidebar with Brand, Quick Search, Vector Icons, and Footer
             Rectangle {
                 visible: !win.compact
-                Layout.preferredWidth: 218
+                Layout.preferredWidth: 242
                 Layout.fillHeight: true
                 color: win.sidebarColor
 
@@ -1607,61 +1859,203 @@ Window {
                 }
 
                 ColumnLayout {
-                    anchors.top: parent.top
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.margins: 12
-                    spacing: 4
+                    anchors.fill: parent
+                    anchors.margins: 14
+                    spacing: 12
 
-                    Repeater {
-                        id: categoryRepeater
-                        model: win.categories
+                    // Brand Header
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 4
+                        Layout.rightMargin: 4
+                        Layout.topMargin: 2
+                        spacing: 10
 
-                        delegate: Button {
-                            id: categoryButton
-                            required property int index
-                            required property var modelData
-                            readonly property bool selected: win.activeTab === index
+                        Rectangle {
+                            implicitWidth: 32
+                            implicitHeight: 32
+                            radius: 10
+                            color: win.selectionColor
+                            border.width: 1
+                            border.color: Qt.rgba(win.accentColor.r, win.accentColor.g, win.accentColor.b, 0.35)
 
-                            Layout.fillWidth: true
-                            implicitHeight: 42
-                            text: modelData.title
-                            Accessible.selected: selected
-                            hoverEnabled: true
-                            focusPolicy: Qt.StrongFocus
-                            onClicked: win.activeTab = index
-                            Keys.onReturnPressed: win.activeTab = index
-                            Keys.onUpPressed: if (index > 0) categoryRepeater.itemAt(index - 1).forceActiveFocus()
-                            Keys.onDownPressed: if (index + 1 < win.categories.length) categoryRepeater.itemAt(index + 1).forceActiveFocus()
-
-                            contentItem: Text {
-                                leftPadding: 14
-                                rightPadding: 8
-                                text: categoryButton.text
-                                color: categoryButton.selected ? win.accentColor : win.textColor
-                                font.pixelSize: 13
-                                font.weight: categoryButton.selected ? Font.DemiBold : Font.Normal
-                                verticalAlignment: Text.AlignVCenter
-                                elide: Text.ElideRight
+                            Rectangle {
+                                width: 18
+                                height: 7
+                                radius: 3.5
+                                anchors.centerIn: parent
+                                color: win.accentColor
                             }
-                            background: Rectangle {
-                                radius: 9
-                                color: categoryButton.selected ? win.selectionColor
-                                      : categoryButton.hovered ? win.hoverColor : "transparent"
-                                border.width: categoryButton.visualFocus ? 1 : 0
-                                border.color: win.accentColor
+                        }
 
-                                Rectangle {
-                                    visible: categoryButton.selected
-                                    width: 3
-                                    height: 18
-                                    radius: 2
-                                    anchors.left: parent.left
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    color: win.accentColor
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 1
+                            Text {
+                                text: "DynaIS"
+                                color: win.textColor
+                                font.pixelSize: 15
+                                font.weight: Font.DemiBold
+                            }
+                            Text {
+                                text: "v" + Settings.appVersion
+                                color: win.mutedColor
+                                font.pixelSize: 11
+                            }
+                        }
+                    }
+
+                    // Instant Category Filter Search
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 34
+                        radius: 10
+                        color: win.fieldColor
+                        border.width: 1
+                        border.color: navSearchInput.activeFocus ? win.accentColor : win.lineColor
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 8
+                            spacing: 7
+
+                            CatIcon {
+                                kind: "search"
+                                iconColor: navSearchInput.activeFocus ? win.accentColor : win.mutedColor
+                                width: 14
+                                height: 14
+                            }
+
+                            TextInput {
+                                id: navSearchInput
+                                Layout.fillWidth: true
+                                text: win.navFilter
+                                color: win.textColor
+                                font.pixelSize: 12
+                                selectByMouse: true
+                                clip: true
+                                onTextChanged: {
+                                    win.navFilter = text;
+                                    if (text.trim() !== "") {
+                                        for (var i = 0; i < win.categories.length; i++) {
+                                            if (win.categoryMatches(win.categories[i])) {
+                                                win.activeTab = i;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    anchors.fill: parent
+                                    verticalAlignment: Text.AlignVCenter
+                                    text: win.t("hk_search", "Ara...")
+                                    color: win.mutedColor
+                                    opacity: 0.65
+                                    font.pixelSize: 12
+                                    visible: navSearchInput.text === ""
+                                }
+                            }
+
+                            Text {
+                                visible: navSearchInput.text !== ""
+                                text: "×"
+                                color: win.mutedColor
+                                font.pixelSize: 14
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: { navSearchInput.text = ""; win.navFilter = ""; }
                                 }
                             }
                         }
+                    }
+
+                    // Category Navigation List
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        spacing: 3
+
+                        Repeater {
+                            id: categoryRepeater
+                            model: win.categories
+
+                            delegate: Button {
+                                id: categoryButton
+                                required property int index
+                                required property var modelData
+                                readonly property bool selected: win.activeTab === index
+                                readonly property bool matched: win.categoryMatches(modelData)
+
+                                visible: matched
+                                Layout.fillWidth: true
+                                implicitHeight: 38
+                                text: modelData.title
+                                Accessible.selected: selected
+                                hoverEnabled: true
+                                focusPolicy: Qt.StrongFocus
+                                onClicked: win.activeTab = index
+                                Keys.onReturnPressed: win.activeTab = index
+                                Keys.onUpPressed: if (index > 0) categoryRepeater.itemAt(index - 1).forceActiveFocus()
+                                Keys.onDownPressed: if (index + 1 < win.categories.length) categoryRepeater.itemAt(index + 1).forceActiveFocus()
+
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+
+                                contentItem: RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 12
+                                    anchors.rightMargin: 10
+                                    spacing: 10
+
+                                    CatIcon {
+                                        kind: categoryButton.modelData.icon
+                                        iconColor: categoryButton.selected ? win.accentColor : win.mutedColor
+                                        width: 16
+                                        height: 16
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: categoryButton.text
+                                        color: categoryButton.selected ? win.textColor : win.mutedColor
+                                        font.pixelSize: 13
+                                        font.weight: categoryButton.selected ? Font.DemiBold : Font.Normal
+                                        verticalAlignment: Text.AlignVCenter
+                                        elide: Text.ElideRight
+                                    }
+                                }
+                                background: Rectangle {
+                                    radius: 10
+                                    color: categoryButton.selected ? win.selectionColor
+                                          : categoryButton.hovered ? win.hoverColor : "transparent"
+                                    Behavior on color { enabled: !Settings.cfg.reduce_motion; ColorAnimation { duration: 110 } }
+                                    border.width: categoryButton.visualFocus ? 1 : 0
+                                    border.color: win.accentColor
+
+                                    Rectangle {
+                                        visible: categoryButton.selected
+                                        width: 3
+                                        height: 18
+                                        radius: 1.5
+                                        anchors.left: parent.left
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        color: win.accentColor
+                                    }
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillHeight: true }
+                    }
+
+                    // Bottom Quick Action
+                    M3Btn {
+                        Layout.fillWidth: true
+                        text: win.t("btn_toggle_island", "Adayı Aç / Gizle")
+                        kind: "outline"
+                        onClicked: Settings.sendPreviewCmd("toggle", "", "")
                     }
                 }
             }
@@ -1683,53 +2077,111 @@ Window {
                     onActivated: function(index) { win.activeTab = index; }
                 }
 
-                ScrollView {
+                Item {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     clip: true
-                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-                    ScrollBar.vertical: ScrollBar {
-                        id: pageScrollbar
-                        policy: ScrollBar.AsNeeded
-                        width: 10
-                        padding: 2
-
-                        contentItem: Rectangle {
-                            radius: width / 2
-                            color: pageScrollbar.active ? "#6a7c93" : "#3d4b60"
-                        }
-                    }
 
                     Flickable {
                         id: pageFlick
+                        anchors.fill: parent
                         contentWidth: width
-                        contentHeight: pageContent.y + pageContent.height + 24
+                        contentHeight: pageContent.y + pageContent.height + 32
                         boundsBehavior: Flickable.StopAtBounds
+                        flickableDirection: Flickable.VerticalFlick
+
+                        ScrollBar.vertical: pageScrollbar
 
                         ColumnLayout {
                             id: pageContent
-                            readonly property int gutter: win.compact ? 16 : 28
-                            width: Math.min(840, pageFlick.width - gutter * 2)
-                            x: (pageFlick.width - width) / 2
-                            y: win.compact ? 12 : 24
+                            readonly property int gutter: win.compact ? 16 : 32
+                            width: Math.min(760, pageFlick.width - gutter * 2 - 8)
+                            x: Math.round((pageFlick.width - width) / 2)
+                            y: win.compact ? 14 : 28
                             spacing: 16
 
-                            Label {
+                            RowLayout {
                                 Layout.fillWidth: true
-                                text: win.categories[win.activeTab].title
-                                color: win.textColor
-                                font.pixelSize: 26
-                                font.weight: Font.DemiBold
-                                wrapMode: Text.WordWrap
-                                Accessible.role: Accessible.Heading
+                                Layout.bottomMargin: 4
+                                spacing: 12
+
+                                Rectangle {
+                                    implicitWidth: 36
+                                    implicitHeight: 36
+                                    radius: 11
+                                    color: win.selectionColor
+                                    border.width: 1
+                                    border.color: Qt.rgba(win.accentColor.r, win.accentColor.g, win.accentColor.b, 0.3)
+
+                                    CatIcon {
+                                        anchors.centerIn: parent
+                                        kind: win.categories[win.activeTab].icon
+                                        iconColor: win.accentColor
+                                        width: 18
+                                        height: 18
+                                    }
+                                }
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: win.categories[win.activeTab].title
+                                    color: win.textColor
+                                    font.pixelSize: 23
+                                    font.weight: Font.DemiBold
+                                    wrapMode: Text.WordWrap
+                                    Accessible.role: Accessible.Heading
+                                }
                             }
 
                             Loader {
+                                id: pageLoader
                                 Layout.fillWidth: true
                                 readonly property Item currentPage: item as Item
                                 Layout.preferredHeight: currentPage ? currentPage.implicitHeight : 0
                                 sourceComponent: win.categories[win.activeTab].page
+                                onLoaded: {
+                                    if (!Settings.cfg.reduce_motion) {
+                                        pageFadeIn.restart();
+                                    }
+                                }
+                                NumberAnimation {
+                                    id: pageFadeIn
+                                    target: pageLoader
+                                    property: "opacity"
+                                    from: 0.35
+                                    to: 1.0
+                                    duration: 130
+                                    easing.type: Easing.OutCubic
+                                }
                             }
+                        }
+                    }
+
+                    ScrollBar {
+                        id: pageScrollbar
+                        anchors.top: parent.top
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        anchors.topMargin: 6
+                        anchors.bottomMargin: 6
+                        anchors.rightMargin: 3
+                        padding: 0
+                        width: 6
+                        hoverEnabled: true
+                        minimumSize: 0.08
+                        policy: pageFlick.contentHeight > pageFlick.height + 2 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+
+                        background: Item {}
+
+                        contentItem: Rectangle {
+                            implicitWidth: 6
+                            radius: 3
+                            color: pageScrollbar.pressed
+                                ? win.accentColor
+                                : (pageScrollbar.hovered || pageScrollbar.active ? "#5a6b82" : "#344154")
+                            opacity: pageScrollbar.pressed ? 1.0 : (pageScrollbar.hovered || pageScrollbar.active ? 0.9 : 0.65)
+                            Behavior on color { enabled: !Settings.cfg.reduce_motion; ColorAnimation { duration: 120 } }
+                            Behavior on opacity { enabled: !Settings.cfg.reduce_motion; NumberAnimation { duration: 120 } }
                         }
                     }
                 }

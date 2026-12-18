@@ -62,6 +62,7 @@ extern "C" {
         out_c2_buf: *mut c_char,
     );
     pub fn qt_run_gamescope_input(name: *const std::ffi::c_char, pid: u32) -> i32;
+    pub fn qt_overlay_window_id() -> u64;
     pub fn qt_get_window_screen_geom(out_root_w: *mut f64, out_sw: *mut f64, out_sh: *mut f64);
     pub fn qt_power_profile() -> c_int;
     pub fn qt_set_brightness(kde: bool, value: c_int) -> bool;
@@ -78,6 +79,7 @@ extern "C" {
     pub fn qt_kde_get_brightness(out_cur: *mut c_int, out_max: *mut c_int) -> bool;
     pub fn qt_kde_nightlight_preview(enable: bool) -> bool;
     pub fn qt_mutter_collect_json(out_buf: *mut c_char, out_cap: usize) -> usize;
+    pub fn qt_mutter_submit_layout(serial: u32, json: *const c_char, verify: bool) -> bool;
     pub fn qt_mutter_apply(
         connector_utf8: *const c_char,
         mode_id_utf8: *const c_char,

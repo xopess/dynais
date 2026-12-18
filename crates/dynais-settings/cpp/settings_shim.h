@@ -25,6 +25,7 @@ class SettingsQtBridge : public QObject {
     Q_PROPERTY(QString appVersion READ appVersion NOTIFY appVersionChanged)
     Q_PROPERTY(QString backupStatus READ backupStatus NOTIFY statusChanged)
     Q_PROPERTY(QString updateStatus READ updateStatus NOTIFY statusChanged)
+    Q_PROPERTY(QString restartStatus READ restartStatus NOTIFY statusChanged)
     Q_PROPERTY(bool updateBusy READ updateBusy NOTIFY statusChanged)
     Q_PROPERTY(bool updateAvailable READ updateAvailable NOTIFY statusChanged)
 
@@ -43,9 +44,10 @@ public:
     QVariantList languages() const { return m_props.value(QStringLiteral("languages")).toList(); }
     QVariantList themes() const { return m_props.value(QStringLiteral("themes")).toList(); }
     int selectedThemeIdx() const { return m_props.value(QStringLiteral("selectedThemeIdx"), -1).toInt(); }
-    QString appVersion() const { return m_props.value(QStringLiteral("appVersion"), QStringLiteral("3.1.0")).toString(); }
+    QString appVersion() const { return m_props.value(QStringLiteral("appVersion"), QStringLiteral("4.0.0")).toString(); }
     QString backupStatus() const { return m_props.value(QStringLiteral("backupStatus")).toString(); }
     QString updateStatus() const { return m_props.value(QStringLiteral("updateStatus")).toString(); }
+    QString restartStatus() const { return m_props.value(QStringLiteral("restartStatus")).toString(); }
     bool updateBusy() const { return m_props.value(QStringLiteral("updateBusy")).toBool(); }
     bool updateAvailable() const { return m_props.value(QStringLiteral("updateAvailable")).toBool(); }
 
@@ -70,6 +72,7 @@ public:
     Q_INVOKABLE void createQuickSnapshot();
     Q_INVOKABLE void restoreLatestSnapshot();
 
+    Q_INVOKABLE void restartService();
     Q_INVOKABLE void checkUpdate();
     Q_INVOKABLE void installUpdate();
     Q_INVOKABLE void sendPreviewCmd(const QString &cmd, const QString &a1 = QString(), const QString &a2 = QString());

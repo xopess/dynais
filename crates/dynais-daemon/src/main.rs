@@ -1,7 +1,11 @@
+mod distro_update;
+mod network;
 mod display;
 mod engine;
 mod ffi;
 mod proc_monitor;
+mod progress;
+mod progress_proc;
 
 use serde_json::{json, Value};
 use std::env;
@@ -15,14 +19,16 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use dynais_core::config::{config_dir, runtime_dir, socket_path};
+use dynais_core::config::{cache_dir, config_dir, runtime_dir, socket_path};
 use dynais_core::desktop::which_bin;
-use dynais_core::APP_VERSION;
+use dynais_core::updater::{check_github_update, install_github_update};
+use dynais_core::{APP_VERSION, DEFAULT_GITHUB_REPO};
 
 use crate::engine::{get_system_volume, DynaisEngine};
 use crate::ffi::{qt_kde_register_notif_watcher, qt_run_daemon_app};
+extern "C" { fn qt_restart_daemon(); }
 use crate::proc_monitor::{sample_cursor, CURSOR_PROBE_ARG};
 
 #[no_mangle]
@@ -60,11 +66,14 @@ extern "C" fn on_qt_app_ready(rust_ctx: *mut c_void) {
     }
     let eng = unsafe { &*(rust_ctx as *const Arc<DynaisEngine>) };
     eng.on_qt_ready();
+    progress::start(eng.clone());
 
     start_ipc_server(Arc::clone(eng));
     start_inotify_config_watcher(Arc::clone(eng));
     start_volume_watcher(Arc::clone(eng));
+    start_power_watcher(Arc::clone(eng));
     start_notification_watcher(Arc::clone(eng));
+    start_auto_update_watcher(Arc::clone(eng));
     let need_krunner_mon = {
         let st = eng.state.lock().unwrap();
         let de = eng.current_desktop.as_str();
@@ -90,9 +99,9 @@ fn install_and_enable_gnome_bridge() {
     let metadata = r#"{
   "uuid": "dynais-bridge@dynais.dev",
   "name": "DynaIS GNOME Bridge",
-  "description": "Desktop type-to-search and fullscreen bridge for DynaIS",
+  "description": "Desktop type-to-search, OSD and fullscreen bridge for DynaIS",
   "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
-  "version": 2
+  "version": 3
 }
 "#;
     let ext_js = r#"import Clutter from 'gi://Clutter';
@@ -120,11 +129,24 @@ export default class DynaisBridgeExtension extends Extension {
         });
 
         this._config = Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'dynais', 'config.toml']));
-        this._refreshDesktopSearch();
+        this._refreshConfig();
         this._configMonitor = this._config.get_parent().monitor_directory(Gio.FileMonitorFlags.NONE, null);
         this._configMonitor.connect('changed', (_monitor, file) => {
-            if (file.equal(this._config)) this._refreshDesktopSearch();
+            if (file.equal(this._config)) this._refreshConfig();
         });
+        this._daemonActive = false;
+        this._lastBriEmit = 0;
+        this._lastBriPct = -1;
+        this._origShowOsdWindow = null;
+        if (Main.osdWindowManager && typeof Main.osdWindowManager._showOsdWindow === 'function') {
+            this._origShowOsdWindow = Main.osdWindowManager._showOsdWindow;
+            const self = this;
+            Main.osdWindowManager._showOsdWindow = function(monitorIndex, icon, label, level, maxLevel) {
+                if (self._shouldSuppressOsd(icon, label, level, maxLevel))
+                    return;
+                return self._origShowOsdWindow.call(this, monitorIndex, icon, label, level, maxLevel);
+            };
+        }
         this._focusTimer = 0;
         this._window = null;
         this._windowSignals = [];
@@ -135,11 +157,52 @@ export default class DynaisBridgeExtension extends Extension {
         this._fullscreenId = global.display.connect('in-fullscreen-changed', () => this._syncFocusState());
         this._busWatch = Gio.bus_watch_name(Gio.BusType.SESSION, 'org.dynais.Daemon',
             Gio.BusNameWatcherFlags.NONE, () => {
+                this._daemonActive = true;
                 this._lastFullscreen = '';
                 this._lastDesktop = null;
                 this._syncFocusState();
-            }, null);
+            }, () => {
+                this._daemonActive = false;
+            });
         this._watchFocus();
+    }
+
+    _shouldSuppressOsd(icon, _label, level, maxLevel) {
+        if (!this._daemonActive || !this._showOsd)
+            return false;
+        let iconStr = '';
+        if (icon) {
+            try {
+                if (typeof icon.get_names === 'function')
+                    iconStr = icon.get_names().join(' ');
+                else if (typeof icon.to_string === 'function')
+                    iconStr = icon.to_string() ?? '';
+                else
+                    iconStr = String(icon);
+            } catch (_) {}
+        }
+        const low = iconStr.toLowerCase();
+        const isVol = low.includes('audio-volume')
+            || low.includes('audio-speakers')
+            || low.includes('audio-headphones');
+        if (isVol)
+            return true;
+        const isBri = low.includes('display-brightness')
+            || (low.includes('brightness') && !low.includes('keyboard'));
+        if (isBri) {
+            if (typeof level === 'number' && !Number.isNaN(level)) {
+                const max = (typeof maxLevel === 'number' && maxLevel > 0) ? maxLevel : 1;
+                const pct = Math.max(0, Math.min(100, Math.round((level / max) * 100)));
+                const now = GLib.get_monotonic_time();
+                if (pct !== this._lastBriPct || (now - this._lastBriEmit) > 50000) {
+                    this._lastBriPct = pct;
+                    this._lastBriEmit = now;
+                    this._callDynais('onGnomeBrightnessChanged', new GLib.Variant('(i)', [pct]));
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     _disconnectWindow() {
@@ -172,6 +235,11 @@ export default class DynaisBridgeExtension extends Extension {
     }
 
     disable() {
+        if (this._origShowOsdWindow && Main.osdWindowManager) {
+            Main.osdWindowManager._showOsdWindow = this._origShowOsdWindow;
+            this._origShowOsdWindow = null;
+        }
+        this._daemonActive = false;
         this._disconnectWindow();
         global.display.disconnect(this._focusId);
         global.display.disconnect(this._fullscreenId);
@@ -185,14 +253,17 @@ export default class DynaisBridgeExtension extends Extension {
         this._callDynais('setGnomeBridgeDisabled', new GLib.Variant('()', []));
     }
 
-    _refreshDesktopSearch() {
+    _refreshConfig() {
         try {
             const [, bytes] = this._config.load_contents(null);
             const text = new TextDecoder().decode(bytes);
-            const setting = text.match(/^desktop_type_search\s*=\s*(true|false)\b/m);
-            this._desktopSearch = setting?.[1] !== 'false';
+            const searchSetting = text.match(/^desktop_type_search\s*=\s*(true|false)\b/m);
+            this._desktopSearch = searchSetting?.[1] !== 'false';
+            const osdSetting = text.match(/^show_osd\s*=\s*(true|false)\b/m);
+            this._showOsd = osdSetting?.[1] !== 'false';
         } catch (_) {
             this._desktopSearch = true;
+            this._showOsd = true;
         }
     }
 
@@ -340,6 +411,12 @@ fn start_ipc_server(eng: Arc<DynaisEngine>) {
                 let tab_parts: Vec<&str> = line.split('\t').collect();
                 let cmd_up = tab_parts.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
                 match cmd_up.as_str() {
+                    "RESTART" => {
+                        let _ = stream.write_all(b"OK\n");
+                        unsafe { qt_restart_daemon(); }
+                        // Stop accepting commands. A subsequent PONG can only come from the new listener.
+                        return;
+                    }
                     "PING" => {
                         let _ = stream.write_all(b"PONG\n");
                     }
@@ -361,6 +438,10 @@ fn start_ipc_server(eng: Arc<DynaisEngine>) {
                     }
                     "NOTIFY" if tab_parts.len() >= 3 => {
                         eng.handle_ipc_command("notify", tab_parts[1], tab_parts[2]);
+                        let _ = stream.write_all(b"OK\n");
+                    }
+                    "PROGRESS_PREVIEW" => {
+                        progress::preview();
                         let _ = stream.write_all(b"OK\n");
                     }
                     "DND_GLOW" => {
@@ -479,6 +560,168 @@ fn start_inotify_config_watcher(eng: Arc<DynaisEngine>) {
         });
         if let Err(err) = result {
             eprintln!("DynaIS: {}: {}", dir.display(), err);
+        }
+    });
+}
+
+fn start_power_watcher(eng: Arc<DynaisEngine>) {
+    thread::spawn(move || {
+        let Some((mut last_pct, mut last_plugged)) = crate::proc_monitor::read_battery_power_state() else {
+            return;
+        };
+
+        // Listen directly to kernel power_supply uevents over AF_NETLINK (0 subprocesses, 0% idle CPU).
+        let nl_fd = unsafe {
+            let fd = libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                libc::NETLINK_KOBJECT_UEVENT,
+            );
+            if fd >= 0 {
+                let mut addr: libc::sockaddr_nl = std::mem::zeroed();
+                addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+                addr.nl_pid = 0;
+                addr.nl_groups = 1; // kernel uevents
+                if libc::bind(
+                    fd,
+                    &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                ) != 0
+                {
+                    libc::close(fd);
+                    -1
+                } else {
+                    fd
+                }
+            } else {
+                -1
+            }
+        };
+
+        if nl_fd >= 0 {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = unsafe {
+                    libc::recv(nl_fd, buf.as_mut_ptr() as *mut c_void, buf.len(), 0)
+                };
+                if n <= 0 {
+                    thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+                let msg = &buf[..(n as usize)];
+                if msg.windows(22).any(|w| w == b"SUBSYSTEM=power_supply") {
+                    // Brief settle so both AC/online and BAT/status reflect the new state.
+                    thread::sleep(Duration::from_millis(120));
+                    if let Some((pct, plugged)) = crate::proc_monitor::read_battery_power_state() {
+                        if plugged != last_plugged {
+                            last_plugged = plugged;
+                            last_pct = pct;
+                            eng.show_battery_osd(pct, plugged);
+                        } else if pct != last_pct {
+                            last_pct = pct;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Fallback polling if netlink uevent socket is unavailable.
+            loop {
+                thread::sleep(Duration::from_millis(1500));
+                if let Some((pct, plugged)) = crate::proc_monitor::read_battery_power_state() {
+                    if plugged != last_plugged {
+                        last_plugged = plugged;
+                        eng.show_battery_osd(pct, plugged);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn start_auto_update_watcher(eng: Arc<DynaisEngine>) {
+    thread::spawn(move || {
+        let marker_path = cache_dir().join("just_updated_version");
+        let last_check_path = cache_dir().join("last_update_check");
+
+        // Show completion notification if we just restarted after an automatic update.
+        thread::sleep(Duration::from_secs(5));
+        if let Ok(tag) = fs::read_to_string(&marker_path) {
+            let _ = fs::remove_file(&marker_path);
+            let clean = tag.trim();
+            if !clean.is_empty() {
+                let (title, body) = {
+                    let st = eng.state.lock().unwrap();
+                    let t = st
+                        .tr
+                        .get("upd_auto_notif_title")
+                        .cloned()
+                        .unwrap_or_else(|| "DynaIS Güncellendi".into());
+                    let b = st
+                        .tr
+                        .get("upd_auto_notif_body")
+                        .cloned()
+                        .unwrap_or_else(|| "Otomatik olarak güncellendi:".into());
+                    (t, format!("{} {}", b, clean))
+                };
+                eng.handle_ipc_command("notify", &title, &body);
+            }
+        }
+
+        // Wait a bit after login/startup so network is ready.
+        thread::sleep(Duration::from_secs(40));
+
+        loop {
+            let (enabled, interval_hours, repo, cfg, shortcuts) = {
+                let st = eng.state.lock().unwrap();
+                let r = if st.cfg.github_repo.trim().is_empty() {
+                    DEFAULT_GITHUB_REPO.to_string()
+                } else {
+                    st.cfg.github_repo.clone()
+                };
+                (
+                    st.cfg.auto_update,
+                    st.cfg.update_check_interval_hours.clamp(1, 720),
+                    r,
+                    st.cfg.clone(),
+                    st.shortcuts_raw.clone(),
+                )
+            };
+
+            if enabled {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let interval_secs = (interval_hours as u64) * 3600;
+                let last_check = fs::read_to_string(&last_check_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+
+                if now.saturating_sub(last_check) >= interval_secs {
+                    if let Some(parent) = last_check_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    match check_github_update(&repo, APP_VERSION) {
+                        Ok(info) => {
+                            let _ = fs::write(&last_check_path, now.to_string());
+                            if info.has_update && eng.state.lock().unwrap().cfg.auto_update {
+                                let _ = fs::write(&marker_path, &info.tag_name);
+                                if install_github_update(&info, &cfg, &shortcuts).is_err() {
+                                    let _ = fs::remove_file(&marker_path);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            // Retry in ~15 minutes on transient/offline error instead of hammering every 60s.
+                            let retry_base = now.saturating_sub(interval_secs.saturating_sub(900));
+                            let _ = fs::write(&last_check_path, retry_base.to_string());
+                        }
+                    }
+                }
+            }
+
+            thread::sleep(Duration::from_secs(60));
         }
     });
 }
@@ -925,7 +1168,7 @@ fn start_desktop_krunner_watcher(eng: Arc<DynaisEngine>) {
     });
 }
 
-fn configure_memory_and_gpu_env(use_layer_shell: bool) {
+fn configure_runtime() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         // Cap glibc per-thread malloc arenas at 2 and lower mmap threshold to 64 KiB
@@ -936,56 +1179,8 @@ fn configure_memory_and_gpu_env(use_layer_shell: bool) {
 
     // Force Qt Quick's threaded VSync render loop so QAnimationDriver runs locked to the
     // monitor's native high refresh rate (e.g. 144Hz / 165Hz / 240Hz).
-    let _ = use_layer_shell;
     if env::var_os("QSG_RENDER_LOOP").is_none() {
         env::set_var("QSG_RENDER_LOOP", "threaded");
-    }
-
-    // On hybrid GPU laptops/desktops (e.g. AMD/Intel iGPU + NVIDIA dGPU), avoid loading
-    // the idle GPU's massive EGL/LLVM/compiler stack (45-130 MB!) when all connected
-    // displays are driven by a single vendor.
-    if env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_none() {
-        if let Ok(rd) = fs::read_dir("/sys/class/drm") {
-            let mut has_nvidia = false;
-            let mut has_mesa = false;
-            for ent in rd.flatten() {
-                let name = ent.file_name().to_string_lossy().into_owned();
-                if !name.starts_with("card") || !name.contains('-') {
-                    continue;
-                }
-                let status_p = ent.path().join("status");
-                let Ok(st) = fs::read_to_string(&status_p) else { continue };
-                if st.trim() != "connected" {
-                    continue;
-                }
-                let card_prefix = name.split('-').next().unwrap_or("");
-                let drv_link = Path::new("/sys/class/drm")
-                    .join(card_prefix)
-                    .join("device/driver");
-                if let Ok(target) = fs::read_link(drv_link) {
-                    let drv = target
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_lowercase())
-                        .unwrap_or_default();
-                    if drv.contains("nvidia") {
-                        has_nvidia = true;
-                    } else if !drv.is_empty() {
-                        has_mesa = true;
-                    }
-                }
-            }
-            if has_nvidia && !has_mesa {
-                let nv_json = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json";
-                if Path::new(nv_json).is_file() {
-                    env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", nv_json);
-                }
-            } else if has_mesa && !has_nvidia {
-                let mesa_json = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
-                if Path::new(mesa_json).is_file() {
-                    env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", mesa_json);
-                }
-            }
-        }
     }
 }
 
@@ -1056,7 +1251,7 @@ fn main() {
     .any(|d| current_desktop.contains(d));
 
     let use_layer_shell = session_type == "wayland" && !is_non_layershell_de && !force_xcb;
-    configure_memory_and_gpu_env(use_layer_shell);
+    configure_runtime();
     if use_layer_shell {
         if env::var_os("QT_WAYLAND_SHELL_INTEGRATION").is_none() {
             env::set_var("QT_WAYLAND_SHELL_INTEGRATION", "layer-shell");
@@ -1143,16 +1338,7 @@ fn main() {
             let mut cmd = Command::new(exe);
             cmd.args(&args[1..]);
             if code == 44 {
-                let mesa_json = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
-                if env::var_os("DYNAIS_MESA_SW").is_none() && Path::new(mesa_json).is_file() {
-                    cmd.env("DYNAIS_MESA_SW", "1")
-                        .env("QT_XCB_GL_INTEGRATION", "xcb_egl")
-                        .env("__EGL_VENDOR_LIBRARY_FILENAMES", mesa_json)
-                        .env("LIBGL_ALWAYS_SOFTWARE", "1");
-                } else {
-                    cmd.env("DYNAIS_SOFTWARE", "1")
-                        .env("QT_QUICK_BACKEND", "software");
-                }
+                cmd.env("DYNAIS_SOFTWARE", "1").env("QT_QUICK_BACKEND", "software");
             }
             let _ = cmd.exec();
         }
@@ -1227,6 +1413,8 @@ mod tests {
             "wifiSsid", "wifiSignalPct", "btConnectedCount", "btConnectedName", "btBatteryPct",
             "caffeineOn", "powerProfile", "showCcTileLabels", "ccBtnAnim", "ccBtnAnimSpeedMs",
             "displayOutputs", "displayScanning", "displayConfirmSec",
+            "sudoPromptTitle", "sudoPromptSubtitle", "sudoPromptError", "sudoPromptBusy", "distroUpdateRunning", "osdStyle",
+            "hotspotSsid", "hotspotPassword", "hotspotError", "hotspotBusy", "dndRemainingMin", "caffeineRemainingMin",
         ];
         for p in required_props {
             assert!(obj.contains_key(p), "Missing QML Bridge property in Rust engine: {}", p);

@@ -12,7 +12,8 @@ use std::time::Duration;
 use dynais_core::config::{
     create_quick_backup, default_shortcuts, export_backup_to_file, get_latest_quick_backup_path,
     import_backup_from_file, load_config, load_custom_themes, load_shortcuts_raw,
-    normalize_media_effect, save_config, save_custom_themes, save_shortcuts_raw, socket_path, translations_to_json,
+    normalize_media_effect, progress_effect, progress_edge_effect, progress_color_mode, progress_custom_color,
+    save_config, save_custom_themes, save_shortcuts_raw, socket_path, translations_to_json,
     CustomTheme, DynaisConfig, Shortcut, BUILTIN_THEMES,
 };
 use dynais_core::desktop::{shared_desktop_apps, DesktopApp};
@@ -48,10 +49,40 @@ struct SettingsState {
     loading_apps: bool,
     custom_themes: Vec<CustomTheme>,
     latest_release: Option<ReleaseInfo>,
+    restart_status: &'static str,
     backup_status: String,
     update_status: String,
     update_busy: bool,
     update_available: bool,
+}
+
+fn daemon_request(command: &str) -> std::io::Result<String> {
+    let mut socket = UnixStream::connect(socket_path())?;
+    let timeout = Some(Duration::from_millis(500));
+    socket.set_read_timeout(timeout)?;
+    socket.set_write_timeout(timeout)?;
+    writeln!(socket, "{command}")?;
+    let mut response = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(socket), &mut response)?;
+    Ok(response.trim().to_owned())
+}
+
+fn restart_service() -> bool {
+    use std::process::Command;
+    let systemctl = |action: &str| Command::new("systemctl")
+        .args(["--user", "--no-ask-password", action, "dynais.service"])
+        .output().is_ok_and(|out| out.status.success());
+    if systemctl("is-active") || daemon_request("PING").as_deref().ok() != Some("PONG") {
+        if !systemctl("restart") { return false; }
+    } else if daemon_request("RESTART").as_deref().ok() != Some("OK") {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while std::time::Instant::now() < deadline {
+        if daemon_request("PING").as_deref().ok() == Some("PONG") { return true; }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
 }
 
 struct SettingsApp {
@@ -78,6 +109,7 @@ impl SettingsApp {
                 loading_apps: false,
                 custom_themes,
                 latest_release: None,
+                restart_status: "",
                 backup_status: String::new(),
                 update_status,
                 update_busy: false,
@@ -173,6 +205,7 @@ impl SettingsApp {
         map.insert("appVersion".into(), json!(APP_VERSION));
         map.insert("backupStatus".into(), json!(st.backup_status));
         map.insert("updateStatus".into(), json!(st.update_status));
+        map.insert("restartStatus".into(), json!(st.restart_status));
         map.insert("updateBusy".into(), json!(st.update_busy));
         map.insert("updateAvailable".into(), json!(st.update_available));
 
@@ -287,6 +320,7 @@ impl SettingsApp {
                         "desktop_type_search" => st.cfg.desktop_type_search = v,
                         "suppress_de_search" => st.cfg.suppress_de_search = v,
                         "reduce_motion" => st.cfg.reduce_motion = v,
+                        "auto_update" => st.cfg.auto_update = v,
                         _ => {}
                     }
                     let _ = save_config(&st.cfg);
@@ -299,12 +333,17 @@ impl SettingsApp {
                     let mut st = self.state.lock().unwrap();
                     match k.as_str() {
                         "idle_mode" => st.cfg.idle_mode = v,
+                        "progress_edge_effect" => st.cfg.progress_edge_effect = progress_edge_effect(&v).to_owned(),
+                        "progress_effect" => st.cfg.progress_effect = progress_effect(&v).to_owned(),
+                        "progress_color_mode" => st.cfg.progress_color_mode = progress_color_mode(&v).to_owned(),
+                        "progress_custom_color" => st.cfg.progress_custom_color = progress_custom_color(&v).to_owned(),
                         "media_effect" => {
                             if let Some(effect) = normalize_media_effect(&v) {
                                 st.cfg.media_effect = effect.to_string();
                             }
                         }
                         "dnd_glow_effect" => st.cfg.dnd_glow_effect = v,
+                        "osd_style" => st.cfg.osd_style = if v == "fill" { "fill".into() } else { "classic".into() },
                         "cc_btn_anim" => st.cfg.cc_btn_anim = v,
                         "hotkey_search" => st.cfg.hotkey_search = v,
                         "hotkey_controls" => st.cfg.hotkey_controls = v,
@@ -317,6 +356,11 @@ impl SettingsApp {
                         "bg_color" => st.cfg.bg_color = v,
                         "accent_color" => st.cfg.accent_color = v,
                         "text_color" => st.cfg.text_color = v,
+                        "update_check_interval_hours" => {
+                            if let Ok(n) = v.parse::<i32>() {
+                                st.cfg.update_check_interval_hours = n.clamp(1, 720);
+                            }
+                        }
                         _ => {}
                     }
                     let _ = save_config(&st.cfg);
@@ -419,6 +463,7 @@ impl SettingsApp {
                 if !cm.trim().is_empty() {
                     let mut st = self.state.lock().unwrap();
                     st.shortcuts.push(Shortcut {
+                        hidden: false,
                         name: if nm.trim().is_empty() { "Uygulama".into() } else { nm.trim().into() },
                         icon: if ic.trim().is_empty() { "application-x-executable".into() } else { ic.trim().into() },
                         cmd: cm.trim().into(),
@@ -436,6 +481,7 @@ impl SettingsApp {
                     let mut st = self.state.lock().unwrap();
                     if row >= 0 && (row as usize) < st.shortcuts.len() {
                         st.shortcuts[row as usize] = Shortcut {
+                            hidden: st.shortcuts[row as usize].hidden,
                             name: if nm.is_empty() { "Uygulama".into() } else { nm },
                             icon: if ic.is_empty() { "application-x-executable".into() } else { ic },
                             cmd: cm,
@@ -650,6 +696,20 @@ impl SettingsApp {
                     app.push(false);
                 });
             }
+            "restartService" => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if st.restart_status == "service_restarting" { return; }
+                    st.restart_status = "service_restarting";
+                }
+                self.push(false);
+                let app = Arc::clone(self);
+                thread::spawn(move || {
+                    let status = if restart_service() { "service_restarted" } else { "service_restart_failed" };
+                    app.state.lock().unwrap().restart_status = status;
+                    app.push(false);
+                });
+            }
             "sendPreviewCmd" => {
                 let (cmd, a1, a2) = (s0(), s1(), s2());
                 let line = match cmd.as_str() {
@@ -658,6 +718,7 @@ impl SettingsApp {
                     "volume" => format!("VOLUME\t{}\n", a1),
                     "brightness" => format!("BRIGHTNESS\t{}\n", a1),
                     "battery" => format!("BATTERY\t{}\t{}\n", a1, a2),
+                    "PROGRESS_PREVIEW" => "PROGRESS_PREVIEW\n".to_owned(),
                     "dnd_glow" | "DND_GLOW" => format!("DND_GLOW\t{}\t{}\n", a1, a2),
                     _ => return,
                 };

@@ -16,6 +16,28 @@ use crate::{APP_VERSION, DEFAULT_GITHUB_REPO};
 
 const DEFAULT_MEDIA_EFFECT: &str = "aurora";
 
+pub fn progress_effect(value: &str) -> &str {
+    match value {
+        "wave" | "shimmer" | "neon" | "particles" | "none" => value,
+        _ => "gradient",
+    }
+}
+
+pub fn progress_edge_effect(value: &str) -> &str {
+    match value {
+        "orbit" | "neon" | "spectrum" => value,
+        _ => "none",
+    }
+}
+
+pub fn progress_color_mode(value: &str) -> &str {
+    if value == "custom" { "custom" } else { "theme" }
+}
+
+pub fn progress_custom_color(value: &str) -> &str {
+    if is_valid_hex_color(value) { value.trim() } else { "#89b4fa" }
+}
+
 pub fn normalize_media_effect(value: &str) -> Option<&str> {
     match value {
         "prism" => Some("aurora"),
@@ -131,6 +153,7 @@ pub struct DynaisConfig {
     pub power_poweroff: bool,
     pub power_compact: bool,
     pub show_osd: bool,
+    pub osd_style: String,
     pub notif_click_activate: bool,
     pub hide_in_fullscreen: bool,
     pub show_in_browser_fullscreen: bool,
@@ -138,6 +161,10 @@ pub struct DynaisConfig {
     pub show_ram: bool,
     pub show_battery: bool,
     pub anim_duration_ms: i32,
+    pub progress_effect: String,
+    pub progress_edge_effect: String,
+    pub progress_color_mode: String,
+    pub progress_custom_color: String,
     pub media_effect: String,
     pub dnd_glow_effect: String,
     pub dnd_glow_thickness: i32,
@@ -168,6 +195,8 @@ pub struct DynaisConfig {
     pub clock_font: String,
     pub language: String,
     pub github_repo: String,
+    pub auto_update: bool,
+    pub update_check_interval_hours: i32,
 }
 
 impl Default for DynaisConfig {
@@ -193,6 +222,7 @@ impl Default for DynaisConfig {
             power_poweroff: true,
             power_compact: false,
             show_osd: true,
+            osd_style: "classic".to_string(),
             notif_click_activate: true,
             hide_in_fullscreen: true,
             show_in_browser_fullscreen: false,
@@ -200,6 +230,10 @@ impl Default for DynaisConfig {
             show_ram: true,
             show_battery: true,
             anim_duration_ms: 220,
+            progress_effect: progress_effect("").to_owned(),
+            progress_edge_effect: progress_edge_effect("").to_owned(),
+            progress_color_mode: progress_color_mode("").to_owned(),
+            progress_custom_color: progress_custom_color("").to_owned(),
             media_effect: DEFAULT_MEDIA_EFFECT.to_string(),
             dnd_glow_effect: "breathe_inner".to_string(),
             dnd_glow_thickness: 3,
@@ -230,6 +264,8 @@ impl Default for DynaisConfig {
             clock_font: "original".to_string(),
             language: "tr".to_string(),
             github_repo: DEFAULT_GITHUB_REPO.to_string(),
+            auto_update: true,
+            update_check_interval_hours: 24,
         }
     }
 }
@@ -283,6 +319,10 @@ pub fn load_config() -> DynaisConfig {
             "power_poweroff" => cfg.power_poweroff = v.eq_ignore_ascii_case("true"),
             "power_compact" => cfg.power_compact = v.eq_ignore_ascii_case("true"),
             "show_osd" => cfg.show_osd = v.eq_ignore_ascii_case("true"),
+            "osd_style" => {
+                let raw = v.trim_matches('"').to_lowercase();
+                cfg.osd_style = if raw == "fill" { "fill".into() } else { "classic".into() };
+            }
             "notif_click_activate" => cfg.notif_click_activate = v.eq_ignore_ascii_case("true"),
             "hide_in_fullscreen" => cfg.hide_in_fullscreen = v.eq_ignore_ascii_case("true"),
             "show_in_browser_fullscreen" => cfg.show_in_browser_fullscreen = v.eq_ignore_ascii_case("true"),
@@ -305,6 +345,10 @@ pub fn load_config() -> DynaisConfig {
             "bg_color" => cfg.bg_color = sanitize_toml_str(v, 16),
             "accent_color" => cfg.accent_color = sanitize_toml_str(v, 16),
             "text_color" => cfg.text_color = sanitize_toml_str(v, 16),
+            "progress_effect" => cfg.progress_effect = progress_effect(v).to_owned(),
+            "progress_edge_effect" => cfg.progress_edge_effect = progress_edge_effect(v).to_owned(),
+            "progress_color_mode" => cfg.progress_color_mode = progress_color_mode(v).to_owned(),
+            "progress_custom_color" => cfg.progress_custom_color = progress_custom_color(v).to_owned(),
             "media_effect" => {
                 if let Some(effect) = normalize_media_effect(v) {
                     cfg.media_effect = effect.to_string();
@@ -326,6 +370,12 @@ pub fn load_config() -> DynaisConfig {
             "clock_font" => cfg.clock_font = sanitize_toml_str(v, 40),
             "language" => cfg.language = sanitize_toml_str(v, 12),
             "github_repo" => cfg.github_repo = sanitize_toml_str(v, 128),
+            "auto_update" => cfg.auto_update = v.eq_ignore_ascii_case("true"),
+            "update_check_interval_hours" => {
+                if let Ok(n) = v.parse::<i32>() {
+                    cfg.update_check_interval_hours = n.clamp(1, 720);
+                }
+            }
             "bg_opacity" => if let Ok(f) = v.parse::<f64>() { cfg.bg_opacity = f.clamp(0.20, 1.0); },
             _ => {}
         }
@@ -381,6 +431,7 @@ power_reboot = {}\n\
 power_poweroff = {}\n\
 power_compact = {}\n\
 show_osd = {}\n\
+osd_style = \"{}\"\n\
 notif_click_activate = {}\n\
 hide_in_fullscreen = {}\n\
 show_in_browser_fullscreen = {}\n\
@@ -388,6 +439,10 @@ show_cpu = {}\n\
 show_ram = {}\n\
 show_battery = {}\n\
 anim_duration_ms = {}\n\
+progress_effect = \"{}\"\n\
+progress_edge_effect = \"{}\"\n\
+progress_color_mode = \"{}\"\n\
+progress_custom_color = \"{}\"\n\
 media_effect = \"{}\"\n\
 dnd_glow_effect = \"{}\"\n\
 dnd_glow_thickness = {}\n\
@@ -417,7 +472,9 @@ text_color = \"{}\"\n\
 font_size = {}\n\
 clock_font = \"{}\"\n\
 language = \"{}\"\n\
-github_repo = \"{}\"\n",
+github_repo = \"{}\"\n\
+auto_update = {}\n\
+update_check_interval_hours = {}\n",
         cfg.margin_top,
         sanitize_toml_str(&cfg.idle_mode, 16),
         cfg.idle_width,
@@ -438,6 +495,7 @@ github_repo = \"{}\"\n",
         cfg.power_poweroff,
         cfg.power_compact,
         cfg.show_osd,
+        if cfg.osd_style == "fill" { "fill" } else { "classic" },
         cfg.notif_click_activate,
         cfg.hide_in_fullscreen,
         cfg.show_in_browser_fullscreen,
@@ -445,6 +503,10 @@ github_repo = \"{}\"\n",
         cfg.show_ram,
         cfg.show_battery,
         cfg.anim_duration_ms,
+        progress_effect(&cfg.progress_effect),
+        progress_edge_effect(&cfg.progress_edge_effect),
+        progress_color_mode(&cfg.progress_color_mode),
+        progress_custom_color(&cfg.progress_custom_color),
         normalize_media_effect(&cfg.media_effect).unwrap_or(DEFAULT_MEDIA_EFFECT),
         sanitize_toml_str(&cfg.dnd_glow_effect, 24),
         cfg.dnd_glow_thickness,
@@ -475,6 +537,8 @@ github_repo = \"{}\"\n",
         sanitize_toml_str(&cfg.clock_font, 40),
         sanitize_toml_str(&cfg.language, 12),
         sanitize_toml_str(&cfg.github_repo, 128),
+        cfg.auto_update,
+        cfg.update_check_interval_hours.clamp(1, 720),
     );
     let target = config_toml_path();
     replace_config_file(&target, content.as_bytes())
@@ -482,6 +546,8 @@ github_repo = \"{}\"\n",
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Shortcut {
+    #[serde(default)]
+    pub hidden: bool,
     pub name: String,
     pub icon: String,
     pub cmd: String,
@@ -501,6 +567,7 @@ fn detect_default_cmd(candidates: &[&str], fallback: &str) -> String {
 pub fn default_shortcuts() -> Vec<Shortcut> {
     vec![
         Shortcut {
+            hidden: false,
             name: "Tarayıcı".to_string(),
             icon: "web-browser".to_string(),
             cmd: detect_default_cmd(
@@ -515,6 +582,7 @@ pub fn default_shortcuts() -> Vec<Shortcut> {
             ),
         },
         Shortcut {
+            hidden: false,
             name: "Dosyalar".to_string(),
             icon: "system-file-manager".to_string(),
             cmd: detect_default_cmd(
@@ -523,6 +591,7 @@ pub fn default_shortcuts() -> Vec<Shortcut> {
             ),
         },
         Shortcut {
+            hidden: false,
             name: "Terminal".to_string(),
             icon: "utilities-terminal".to_string(),
             cmd: detect_default_cmd(
@@ -542,11 +611,13 @@ pub fn default_shortcuts() -> Vec<Shortcut> {
             ),
         },
         Shortcut {
+            hidden: false,
             name: "Discord".to_string(),
             icon: "discord".to_string(),
             cmd: "discord".to_string(),
         },
         Shortcut {
+            hidden: false,
             name: "Steam".to_string(),
             icon: "steam".to_string(),
             cmd: "steam".to_string(),
@@ -580,7 +651,8 @@ pub fn load_shortcuts_raw() -> Vec<Shortcut> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("application-x-executable")
                     .to_string();
-                out.push(Shortcut { name, icon, cmd });
+                let hidden = obj.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+                out.push(Shortcut { name, icon, cmd, hidden });
             }
             if !out.is_empty() {
                 return out;
@@ -642,6 +714,8 @@ pub fn save_custom_themes(themes: &[CustomTheme]) -> std::io::Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CcLayout {
     pub tab_order: Vec<String>,
+    #[serde(default)]
+    pub hidden_tiles: Vec<String>,
     pub controls_tiles: Vec<String>,
     pub apps_tiles: Vec<String>,
     pub controls_tile_style: String,
@@ -663,17 +737,17 @@ impl Default for CcLayout {
                 "apps".into(),
                 "notifications".into(),
             ],
+            hidden_tiles: Vec::new(),
             controls_tiles: vec![
                 "wifi".into(),
                 "bluetooth".into(),
-                "mute".into(),
+                "dnd".into(),
                 "powerprofile".into(),
             ],
             apps_tiles: vec![
                 "hotspot".into(),
                 "caffeine".into(),
                 "airplane".into(),
-                "dnd".into(),
             ],
             controls_tile_style: "normal".into(),
             apps_tile_style: "normal".into(),
@@ -697,16 +771,14 @@ pub fn load_cc_layout() -> CcLayout {
     let all_tiles = [
         "wifi",
         "bluetooth",
-        "mute",
+        "dnd",
         "powerprofile",
         "hotspot",
         "caffeine",
         "airplane",
-        "dnd",
     ];
     fn map_legacy_tile(s: &str) -> &str {
         match s {
-            "theme" => "powerprofile",
             "nightlight" => "caffeine",
             other => other,
         }
@@ -774,6 +846,10 @@ pub fn load_cc_layout() -> CcLayout {
         if !c_tiles.iter().any(|x| x == t) && !a_tiles.iter().any(|x| x == t) {
             a_tiles.push(t.to_string());
         }
+    }
+    if let Some(arr) = obj.get("hidden_tiles").and_then(Value::as_array) {
+        base.hidden_tiles = arr.iter().filter_map(Value::as_str).filter(|s| all_tiles.contains(s))
+            .map(str::to_owned).collect();
     }
     base.controls_tiles = c_tiles;
     base.apps_tiles = a_tiles;
@@ -908,6 +984,9 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
     clean.power_poweroff = get_bool("power_poweroff", clean.power_poweroff);
     clean.power_compact = get_bool("power_compact", clean.power_compact);
     clean.show_osd = get_bool("show_osd", clean.show_osd);
+    if let Some(s) = obj.get("osd_style").and_then(|v| v.as_str()) {
+        clean.osd_style = if s == "fill" { "fill".into() } else { "classic".into() };
+    }
     clean.notif_click_activate = get_bool("notif_click_activate", clean.notif_click_activate);
     clean.hide_in_fullscreen = get_bool("hide_in_fullscreen", clean.hide_in_fullscreen);
     clean.show_in_browser_fullscreen = get_bool("show_in_browser_fullscreen", clean.show_in_browser_fullscreen);
@@ -957,6 +1036,18 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
             clean.idle_mode = s.to_string();
         }
     }
+    if let Some(value) = obj.get("progress_effect").and_then(Value::as_str) {
+        clean.progress_effect = progress_effect(value).to_owned();
+    }
+    if let Some(value) = obj.get("progress_edge_effect").and_then(Value::as_str) {
+        clean.progress_edge_effect = progress_edge_effect(value).to_owned();
+    }
+    if let Some(value) = obj.get("progress_color_mode").and_then(Value::as_str) {
+        clean.progress_color_mode = progress_color_mode(value).to_owned();
+    }
+    if let Some(value) = obj.get("progress_custom_color").and_then(Value::as_str) {
+        clean.progress_custom_color = progress_custom_color(value).to_owned();
+    }
     if let Some(effect) = obj
         .get("media_effect")
         .and_then(Value::as_str)
@@ -1002,6 +1093,12 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
             clean.github_repo = repo;
         }
     }
+    if let Some(b) = obj.get("auto_update").and_then(|v| v.as_bool()) {
+        clean.auto_update = b;
+    }
+    if let Some(n) = obj.get("update_check_interval_hours").and_then(|v| v.as_i64()) {
+        clean.update_check_interval_hours = (n as i32).clamp(1, 720);
+    }
 
     clean
 }
@@ -1036,6 +1133,7 @@ pub fn validate_and_sanitize_shortcuts(raw: &Value) -> Vec<Shortcut> {
             .collect();
         if !cmd_s.is_empty() {
             out.push(Shortcut {
+                hidden: obj.get("hidden").and_then(Value::as_bool).unwrap_or(false),
                 name: if name_s.is_empty() { "Uygulama".into() } else { name_s },
                 icon: if icon_s.is_empty() {
                     "application-x-executable".into()

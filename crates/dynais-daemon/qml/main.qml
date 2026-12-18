@@ -15,7 +15,7 @@ Window {
     LayerShell.Window.exclusionZone: -1
     LayerShell.Window.keyboardInteractivity: Bridge.fullscreenActive
         ? LayerShell.Window.KeyboardInteractivityNone
-        : ((root.isSearching || (root.isHovered && root.mode !== "control_center"))
+        : ((root.isSearching || root.mode === "sudo_prompt" || (root.isHovered && root.mode !== "control_center"))
             ? LayerShell.Window.KeyboardInteractivityExclusive
             : (root.mode === "control_center" ? LayerShell.Window.KeyboardInteractivityOnDemand : LayerShell.Window.KeyboardInteractivityNone))
     LayerShell.Window.scope: "dock"
@@ -23,7 +23,7 @@ Window {
     readonly property color accentCol: Bridge.accentColor
     readonly property bool effectsVisible: !root.fsMasked && !root.gameCursorBlocked && root.mode !== "hidden"
     property real s: Bridge.scaleFactor
-    property string mode: Bridge.mode
+    property string mode: Bridge.mode === "hidden" && root.isSearching ? "idle" : Bridge.mode
     property string subMenu: Bridge.ccSubMenu
     property bool fsHidden: Bridge.fullscreenHidden
     property bool cursorPeek: Bridge.cursorPeek
@@ -46,6 +46,9 @@ Window {
     }
     property bool powerMenuOpen: false
     property bool btSettingsOpen: false
+    readonly property var visibleControlsTiles: root.ccEditMode ? Bridge.ccControlsTiles : Bridge.ccControlsTiles.filter(id => Bridge.ccHiddenTiles.indexOf(id) < 0)
+    readonly property var visibleAppsTiles: root.ccEditMode ? Bridge.ccAppsTiles : Bridge.ccAppsTiles.filter(id => Bridge.ccHiddenTiles.indexOf(id) < 0)
+    readonly property var visibleShortcuts: root.ccEditMode ? Bridge.shortcuts : Bridge.shortcuts.filter(item => !item.hidden)
     property bool ccEditMode: false
     property bool wheelPagingActive: false
     property string calendarTimeDraft: ""
@@ -71,7 +74,7 @@ Window {
     property string ctxNotifAppName: ""
     property string ctxNotifIconUrl: ""
     property bool notifMutedOpen: false
-    property int selectedDisplayIdx: 0
+    property string selectedDisplayName: ""
     property real wheelAccum: 0
     property real ccWheelAccum: 0
     property double lastTaskWheelMs: 0
@@ -88,14 +91,25 @@ Window {
     readonly property bool fsMasked: root.gameCursorBlocked || (root.fsHidden && !root.fsPeek && !root.cursorPeek && !root.isActivePopup)
     onFsMaskedChanged: updateMask()
     readonly property real compactBubbleSz: Math.max(26, Bridge.idleHeight + 2) * root.s
+    readonly property bool progressInFront: Bridge.primaryTaskKind === "transfer" || Bridge.primaryTaskKind === "update"
+    function progressPercentage(task) {
+        if (typeof task.percent === "number" && isFinite(task.percent) && task.percent >= 0)
+            return Math.min(100, task.percent)
+        if (typeof task.done_bytes === "number" && task.done_bytes >= 0 && task.total_bytes > 0)
+            return Math.min(100, 100 * task.done_bytes / task.total_bytes)
+        return -1
+    }
+    function taskIcon(task) {
+        const kind = task.kind || String(task.key || "").split(":")[0];
+        if (kind === "transfer" || kind === "update") return kind;
+        return task.isClock ? "clock" : "music";
+    }
     property bool hasSecondTask: (root.mode === "media_compact" || root.mode === "notification")
         && !hoverHandler.hovered
-        && Bridge.hasMedia
         && Bridge.secondaryTasks.length > 0
         && !root.isSearching
         && !root.ccEditMode
     property bool showBehindStack: (root.mode === "media_expanded" || (root.mode === "media_compact" && hoverHandler.hovered))
-        && Bridge.hasMedia
         && Bridge.expandedBackTasks.length > 0
         && !root.isSearching
     readonly property string defaultFontFamily: Qt.application.font.family
@@ -247,6 +261,7 @@ Window {
         var fx = Bridge.dndGlowEffect;
         if (root.mode === "control_center") {
             if (fx === "breathe_inner") return "breathe_edge";
+            if (fx === "wave_inner") return "orbit";
             if (fx === "shimmer_inner") return "shimmer_edge";
         }
         return fx;
@@ -260,12 +275,16 @@ Window {
             from: 0.0
             to: 1.0
             duration: root.dndGlowTotalMs
-            easing.type: Easing.InOutSine
+            easing.type: Easing.Linear
         }
         SequentialAnimation {
-            NumberAnimation { target: root; property: "dndGlowAlpha"; from: 0.0; to: 1.0; duration: Math.round(root.dndGlowTotalMs * 0.16); easing.type: Easing.OutCubic }
-            NumberAnimation { target: root; property: "dndGlowAlpha"; to: 0.88; duration: Math.round(root.dndGlowTotalMs * 0.56); easing.type: Easing.InOutSine }
-            NumberAnimation { target: root; property: "dndGlowAlpha"; to: 0.0; duration: Math.round(root.dndGlowTotalMs * 0.28); easing.type: Easing.InCubic }
+            NumberAnimation { target: root; property: "dndGlowAlpha"; from: 0.0; to: 1.0; duration: Math.round(root.dndGlowTotalMs * 0.14); easing.type: Easing.OutCubic }
+            NumberAnimation { target: root; property: "dndGlowAlpha"; from: 1.0; to: 0.92; duration: Math.round(root.dndGlowTotalMs * 0.58); easing.type: Easing.InOutSine }
+            NumberAnimation { target: root; property: "dndGlowAlpha"; from: 0.92; to: 0.0; duration: Math.round(root.dndGlowTotalMs * 0.28); easing.type: Easing.InOutCubic }
+        }
+        onFinished: {
+            root.dndGlowAlpha = 0.0;
+            root.dndGlowProg = 0.0;
         }
     }
 
@@ -277,8 +296,23 @@ Window {
             taskSwitchAnim.restart();
         }
         function onDndGlowTriggered() {
-            if (Bridge.dndGlowEffect === "none") return;
+            if (Bridge.reduceMotion || Bridge.dndGlowEffect === "none") return;
             dndGlowAnim.restart();
+        }
+        function onConfigChanged() {
+            if (Bridge.reduceMotion) {
+                taskSwitchAnim.stop();
+                backStackFanOutAnim.stop();
+                dndGlowAnim.stop();
+                root.taskSwitchOffset = 0;
+                root.taskSwitchScale = 1.0;
+                root.taskSwitchOpacity = 1.0;
+                root.backStackCascade = 0.0;
+                root.pillSwitchBounce = 1.0;
+                root.dndGlowAlpha = 0.0;
+                root.dndGlowProg = 0.0;
+                pill.triggerGeoAnim();
+            }
         }
         function onOpenTabRequested(tabId) {
             if (tabId && tabId !== "") {
@@ -470,6 +504,323 @@ Window {
     Behavior on mediaColor2 {
         enabled: root.effectsVisible && !Bridge.reduceMotion
         ColorAnimation { id: paletteTween2; duration: 700; easing.type: Easing.InOutCubic }
+    }
+
+    component ProgressBackground: Item {
+        id: background
+        readonly property var task: Bridge.progressTask
+        readonly property real percent: root.progressPercentage(task)
+        readonly property bool terminal: ["completed", "failed", "cancelled", "ended"].indexOf(task.phase) >= 0
+        readonly property bool animate: root.effectsVisible && !Bridge.reduceMotion && !terminal && percent !== 0
+        readonly property int effectIndex: root.mode === "control_center" ? -1
+            : ["gradient", "wave", "shimmer", "neon", "particles"].indexOf(Bridge.progressEffect)
+        readonly property int rimIndex: Math.max(0, ["none", "orbit", "neon", "spectrum"].indexOf(Bridge.progressEdgeEffect))
+        readonly property real rimWidth: 2 * root.s
+        readonly property real corner: Math.max(0, pill.radius - 1)
+        property real fraction: 1
+        property string previousKey: ""
+        property real previousPercent: -1
+
+        function updateExtent() {
+            const key = task.key || ""
+            const next = percent < 0 ? 1 : percent / 100
+            advance.stop()
+            if (previousKey === key && previousPercent >= 0 && percent > previousPercent && !Bridge.reduceMotion) {
+                advance.to = next
+                advance.start()
+            } else {
+                fraction = next
+            }
+            previousKey = key
+            previousPercent = percent
+        }
+        // Coalesce the task and percentage notifications before reading both.
+        onTaskChanged: Qt.callLater(updateExtent)
+        Component.onCompleted: updateExtent()
+        NumberAnimation { id: advance; target: background; property: "fraction"; duration: 220; easing.type: Easing.OutCubic }
+
+        Item {
+            width: background.width * background.fraction
+            height: background.height
+            clip: true
+            Loader {
+                width: background.width
+                height: background.height
+                sourceComponent: GraphicsInfo.api === GraphicsInfo.Software ? rasterEffect : gpuEffect
+            }
+        }
+
+        Component {
+            id: gpuEffect
+            ShaderEffect {
+                id: shader
+                readonly property vector2d dimensions: Qt.vector2d(width, height)
+                readonly property real rounding: background.corner
+                readonly property color tint: Bridge.progressColor
+                readonly property int style: background.effectIndex
+                readonly property int rimStyle: background.rimIndex
+                readonly property real rimWidth: background.rimWidth
+                property real cycle: 0
+                fragmentShader: "qrc:/dynais/progress.frag.qsb"
+                UniformAnimator {
+                    target: shader
+                    uniform: "cycle"
+                    from: 0; to: 1; duration: 2800; loops: Animation.Infinite
+                    running: background.animate
+                }
+            }
+        }
+
+        // Only moving stripes and rims need fresh raster artwork on the software backend.
+        Component {
+            id: rasterEffect
+            Canvas {
+                id: art
+                readonly property color tint: Bridge.progressColor
+                readonly property int styleIndex: background.effectIndex
+                readonly property real rounding: background.corner
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
+                onTintChanged: requestPaint()
+                readonly property int rimStyle: background.rimIndex
+                readonly property real rimWidth: background.rimWidth
+                onRimStyleChanged: requestPaint()
+                onRimWidthChanged: requestPaint()
+                onStyleIndexChanged: requestPaint()
+                onRoundingChanged: requestPaint()
+                readonly property bool movingBrush: styleIndex === 2 || rimStyle === 1 || rimStyle === 3
+                property real phase: 0
+                NumberAnimation on phase {
+                    running: background.animate && art.movingBrush
+                    from: 0; to: 1; duration: 2800; loops: Animation.Infinite
+                }
+                onPhaseChanged: requestPaint()
+                SequentialAnimation on opacity {
+                    running: background.animate && !art.movingBrush
+                    loops: Animation.Infinite
+                    OpacityAnimator { from: 1; to: 0.66; duration: 1400; easing.type: Easing.InOutSine }
+                    OpacityAnimator { from: 0.66; to: 1; duration: 1400; easing.type: Easing.InOutSine }
+                }
+                onPaint: {
+                    const c = getContext("2d")
+                    if (!c || width < 1 || height < 1) return
+                    const r = Math.min(rounding, height / 2, width / 2)
+                    c.clearRect(0, 0, width, height)
+                    c.save()
+                    c.beginPath()
+                    c.roundedRect(0, 0, width, height, r, r)
+                    c.clip()
+                    const gradient = c.createLinearGradient(0, 0, width, 0)
+                    gradient.addColorStop(0, Qt.darker(tint, 2.4))
+                    gradient.addColorStop(styleIndex === 2 ? 0.65 : 0.5, Qt.lighter(tint, styleIndex === 2 ? 1.35 : 1))
+                    gradient.addColorStop(1, Qt.darker(tint, 2))
+                    if (styleIndex >= 0) {
+                        c.fillStyle = gradient
+                        c.fillRect(0, 0, width, height)
+                    }
+                    if (styleIndex === 2) {
+                        const span = width * 0.12
+                        const x = ((phase + 0.5) % 1) * (width + 2 * span) - span
+                        const stripe = c.createLinearGradient(x - span, 0, x + span, 0)
+                        stripe.addColorStop(0, "transparent")
+                        stripe.addColorStop(0.5, "rgba(255,255,255,0.62)")
+                        stripe.addColorStop(1, "transparent")
+                        c.fillStyle = stripe
+                        c.fillRect(x - span, 0, span * 2, height)
+                    }
+                    c.fillStyle = "rgba(255,255,255,0.4)"
+                    if (styleIndex === 1) {
+                        c.beginPath()
+                        c.moveTo(0, height)
+                        for (let x = 0; x <= width + 3; x += 3)
+                            c.lineTo(x, height * (0.55 + 0.15 * Math.sin(x / 12)))
+                        c.lineTo(width, height)
+                        c.fill()
+                    } else if (styleIndex === 3) {
+                        c.strokeStyle = "white"
+                        c.lineWidth = 3
+                        c.stroke()
+                    } else if (styleIndex === 4) {
+                        for (let i = 0; i < 22; i++) {
+                            c.beginPath()
+                            c.arc(width * (i + 0.5) / 22, height * (0.5 + 0.38 * Math.sin(i * 5)), 1 + i % 2, 0, 2 * Math.PI)
+                            c.fill()
+                        }
+                    }
+                    if (rimStyle > 0) {
+                        const angle = phase * 2 * Math.PI
+                        const dx = width * 0.5 * Math.cos(angle)
+                        const dy = height * 0.5 * Math.sin(angle)
+                        const rim = c.createLinearGradient(width / 2 - dx, height / 2 - dy,
+                                                           width / 2 + dx, height / 2 + dy)
+                        if (rimStyle === 1) {
+                            rim.addColorStop(0, Qt.darker(tint, 1.8))
+                            rim.addColorStop(0.75, tint)
+                            rim.addColorStop(0.83, "white")
+                            rim.addColorStop(1, Qt.darker(tint, 1.8))
+                        } else if (rimStyle === 3) {
+                            rim.addColorStop(0, "#ff839d")
+                            rim.addColorStop(0.33, "#ffc86b")
+                            rim.addColorStop(0.66, "#79e1cf")
+                            rim.addColorStop(1, "#b195ff")
+                        }
+                        c.beginPath()
+                        c.roundedRect(0, 0, width, height, r, r)
+                        c.strokeStyle = rimStyle === 2 ? Qt.lighter(tint, 1.35) : rim
+                        c.lineWidth = rimWidth * 2
+                        c.stroke()
+                    }
+                    c.restore()
+                }
+            }
+        }
+    }
+
+    component ProgressCard: Item {
+        id: card
+        readonly property var task: Bridge.progressTask
+        readonly property bool expanded: root.mode === "media_expanded"
+        readonly property bool transfer: task.kind === "transfer"
+        readonly property string phase: task.phase || ""
+        readonly property bool finished: ["completed", "failed", "cancelled", "ended"].indexOf(phase) >= 0
+        readonly property string phaseLabel: phase === "operation" && task.reported_title ? task.reported_title
+            : Bridge.tr["progress_" + phase]
+            || (transfer ? Bridge.tr.progress_transfer : Bridge.tr.progress_update)
+        readonly property real percentage: root.progressPercentage(task)
+        readonly property string percentLabel: percentage >= 0 ? Math.floor(percentage) + "%" : ""
+        readonly property string quantity: pair(task.done_bytes, task.total_bytes, true)
+        readonly property string itemCount: {
+            const count = pair(task.done_items, task.total_items, false);
+            return count ? count + " " + (transfer ? Bridge.tr.progress_files : Bridge.tr.progress_packages) : "";
+        }
+        readonly property string speed: valid(task.rate) ? bytes(task.rate) + "/s" : ""
+        readonly property string remaining: valid(task.eta) ? duration(task.eta) : ""
+
+        function valid(n) {
+            return typeof n === "number" && isFinite(n) && n >= 0;
+        }
+        function bytes(n) {
+            const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+            let i = 0;
+            while (n >= 1024 && i < units.length - 1) {
+                n /= 1024;
+                i++;
+            }
+            return n.toLocaleString(Qt.locale(), "f", i && n < 10 && n % 1 > 0.05 ? 1 : 0) + " " + units[i];
+        }
+        function pair(done, total, size) {
+            const a = valid(done) ? (size ? bytes(done) : String(done)) : "";
+            const b = valid(total) ? (size ? bytes(total) : String(total)) : "";
+            if (b) return (a || "…") + "/" + b;
+            return a;
+        }
+        function duration(seconds) {
+            const whole = Math.ceil(seconds);
+            const hours = Math.floor(whole / 3600);
+            const mins = Math.floor(whole % 3600 / 60);
+            const secs = whole % 60;
+            return (hours ? hours + ":" + ("0" + mins).slice(-2) : mins) + ":" + ("0" + secs).slice(-2);
+        }
+
+        Accessible.role: Accessible.ProgressBar
+        Accessible.name: phaseLabel
+        Accessible.description: [task.name, task.destination, percentLabel, quantity, itemCount, speed,
+            remaining ? Bridge.tr.progress_remaining + " " + remaining : ""].filter(Boolean).join(", ")
+
+        Row {
+            id: header
+            anchors.left: parent.left
+            anchors.leftMargin: (card.expanded ? 20 : 9) * root.s
+            anchors.right: parent.right
+            anchors.rightMargin: anchors.leftMargin
+            anchors.verticalCenter: card.expanded ? undefined : parent.verticalCenter
+            y: card.expanded ? 7 * root.s : 0
+            spacing: 5 * root.s
+            SysIcon {
+                width: (card.expanded ? 13 : 14) * root.s
+                height: width
+                anchors.verticalCenter: parent.verticalCenter
+                kind: card.task.kind || "transfer"
+                iconColor: "#ffffff"
+            }
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.max(0, header.width - (card.expanded ? 13 : 14) * root.s - share.width - header.spacing * 2)
+                text: card.phaseLabel
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                color: "#ffffff"
+                style: Text.Outline
+                styleColor: "#262a32"
+                font.pixelSize: (card.expanded ? 10.5 : Bridge.fontSize) * root.s
+                font.bold: true
+            }
+            Text {
+                id: share
+                anchors.verticalCenter: parent.verticalCenter
+                text: card.percentLabel || (card.finished ? "" : "…")
+                color: "#ffffff"
+                style: Text.Outline
+                styleColor: "#262a32"
+                font.pixelSize: (card.expanded ? 11 : Bridge.fontSize) * root.s
+                font.bold: true
+            }
+        }
+
+        Loader {
+            anchors.fill: parent
+            active: card.expanded
+            sourceComponent: Item {
+                anchors.fill: parent
+                anchors.leftMargin: 20 * root.s
+                anchors.rightMargin: 20 * root.s
+                Text {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    y: 22 * root.s
+                    text: card.task.name || (card.finished ? "" : Bridge.tr.progress_calculating)
+                    textFormat: Text.PlainText
+                    elide: Text.ElideMiddle
+                    color: "#f2f4f8"
+                    font.pixelSize: 12 * root.s
+                    font.bold: true
+                }
+                Text {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    y: 38 * root.s
+                    text: card.task.destination || ""
+                    textFormat: Text.PlainText
+                    elide: Text.ElideMiddle
+                    color: "#b8c1cd"
+                    font.pixelSize: 10 * root.s
+                }
+                Row {
+                    y: 53 * root.s
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    spacing: 0
+                    Text {
+                        width: Math.max(0, parent.width - counters.width - 4 * root.s)
+                        text: [card.quantity, card.speed].filter(Boolean).join("  ·  ")
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        color: "#e2e8f0"
+                        font.pixelSize: 9 * root.s
+                    }
+                    Text {
+                        id: counters
+                        width: Math.min(implicitWidth, parent.width * 0.52)
+                        text: [card.itemCount, card.remaining ? Bridge.tr.progress_remaining + " " + card.remaining : ""].filter(Boolean).join("  ·  ")
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        color: "#cbd5e1"
+                        font.pixelSize: 9 * root.s
+                        horizontalAlignment: Text.AlignRight
+                    }
+                }
+            }
+        }
     }
 
     component MediaBgEffect: Item {
@@ -924,8 +1275,53 @@ Window {
                 body = "<circle cx='12' cy='19' r='1.6' fill='" + colStr + "' fill-opacity='0.55'/>"
                      + "<path d='M8.5 15.5a5 5 0 0 1 7 0M5.2 12.2a9.5 9.5 0 0 1 13.6 0M2 9a14 14 0 0 1 20 0' fill='none' stroke='" + colStr + "' stroke-opacity='0.35' stroke-width='2.0' stroke-linecap='round'/>"
                      + "<path d='M4 4l16 16' fill='none' stroke='" + colStr + "' stroke-width='2.2' stroke-linecap='round'/>";
+            } else if (k === "ethernet") {
+                body = "<path d='M3 5h18v12h-4v3H7v-3H3zM7 6v5m3-5v5m4-5v5m3-5v5' fill='none' stroke='" + colStr + "' stroke-width='1.8' stroke-linejoin='round'/>";
+            } else if (k === "eye" || k === "eye-off") {
+                body = "<path d='M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z' fill='none' stroke='" + colStr + "' stroke-width='1.8'/><circle cx='12' cy='12' r='2.6' fill='" + colStr + "'/>";
+                if (k === "eye-off") body += "<path d='M3 3l18 18' stroke='" + colStr + "' stroke-width='2'/>";
             } else if (k === "bluetooth") {
                 body = "<path d='M7 7l10 10-5 5V2l5 5L7 17' fill='none' stroke='" + colStr + "' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'/>";
+            } else if (k === "bt-phone") {
+                body = "<rect x='6.5' y='2.5' width='11' height='19' rx='2.2' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>"
+                     + "<path d='M10.5 18.2h3' fill='none' stroke='" + colStr + "' stroke-width='1.9' stroke-linecap='round'/>";
+            } else if (k === "bt-tv") {
+                body = "<rect x='2.5' y='4.5' width='19' height='12.5' rx='2' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>"
+                     + "<path d='M8.5 20h7M12 17v3' fill='none' stroke='" + colStr + "' stroke-width='1.9' stroke-linecap='round'/>";
+            } else if (k === "bt-headphones") {
+                body = "<path d='M4 13v-1a8 8 0 0 1 16 0v1' fill='none' stroke='" + colStr + "' stroke-width='1.9' stroke-linecap='round'/>"
+                     + "<rect x='3' y='13' width='4' height='7' rx='1.8' fill='none' stroke='" + colStr + "' stroke-width='1.8'/>"
+                     + "<rect x='17' y='13' width='4' height='7' rx='1.8' fill='none' stroke='" + colStr + "' stroke-width='1.8'/>";
+            } else if (k === "bt-speaker") {
+                body = "<rect x='5' y='2.5' width='14' height='19' rx='2.4' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>"
+                     + "<circle cx='12' cy='7.5' r='1.4' fill='" + colStr + "'/>"
+                     + "<circle cx='12' cy='14.5' r='3.6' fill='none' stroke='" + colStr + "' stroke-width='1.8'/>";
+            } else if (k === "bt-gamepad") {
+                body = "<path d='M6.5 8h11a4.5 4.5 0 0 1 4.3 5.7l-1 3.4a2.3 2.3 0 0 1-3.9.9L15 16H9l-1.9 2a2.3 2.3 0 0 1-3.9-.9l-1-3.4A4.5 4.5 0 0 1 6.5 8z' fill='none' stroke='" + colStr + "' stroke-width='1.8' stroke-linejoin='round'/>"
+                     + "<path d='M7.5 11.2v3M6 12.7h3' fill='none' stroke='" + colStr + "' stroke-width='1.7' stroke-linecap='round'/>"
+                     + "<circle cx='15.6' cy='11.8' r='1' fill='" + colStr + "'/><circle cx='17.6' cy='13.4' r='1' fill='" + colStr + "'/>";
+            } else if (k === "bt-keyboard") {
+                body = "<rect x='2.5' y='6' width='19' height='12' rx='2' fill='none' stroke='" + colStr + "' stroke-width='1.8'/>"
+                     + "<path d='M6 10h1.5M9.5 10H11M13 10h1.5M16.5 10H18M6 13.5h1.5M9.5 13.5h5M16.5 13.5H18' fill='none' stroke='" + colStr + "' stroke-width='1.8' stroke-linecap='round'/>";
+            } else if (k === "bt-mouse") {
+                body = "<rect x='6.5' y='3' width='11' height='18' rx='5.5' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>"
+                     + "<path d='M12 7v3.2' fill='none' stroke='" + colStr + "' stroke-width='2' stroke-linecap='round'/>";
+            } else if (k === "bt-computer") {
+                body = "<rect x='4' y='4.5' width='16' height='11' rx='1.6' fill='none' stroke='" + colStr + "' stroke-width='1.8'/>"
+                     + "<path d='M2 18.5h20' fill='none' stroke='" + colStr + "' stroke-width='2' stroke-linecap='round'/>";
+            } else if (k === "bt-watch") {
+                body = "<rect x='6.5' y='6' width='11' height='12' rx='2.5' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>"
+                     + "<path d='M9 6V3h6v3M9 18v3h6v-3' fill='none' stroke='" + colStr + "' stroke-width='1.7' stroke-linejoin='round'/>";
+            } else if (k === "bt-camera") {
+                body = "<path d='M4 8.5h3l1.5-2.5h7L17 8.5h3a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 20 19.5H4A1.5 1.5 0 0 1 2.5 18v-8A1.5 1.5 0 0 1 4 8.5z' fill='none' stroke='" + colStr + "' stroke-width='1.8' stroke-linejoin='round'/>"
+                     + "<circle cx='12' cy='14' r='3' fill='none' stroke='" + colStr + "' stroke-width='1.8'/>";
+            } else if (k === "bt-printer") {
+                body = "<path d='M7 8V4h10v4M6 15H4a1.5 1.5 0 0 1-1.5-1.5v-4A1.5 1.5 0 0 1 4 8h16a1.5 1.5 0 0 1 1.5 1.5v4A1.5 1.5 0 0 1 20 15h-2' fill='none' stroke='" + colStr + "' stroke-width='1.8' stroke-linejoin='round'/>"
+                     + "<rect x='7' y='13.5' width='10' height='6.5' rx='1' fill='none' stroke='" + colStr + "' stroke-width='1.8'/>";
+            } else if (k === "transfer") {
+                body = "<path d='M3 8.5V6a1.5 1.5 0 0 1 1.5-1.5H9L11.5 7H19A1.5 1.5 0 0 1 20.5 8.5V10M3 9h12M3 9v9.5H11m3-3h7m-3-3 3 3-3 3' fill='none' stroke='" + colStr + "' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/>";
+            } else if (k === "update") {
+                body = "<path d='M4 10a8 8 0 0 1 13.4-3.8L20 9m0-4v4h-4M20 14a8 8 0 0 1-13.4 3.8L4 15m0 4v-4h4' fill='none' stroke='" + colStr + "' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/>";
             } else if (k === "clock") {
                 body = "<circle cx='12' cy='12' r='9' fill='none' stroke='" + colStr + "' stroke-width='2.1'/>"
                      + "<path d='M12 6.5V12l4 2.5' fill='none' stroke='" + colStr + "' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'/>";
@@ -1123,6 +1519,201 @@ Window {
     }
 
     // Mini In-Island Animated Switch (used inside Bluetooth Settings menu)
+    component SettingsHeading: Text {
+        width: parent.width
+        topPadding: 4 * root.s
+        bottomPadding: 2 * root.s
+        color: root.accentCol
+        font.bold: true
+        font.pixelSize: 11 * root.s
+    }
+
+    component DisplayGroupHeader: Rectangle {
+        id: groupHeader
+        required property string title
+        property bool expanded: false
+        width: parent.width
+        height: 25 * root.s
+        radius: 6 * root.s
+        color: Qt.rgba(1, 1, 1, 0.07)
+        Text {
+            anchors.left: parent.left
+            anchors.leftMargin: 8 * root.s
+            anchors.verticalCenter: parent.verticalCenter
+            text: groupHeader.title
+            color: Bridge.textColor
+            font.bold: true
+            font.pixelSize: 10.5 * root.s
+        }
+        Text {
+            anchors.right: parent.right
+            anchors.rightMargin: 8 * root.s
+            anchors.verticalCenter: parent.verticalCenter
+            text: groupHeader.expanded ? "▴" : "▾"
+            color: root.accentCol
+            font.pixelSize: 10 * root.s
+        }
+        MouseArea { anchors.fill: parent; onClicked: groupHeader.expanded = !groupHeader.expanded }
+    }
+
+    component FormChip: Rectangle {
+        id: chip
+        property string label
+        property bool selected: false
+        signal clicked()
+        implicitWidth: chipText.implicitWidth + 16 * root.s
+        implicitHeight: 24 * root.s
+        radius: 7 * root.s
+        color: selected ? root.accentCol : Qt.rgba(1, 1, 1, 0.10)
+        Text {
+            id: chipText
+            anchors.centerIn: parent
+            text: chip.label
+            font.pixelSize: 10 * root.s
+            color: chip.selected ? "#0d0e13" : Bridge.textColor
+        }
+        MouseArea { anchors.fill: parent; onClicked: chip.clicked() }
+    }
+
+    component WifiField: Rectangle {
+        id: field
+        property string label
+        property alias value: input.text
+        readonly property alias inputFocused: input.activeFocus
+        property bool secret: false
+        property bool revealed: false
+        property bool filePath: false
+        function focusInput() { input.forceActiveFocus(); }
+        signal submit()
+        width: parent.width
+        height: 26 * root.s
+        radius: 6 * root.s
+        color: Qt.rgba(1, 1, 1, 0.08)
+        Text {
+            id: caption
+            x: 6 * root.s
+            width: 98 * root.s
+            anchors.verticalCenter: parent.verticalCenter
+            text: field.label
+            color: Bridge.textColor
+            font.pixelSize: 10 * root.s
+        }
+        TextInput {
+            id: input
+            anchors.left: caption.right
+            anchors.right: field.secret ? eyeToggle.left : browse.left
+            anchors.rightMargin: 5 * root.s
+            anchors.verticalCenter: parent.verticalCenter
+            color: Bridge.textColor
+            clip: true
+            selectByMouse: true
+            activeFocusOnTab: true
+            echoMode: (field.secret && !field.revealed) ? TextInput.Password : TextInput.Normal
+            font.pixelSize: 11 * root.s
+            onAccepted: field.submit()
+        }
+        Rectangle {
+            id: eyeToggle
+            visible: field.secret
+            width: visible ? 24 * root.s : 0
+            height: 22 * root.s
+            radius: 5 * root.s
+            anchors.right: browse.left
+            anchors.rightMargin: visible ? 2 * root.s : 0
+            anchors.verticalCenter: parent.verticalCenter
+            color: eyeMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : "transparent"
+            SysIcon {
+                anchors.centerIn: parent
+                kind: field.revealed ? "eye-off" : "eye"
+                iconColor: field.revealed ? root.accentCol : Bridge.textColor
+                opacity: field.revealed ? 1.0 : 0.72
+                width: 13 * root.s
+                height: 13 * root.s
+            }
+            MouseArea {
+                id: eyeMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                    field.revealed = !field.revealed;
+                    input.forceActiveFocus();
+                }
+            }
+        }
+        FormChip {
+            id: browse
+            visible: field.filePath
+            width: visible ? implicitWidth : 0
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            label: "…"
+            onClicked: {
+                let picker;
+                try {
+                    picker = Qt.createQmlObject('import QtQuick.Dialogs; FileDialog {}', field);
+                } catch (error) {
+                    input.forceActiveFocus();
+                    return;
+                }
+                picker.rejected.connect(() => picker.destroy());
+                picker.accepted.connect(() => { field.value = decodeURIComponent(picker.selectedFile.toString().replace(/^file:\/\//, "")); picker.destroy(); });
+                picker.open();
+            }
+        }
+    }
+
+    component FillGaugeCanvas: Canvas {
+        id: fgCanvas
+        property real frac: 0.0
+        property color fillColor: root.accentCol
+        property real cornerRadius: 10 * root.s
+        antialiasing: true
+        onFracChanged: if (visible) requestPaint()
+        onFillColorChanged: if (visible) requestPaint()
+        onCornerRadiusChanged: if (visible) requestPaint()
+        onWidthChanged: if (visible) requestPaint()
+        onHeightChanged: if (visible) requestPaint()
+        onVisibleChanged: if (visible) requestPaint()
+        Component.onCompleted: if (visible) requestPaint()
+        onPaint: {
+            var ctx = getContext("2d");
+            ctx.clearRect(0, 0, width, height);
+            if (frac <= 0.002 || width <= 2 || height <= 2) return;
+            var r = Math.min(cornerRadius, height * 0.5, width * 0.5);
+            var fillW = Math.max(0, Math.min(width, width * frac));
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(r, 0);
+            ctx.lineTo(width - r, 0);
+            ctx.arcTo(width, 0, width, r, r);
+            ctx.lineTo(width, height - r);
+            ctx.arcTo(width, height, width - r, height, r);
+            ctx.lineTo(r, height);
+            ctx.arcTo(0, height, 0, height - r, r);
+            ctx.lineTo(0, r);
+            ctx.arcTo(0, 0, r, 0, r);
+            ctx.closePath();
+            ctx.clip();
+
+            var grad = ctx.createLinearGradient(0, 0, width, 0);
+            grad.addColorStop(0.0, Qt.darker(fillColor, 1.14));
+            grad.addColorStop(1.0, fillColor);
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, fillW, height);
+
+            if (frac > 0.02 && frac < 0.99) {
+                var edgeGrad = ctx.createLinearGradient(Math.max(0, fillW - 6 * root.s), 0, fillW, 0);
+                edgeGrad.addColorStop(0.0, Qt.rgba(1, 1, 1, 0.0));
+                edgeGrad.addColorStop(1.0, Qt.rgba(1, 1, 1, 0.28));
+                ctx.fillStyle = edgeGrad;
+                ctx.fillRect(Math.max(0, fillW - 6 * root.s), 0, Math.min(fillW, 6 * root.s), height);
+            }
+            ctx.restore();
+        }
+    }
+
     component MiniSwitch: Rectangle {
         id: msw
         property bool checked: false
@@ -1131,7 +1722,7 @@ Window {
         height: 18 * root.s
         radius: 9 * root.s
         color: checked ? root.accentCol : Qt.rgba(1, 1, 1, 0.16)
-        Behavior on color { ColorAnimation { duration: 140 } }
+        Behavior on color { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 140; easing.type: Easing.OutCubic } }
 
         Rectangle {
             width: 14 * root.s
@@ -1140,7 +1731,7 @@ Window {
             y: 2 * root.s
             x: msw.checked ? (msw.width - width - 2 * root.s) : (2 * root.s)
             color: msw.checked ? "#0d0e13" : "#cbd5e1"
-            Behavior on x { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+            Behavior on x { enabled: !Bridge.reduceMotion; NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
         }
 
         MouseArea {
@@ -1381,7 +1972,7 @@ Window {
         ParallelAnimation {
             id: motion
             required property Item tile
-            onFinished: { tile.releaseMotion(motion); destroy(); }
+            onFinished: { if (tile) tile.releaseMotion(motion); destroy(); }
             SequentialAnimation {
                 NumberAnimation { target: motion.tile; property: "iconScale"; from: 1.0; to: 1.28; duration: Math.round(motion.tile.animMs * 0.42); easing.type: Easing.OutQuad }
                 NumberAnimation { target: motion.tile; property: "iconScale"; to: 1.0; duration: Math.round(motion.tile.animMs * 0.58); easing.type: Easing.OutBack; easing.overshoot: 1.8 }
@@ -1403,7 +1994,7 @@ Window {
         SequentialAnimation {
             id: motion
             required property Item tile
-            onFinished: { tile.releaseMotion(motion); destroy(); }
+            onFinished: { if (tile) tile.releaseMotion(motion); destroy(); }
             NumberAnimation { target: motion.tile; property: "animScale"; from: 1.0; to: 0.86; duration: Math.round(motion.tile.animMs * 0.28); easing.type: Easing.OutQuad }
             NumberAnimation { target: motion.tile; property: "animScale"; to: 1.0; duration: Math.round(motion.tile.animMs * 0.72); easing.type: Easing.OutBack; easing.overshoot: 2.2 }
         }
@@ -1414,7 +2005,7 @@ Window {
         ParallelAnimation {
             id: motion
             required property Item tile
-            onFinished: { tile.releaseMotion(motion); destroy(); }
+            onFinished: { if (tile) tile.releaseMotion(motion); destroy(); }
             SequentialAnimation {
                 NumberAnimation { target: motion.tile; property: "animScale"; from: 1.0; to: 1.05; duration: Math.round(motion.tile.animMs * 0.35); easing.type: Easing.OutQuad }
                 NumberAnimation { target: motion.tile; property: "animScale"; to: 1.0; duration: Math.round(motion.tile.animMs * 0.65); easing.type: Easing.OutCubic }
@@ -1428,7 +2019,7 @@ Window {
         SequentialAnimation {
             id: motion
             required property Item tile
-            onFinished: { tile.releaseMotion(motion); destroy(); }
+            onFinished: { if (tile) tile.releaseMotion(motion); destroy(); }
             NumberAnimation { target: motion.tile; property: "animFlipX"; from: 1.0; to: 0.08; duration: Math.round(motion.tile.animMs * 0.45); easing.type: Easing.InQuad }
             NumberAnimation { target: motion.tile; property: "animFlipX"; to: 1.0; duration: Math.round(motion.tile.animMs * 0.55); easing.type: Easing.OutBack; easing.overshoot: 1.3 }
         }
@@ -1439,7 +2030,7 @@ Window {
         SequentialAnimation {
             id: motion
             required property Item tile
-            onFinished: { tile.releaseMotion(motion); destroy(); }
+            onFinished: { if (tile) tile.releaseMotion(motion); destroy(); }
             NumberAnimation { target: motion.tile; property: "animGlowAlpha"; from: 0.0; to: 0.68; duration: Math.round(motion.tile.animMs * 0.28); easing.type: Easing.OutQuad }
             NumberAnimation { target: motion.tile; property: "animGlowAlpha"; to: 0.0; duration: Math.round(motion.tile.animMs * 0.72); easing.type: Easing.OutCubic }
         }
@@ -1450,7 +2041,7 @@ Window {
         SequentialAnimation {
             id: motion
             required property Item tile
-            onFinished: { tile.releaseMotion(motion); destroy(); }
+            onFinished: { if (tile) tile.releaseMotion(motion); destroy(); }
             NumberAnimation { target: motion.tile; property: "animOffsetX"; from: 0; to: -4.5 * root.s; duration: Math.round(motion.tile.animMs * 0.20); easing.type: Easing.OutQuad }
             NumberAnimation { target: motion.tile; property: "animOffsetX"; to: 4.5 * root.s; duration: Math.round(motion.tile.animMs * 0.24); easing.type: Easing.InOutSine }
             NumberAnimation { target: motion.tile; property: "animOffsetX"; to: -2.6 * root.s; duration: Math.round(motion.tile.animMs * 0.22); easing.type: Easing.InOutSine }
@@ -1464,7 +2055,7 @@ Window {
         SequentialAnimation {
             id: motion
             required property Item tile
-            onFinished: { tile.releaseMotion(motion); destroy(); }
+            onFinished: { if (tile) tile.releaseMotion(motion); destroy(); }
             NumberAnimation { target: motion.tile; property: "animScale"; from: 1.0; to: 0.91; duration: Math.round(motion.tile.animMs * 0.38); easing.type: Easing.OutQuad }
             NumberAnimation { target: motion.tile; property: "animScale"; to: 1.0; duration: Math.round(motion.tile.animMs * 0.62); easing.type: Easing.OutCubic }
         }
@@ -1486,6 +2077,10 @@ Window {
         property real cellW: 72 * root.s
 
         readonly property bool showLabel: Bridge.showCcTileLabels || root.ccEditMode
+        readonly property bool wiredTile: tileId === "wifi" && (Bridge.wiredConnected || (!Bridge.wifiPresent && Bridge.wiredAvailable))
+        readonly property bool usable: tileId === "bluetooth" ? Bridge.btPresent : tileId !== "wifi" || Bridge.wifiPresent || Bridge.wiredAvailable
+        readonly property bool tileHidden: Bridge.ccHiddenTiles.indexOf(tileId) >= 0
+        opacity: tileHidden || !usable ? 0.52 : 1
         readonly property bool hasBtBat: tileId === "bluetooth" && Bridge.btOn && Bridge.btConnectedCount > 0 && Bridge.btBatteryPct >= 0
         readonly property int animMs: Math.max(80, Math.min(800, Bridge.ccBtnAnimSpeedMs || 240))
         readonly property string animStyle: Bridge.reduceMotion ? "none" : (Bridge.ccBtnAnim || "bounce")
@@ -1500,12 +2095,10 @@ Window {
         property real iconOffsetY: 0.0
 
         readonly property bool isActive: {
-            if (tileId === "wifi") return Bridge.wifiOn;
+            if (tileId === "wifi") return wiredTile ? Bridge.wiredConnected : Bridge.wifiOn;
             if (tileId === "bluetooth") return Bridge.btOn;
-            if (tileId === "mute") return Bridge.volMuted;
             if (tileId === "powerprofile") return Bridge.powerProfile === "performance" || Bridge.powerProfile === "power-saver";
             if (tileId === "caffeine") return Bridge.caffeineOn;
-            if (tileId === "theme") return false;
             if (tileId === "hotspot") return Bridge.hotspotOn;
             if (tileId === "nightlight") return Bridge.nightLightOn;
             if (tileId === "airplane") return Bridge.airplaneOn;
@@ -1523,6 +2116,7 @@ Window {
 
         readonly property string iconKind: {
             if (tileId === "wifi") {
+                if (wiredTile) return "ethernet";
                 if (!Bridge.wifiOn) return "wifi-off";
                 if (Bridge.wifiSsid === "") return "wifi-0";
                 if (Bridge.wifiSignalPct >= 67) return "wifi-3";
@@ -1530,14 +2124,12 @@ Window {
                 return "wifi-1";
             }
             if (tileId === "bluetooth") return "bluetooth";
-            if (tileId === "mute") return Bridge.volMuted ? "mute" : "volume";
             if (tileId === "powerprofile") {
                 if (Bridge.powerProfile === "power-saver") return "power-saver";
                 if (Bridge.powerProfile === "performance") return "power-perf";
                 return "power-balanced";
             }
             if (tileId === "caffeine") return "caffeine";
-            if (tileId === "theme") return Bridge.darkTheme ? "moon" : "brightness";
             if (tileId === "hotspot") return "hotspot";
             if (tileId === "nightlight") return "nightlight";
             if (tileId === "airplane") return "airplane";
@@ -1547,6 +2139,7 @@ Window {
 
         readonly property string tileLabel: {
             if (tileId === "wifi") {
+                if (wiredTile) return Bridge.tr.wired_connection + (Bridge.wifiPresent ? " ▾" : "");
                 var wLbl = (Bridge.wifiOn && Bridge.wifiSsid !== "") ? Bridge.wifiSsid : (Bridge.tr.wifi || "Wi-Fi");
                 return wLbl + " ▾";
             }
@@ -1555,31 +2148,33 @@ Window {
                 if (Bridge.btConnectedCount === 1 && Bridge.btConnectedName !== "") return Bridge.btConnectedName + " ▾";
                 return Bridge.btConnectedCount + " " + (Bridge.tr.devices_suffix || "Cihaz") + " ▾";
             }
-            if (tileId === "mute") return Bridge.volMuted ? (Bridge.tr.silent || "Sessiz") : (Bridge.tr.sound_on || "Ses Açık");
             if (tileId === "powerprofile") {
                 if (Bridge.powerProfile === "power-saver") return Bridge.tr.power_saver || "Tasarruf";
                 if (Bridge.powerProfile === "performance") return Bridge.tr.power_perf || "Performans";
                 return Bridge.tr.power_balanced || "Dengeli";
             }
-            if (tileId === "caffeine") return Bridge.tr.caffeine || "Uyanık Tut";
-            if (tileId === "theme") return Bridge.darkTheme ? (Bridge.tr.dark || "Koyu") : (Bridge.tr.light || "Açık");
+            if (tileId === "caffeine") {
+                if (Bridge.caffeineOn && Bridge.caffeineRemainingMin > 0)
+                    return Bridge.caffeineRemainingMin + " " + (Bridge.tr.unit_min || "dk");
+                return Bridge.tr.caffeine || "Uyanık Tut";
+            }
             if (tileId === "hotspot") return Bridge.tr.hotspot || "Hotspot";
             if (tileId === "nightlight") return Bridge.tr.night_light || "Gece Işığı";
             if (tileId === "airplane") return Bridge.tr.airplane || "Uçak Modu";
-            if (tileId === "dnd") return Bridge.tr.dnd || "Rahatsız Etme";
+            if (tileId === "dnd") {
+                if (Bridge.dndOn && Bridge.dndRemainingMin > 0)
+                    return Bridge.dndRemainingMin + " " + (Bridge.tr.unit_min || "dk");
+                return Bridge.tr.dnd || "Rahatsız Etme";
+            }
             return tileId;
         }
 
         readonly property color fgColor: {
-            if (tileId === "mute" && Bridge.volMuted) return Bridge.textColor;
-            if (tileId === "theme") return Bridge.textColor;
             if (tileId === "powerprofile" && Bridge.powerProfile === "balanced") return Bridge.textColor;
             return isActive ? "#0d0e13" : Bridge.textColor;
         }
 
         readonly property color icColor: {
-            if (tileId === "mute" && Bridge.volMuted) return Bridge.textColor;
-            if (tileId === "theme") return Bridge.darkTheme ? root.accentCol : "#fbbf24";
             if (tileId === "powerprofile" && Bridge.powerProfile === "balanced") return root.accentCol;
             return isActive ? "#0d0e13" : Bridge.textColor;
         }
@@ -1590,7 +2185,6 @@ Window {
             : (tileStyle === "compact" ? 30 : 36)) * root.s + (root.ccEditMode ? 16 * root.s : 0)
         radius: 11 * root.s
         color: {
-            if (tileId === "mute" && Bridge.volMuted) return "#f43f5e";
             if (tileId === "powerprofile") {
                 if (Bridge.powerProfile === "power-saver") return "#10b981";
                 if (Bridge.powerProfile === "performance") return root.accentCol;
@@ -1622,7 +2216,16 @@ Window {
             if (iconMotion === animation) iconMotion = null;
         }
 
+        function resetMotionState() {
+            animScale = 1.0;
+            animFlipX = 1.0;
+            animOffsetX = 0.0;
+            animGlowAlpha = 0.0;
+            animPulseProg = 0.0;
+        }
+
         function playIcon() {
+            if (Bridge.reduceMotion) return;
             if (!iconMotion) iconMotion = iconPopAnim.createObject(dqt, {tile: dqt});
             iconMotion.restart();
         }
@@ -1631,8 +2234,23 @@ Window {
             if (Bridge.reduceMotion) return;
             playIcon();
             const effect = root.tileAnimations[dqt.animStyle];
-            if (!effect) return;
-            if (!buttonMotion || buttonMotionStyle !== dqt.animStyle) {
+            if (!effect) {
+                if (buttonMotion) {
+                    buttonMotion.stop();
+                    buttonMotion.destroy();
+                    buttonMotion = null;
+                    buttonMotionStyle = "";
+                }
+                resetMotionState();
+                return;
+            }
+            if (buttonMotion && buttonMotionStyle !== dqt.animStyle) {
+                buttonMotion.stop();
+                buttonMotion.destroy();
+                buttonMotion = null;
+                resetMotionState();
+            }
+            if (!buttonMotion) {
                 buttonMotion = effect.createObject(dqt, {tile: dqt});
                 buttonMotionStyle = dqt.animStyle;
             }
@@ -1663,27 +2281,31 @@ Window {
             if (root.ccEditMode) return;
             dqt.playClickAnim();
             if (tileId === "wifi") {
-                if (isRightOrHold) Bridge.openSubMenu("wifi");
+                if (isRightOrHold) {
+                    if (Bridge.wifiPresent) Bridge.openSubMenu("wifi");
+                } else if (wiredTile) Bridge.toggleWired();
                 else Bridge.toggleWifi();
             } else if (tileId === "bluetooth") {
                 if (isRightOrHold) Bridge.openSubMenu("bluetooth");
                 else Bridge.toggleBluetooth();
-            } else if (tileId === "mute") {
-                Bridge.toggleMute();
             } else if (tileId === "powerprofile") {
-                Bridge.cyclePowerProfile();
+                if (isRightOrHold) Bridge.openSubMenu("powerprofile");
+                else Bridge.cyclePowerProfile();
             } else if (tileId === "caffeine") {
-                Bridge.toggleCaffeine();
-            } else if (tileId === "theme") {
-                Bridge.toggleDarkTheme();
+                if (isRightOrHold) Bridge.openSubMenu("caffeine");
+                else Bridge.toggleCaffeine();
             } else if (tileId === "hotspot") {
-                Bridge.toggleHotspot();
+                if (isRightOrHold) Bridge.openSubMenu("hotspot");
+                else Bridge.toggleHotspot();
             } else if (tileId === "nightlight") {
-                Bridge.toggleNightLight();
+                if (isRightOrHold) Bridge.openSubMenu("display");
+                else Bridge.toggleNightLight();
             } else if (tileId === "airplane") {
-                Bridge.toggleAirplaneMode();
+                if (isRightOrHold) Bridge.openSubMenu("airplane");
+                else Bridge.toggleAirplaneMode();
             } else if (tileId === "dnd") {
-                Bridge.toggleDnd();
+                if (isRightOrHold) Bridge.openSubMenu("dnd");
+                else Bridge.toggleDnd();
             }
         }
 
@@ -1812,13 +2434,22 @@ Window {
 
         MouseArea {
             anchors.fill: parent
-            enabled: !root.ccEditMode
+            enabled: !root.ccEditMode && dqt.usable
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             pressAndHoldInterval: 320
+            property bool _held: false
+            onPressed: _held = false
             onClicked: function(mouse) {
+                if (_held) {
+                    _held = false;
+                    return;
+                }
                 dqt.triggerTile(mouse.button === Qt.RightButton);
             }
-            onPressAndHold: dqt.triggerTile(true)
+            onPressAndHold: {
+                _held = true;
+                dqt.triggerTile(true);
+            }
         }
 
         // Edit Mode Action Strip: Clean Left ‹ and Right › Buttons (Zero Overlap!)
@@ -1833,10 +2464,10 @@ Window {
 
             Row {
                 anchors.centerIn: parent
-                spacing: 8 * root.s
+                spacing: 3 * root.s
 
                 Rectangle {
-                    width: 22 * root.s
+                    width: 17 * root.s
                     height: 13 * root.s
                     radius: 4 * root.s
                     color: dqt.tileIndex > 0 ? Qt.rgba(1, 1, 1, 0.16) : "transparent"
@@ -1855,6 +2486,17 @@ Window {
 
                 Rectangle {
                     width: 22 * root.s
+                    height: 13 * root.s
+                    radius: 4 * root.s
+                    color: Qt.rgba(1, 1, 1, 0.14)
+                    SysIcon { anchors.centerIn: parent; kind: dqt.tileHidden ? "eye-off" : "eye"; width: 12 * root.s; height: width }
+                    Accessible.role: Accessible.Button
+                    Accessible.name: dqt.tileLabel + " · " + (dqt.tileHidden ? Bridge.tr.sec_hide : Bridge.tr.sec_show)
+                    MouseArea { anchors.fill: parent; onClicked: Bridge.toggleCcTileVisibility(dqt.tileId) }
+                }
+
+                Rectangle {
+                    width: 17 * root.s
                     height: 13 * root.s
                     radius: 4 * root.s
                     color: dqt.tileIndex < dqt.tileCount - 1 ? Qt.rgba(1, 1, 1, 0.16) : "transparent"
@@ -2104,7 +2746,7 @@ Window {
                             }
 
                             Text {
-                                text: root.ctxSearchName + " Seçenekleri"
+                                text: root.ctxSearchName + " " + (Bridge.tr.options_suffix || "Seçenekleri")
                                 color: root.accentCol
                                 font.pixelSize: 9.5 * root.s
                                 font.bold: true
@@ -2219,7 +2861,7 @@ Window {
         if (root.isSearching && mode !== "control_center") return Bridge.searchWidth * s;
         if (mode === "idle") return Bridge.idleWidth * s;
         if (mode === "media_compact") {
-            if (Bridge.primaryTaskKind === "media") {
+            if (Bridge.primaryTaskKind === "media" || root.progressInFront) {
                 return Math.max(142, Bridge.idleWidth + 52) * s;
             }
             return Math.max(106, Bridge.idleWidth + 16) * s;
@@ -2227,6 +2869,7 @@ Window {
         if (mode === "media_expanded") return 296 * s;
         if (mode === "slider") return 188 * s;
         if (mode === "notification") return (Bridge.notifActions.length > 0 ? 300 : 276) * s;
+        if (mode === "sudo_prompt") return 312 * s;
         if (mode === "control_center") {
             if (root.subMenu === "display") return Math.max(380, Bridge.searchWidth + 24) * s;
             return Math.max((root.activeTabId === "calendar" || root.activeTabId === "tasks" || root.ccEditMode) ? 396 : 340, Bridge.searchWidth + 24) * s;
@@ -2249,9 +2892,12 @@ Window {
         if (mode === "media_expanded") return 78 * s;
         if (mode === "slider") return 30 * s;
         if (mode === "notification") return (Bridge.notifActions.length > 0 ? 74 : 48) * s;
+        if (mode === "sudo_prompt") return (Bridge.sudoPromptError !== "" ? 124 : 106) * s;
         if (mode === "control_center") {
             if (root.subMenu === "wifi") {
-                return (Bridge.wifiPasswordSsid !== "" ? 268 : 230) * s;
+                if (Bridge.wifiPasswordSsid !== "" && wifiMenuLoader.item)
+                    return wifiMenuLoader.item.implicitHeight + 2 * wifiMenuLoader.anchors.margins;
+                return 230 * s;
             }
             if (root.subMenu === "bluetooth") {
                 return (root.btSettingsOpen ? 266 : 230) * s;
@@ -2262,6 +2908,21 @@ Window {
             if (root.subMenu === "display") {
                 return (Bridge.displayConfirmSec > 0 ? 372 : 316) * s;
             }
+            if (root.subMenu === "dnd") {
+                return dndMenuLoader.item ? (dndMenuLoader.item.implicitHeight + 24 * s) : 238 * s;
+            }
+            if (root.subMenu === "powerprofile") {
+                return powerProfileMenuLoader.item ? (powerProfileMenuLoader.item.implicitHeight + 24 * s) : 244 * s;
+            }
+            if (root.subMenu === "hotspot") {
+                return hotspotMenuLoader.item ? (hotspotMenuLoader.item.implicitHeight + 24 * s) : 206 * s;
+            }
+            if (root.subMenu === "caffeine") {
+                return caffeineMenuLoader.item ? (caffeineMenuLoader.item.implicitHeight + 24 * s) : 196 * s;
+            }
+            if (root.subMenu === "airplane") {
+                return airplaneMenuLoader.item ? (airplaneMenuLoader.item.implicitHeight + 24 * s) : 232 * s;
+            }
             return ccMainCol.implicitHeight + 24 * s;
         }
         return Bridge.idleHeight * s;
@@ -2269,7 +2930,7 @@ Window {
 
     property real targetR: {
         if (mode === "hidden") return 3 * s;
-        if (mode === "control_center" || (mode === "notification" && Bridge.notifActions.length > 0) || (root.isSearching && Bridge.searchResults.length > 0)) {
+        if (mode === "control_center" || mode === "sudo_prompt" || (mode === "notification" && Bridge.notifActions.length > 0) || (root.isSearching && Bridge.searchResults.length > 0)) {
             return 22 * s;
         }
         return targetH / 2;
@@ -2292,10 +2953,13 @@ Window {
             root.ctxNotifId = -1;
             Bridge.setTaskManagerActive(false);
             Bridge.setCalInputActive(false);
+            Bridge.setHotspotInputActive(false);
             if (!hoverHandler.hovered && !secHoverHandler.hovered && !backStackHoverHandler.hovered) {
                 peekHideTimer.restart();
             }
-            if (root.isHovered) {
+            if (root.mode === "sudo_prompt") {
+                Bridge.requestWindowActivate();
+            } else if (root.isHovered) {
                 islandSearchInput.forceActiveFocus();
             }
         } else if (root.subMenu === "") {
@@ -2352,7 +3016,7 @@ Window {
     onFsPeekChanged: updateMask()
     Timer {
         id: maskSettledTimer
-        interval: 260
+        interval: Math.max(260, Bridge.animDuration + 60)
         repeat: false
         onTriggered: root.updateMask()
     }
@@ -2373,7 +3037,7 @@ Window {
 
     property bool showFloatingOsd: Bridge.osdPopupActive && (root.mode === "notification" || root.mode === "media_expanded")
     onShowFloatingOsdChanged: updateMask()
-    property bool edgeGlowActive: root.dndGlowAlpha > 0.01 && (root.effectiveGlowFx === "breathe_edge" || root.effectiveGlowFx === "orbit" || root.effectiveGlowFx === "shimmer_edge") && root.mode !== "hidden"
+    property bool edgeGlowActive: (dndGlowAnim.running || root.dndGlowAlpha > 0.005) && (root.effectiveGlowFx === "breathe_edge" || root.effectiveGlowFx === "orbit" || root.effectiveGlowFx === "shimmer_edge") && root.mode !== "hidden" && !root.fsMasked
     onEdgeGlowActiveChanged: updateMask()
 
     function updateMask() {
@@ -2394,7 +3058,7 @@ Window {
         var extraW = root.secCount > 0 ? Math.round(secHoverHandler.hovered ? root.secExpandedW : root.secTotalW) : 0;
         var extraH = root.expBackCount > 0 ? Math.round(root.expBackCount * 12 * root.s + 6) : 0;
         var osdH = root.showFloatingOsd ? Math.round(40 * root.s) : 0;
-        var glowPad = root.edgeGlowActive ? Math.ceil((12 + Math.max(1, Math.min(10, Bridge.dndGlowThickness || 3)) * 1.8) * root.s) : 0;
+        var glowPad = root.edgeGlowActive ? Math.ceil((6 + Math.max(1, Math.min(10, Bridge.dndGlowThickness || 3)) * 1.4) * root.s) : 0;
         var rx = Math.max(0, x0 - glowPad);
         var leftAdded = x0 - rx;
         var rw = Math.min(root.width - rx, Math.round(effW + extraW + Math.abs(left - px) + 8 + leftAdded + glowPad));
@@ -2447,7 +3111,7 @@ Window {
             target: null
             acceptedDevices: PointerDevice.AllDevices
             orientation: Qt.Vertical
-            enabled: !(root.mode === "control_center" && (root.subMenu !== "" || root.notifMutedOpen || root.activeTabId === "tasks" || root.activeTabId === "notifications"))
+            enabled: root.mode !== "slider" && !(root.mode === "control_center" && (root.subMenu !== "" || root.notifMutedOpen || root.activeTabId === "tasks" || root.activeTabId === "notifications"))
             onWheel: function(event) {
                 root.handleIslandWheel(event);
             }
@@ -2506,7 +3170,7 @@ Window {
                         width: 7.5 * root.s
                         height: 7.5 * root.s
                         anchors.verticalCenter: parent.verticalCenter
-                        kind: modelData.isClock ? "clock" : "music"
+                        kind: root.taskIcon(modelData)
                         iconColor: root.accentCol
                         visible: modelData.isClock || String(modelData.iconUrl || "") === ""
                     }
@@ -2567,7 +3231,7 @@ Window {
             target: null
             acceptedDevices: PointerDevice.AllDevices
             orientation: Qt.Vertical
-            enabled: !(root.mode === "control_center" && (root.subMenu !== "" || root.notifMutedOpen || root.activeTabId === "tasks" || root.activeTabId === "notifications"))
+            enabled: root.mode !== "slider" && !(root.mode === "control_center" && (root.subMenu !== "" || root.notifMutedOpen || root.activeTabId === "tasks" || root.activeTabId === "notifications"))
             onWheel: function(event) {
                 root.handleIslandWheel(event);
             }
@@ -2630,7 +3294,7 @@ Window {
 
                     SysIcon {
                         anchors.fill: parent
-                        kind: modelData.isClock ? "clock" : "music"
+                        kind: root.taskIcon(modelData)
                         iconColor: root.accentCol
                         visible: modelData.isClock || taskImg.status !== Image.Ready
                     }
@@ -2677,7 +3341,7 @@ Window {
             var growing = (root.targetW * root.targetH) > (animW * animH + 30);
             var dur = growing
                 ? Math.max(90, Bridge.animDuration)
-                : Math.max(120, Math.round(Bridge.animDuration * 0.85));
+                : Math.max(80, Math.round(Bridge.animDuration * 0.82));
             pillGeoAnim.stop();
             wGeoAnim.to = root.targetW;
             hGeoAnim.to = root.targetH;
@@ -2738,15 +3402,15 @@ Window {
         }
 
         Behavior on opacity {
-            enabled: !root.gameCursorBlocked
-            NumberAnimation { duration: Math.round(Bridge.animDuration * 0.75) }
+            enabled: !root.gameCursorBlocked && !Bridge.reduceMotion
+            NumberAnimation { duration: Math.max(90, Math.round(Bridge.animDuration * 0.75)); easing.type: Easing.OutCubic }
         }
 
         WheelHandler {
             target: null
             acceptedDevices: PointerDevice.AllDevices
             orientation: Qt.Vertical
-            enabled: !(root.mode === "control_center" && (root.subMenu !== "" || root.notifMutedOpen || root.activeTabId === "tasks" || root.activeTabId === "notifications"))
+            enabled: root.mode !== "slider" && !(root.mode === "control_center" && (root.subMenu !== "" || root.notifMutedOpen || root.activeTabId === "tasks" || root.activeTabId === "notifications"))
             onWheel: function(event) {
                 root.handleIslandWheel(event);
             }
@@ -2760,11 +3424,21 @@ Window {
             }
         }
 
+        Loader {
+            id: progressBackdrop
+            anchors.fill: parent
+            anchors.margins: 1
+            active: root.effectsVisible && !!Bridge.progressTask.kind
+                && ((root.mode !== "control_center" && Bridge.progressEffect !== "none")
+                    || Bridge.progressEdgeEffect !== "none")
+            sourceComponent: ProgressBackground {}
+        }
+
         // NOTIFICATION LIGHT — INNER ISLAND EFFECTS (Lazy-loaded only while glowing -> 0 Canvas objects in idle!)
         Loader {
             anchors.fill: parent
             z: 0
-            active: root.dndGlowAlpha > 0.01 && (root.effectiveGlowFx === "breathe_inner" || root.effectiveGlowFx === "wave_inner" || root.effectiveGlowFx === "shimmer_inner") && root.mode !== "hidden"
+            active: (dndGlowAnim.running || root.dndGlowAlpha > 0.005) && (root.effectiveGlowFx === "breathe_inner" || root.effectiveGlowFx === "wave_inner" || root.effectiveGlowFx === "shimmer_inner") && root.mode !== "hidden" && !root.fsMasked
             sourceComponent: Item {
             id: dndInnerGlowOverlay
             anchors.fill: parent
@@ -2779,23 +3453,28 @@ Window {
             // 1. BREATHE (INNER): Center-outward left/right gradient breathing glow inside the island
             Canvas {
                 id: innerBreatheCanvas
-                width: visible ? parent.width : 0
-                height: visible ? parent.height : 0
+                anchors.fill: parent
+                antialiasing: true
                 visible: dndInnerGlowOverlay.visible && dndInnerGlowOverlay.fx === "breathe_inner"
                 property real prog: root.dndGlowProg
                 property real alp: root.dndGlowAlpha
+                property real rad: pill.radius
                 onProgChanged: if (visible) requestPaint()
                 onAlpChanged: if (visible) requestPaint()
+                onRadChanged: if (visible) requestPaint()
+                onWidthChanged: if (visible) requestPaint()
+                onHeightChanged: if (visible) requestPaint()
+                Component.onCompleted: if (visible) requestPaint()
                 onPaint: {
                     var ctx = getContext("2d");
                     ctx.clearRect(0, 0, width, height);
-                    if (alp <= 0.01 || width <= 2 || height <= 2) return;
-                    var r = Math.min(pill.radius, height / 2);
-                    var breath = Math.sin(prog * Math.PI);
-                    var spread = 0.14 + 0.86 * (0.5 - 0.5 * Math.cos(prog * Math.PI * 2));
-                    var halfSpan = Math.max(8, (width * 0.5) * spread);
+                    if (alp <= 0.005 || width <= 2 || height <= 2) return;
+                    var r = Math.min(rad, height / 2, width / 2);
+                    var breath = 0.5 - 0.5 * Math.cos(prog * Math.PI * 2);
+                    var spread = 0.22 + 0.78 * breath;
+                    var halfSpan = Math.max(10, (width * 0.54) * spread);
                     var cx = width * 0.5;
-                    var intensity = Math.min(1.0, (0.42 + dndInnerGlowOverlay.thick * 0.06) * (0.45 + 0.55 * breath)) * alp;
+                    var intensity = Math.min(0.95, (0.36 + dndInnerGlowOverlay.thick * 0.055) * (0.48 + 0.52 * breath)) * alp;
                     var c1 = dndInnerGlowOverlay.c1;
                     var c2 = dndInnerGlowOverlay.c2;
 
@@ -2813,12 +3492,11 @@ Window {
                     ctx.closePath();
                     ctx.clip();
 
-                    // Symmetric horizontal gradient spreading from center to left & right
                     var grad = ctx.createLinearGradient(cx - halfSpan, 0, cx + halfSpan, 0);
                     grad.addColorStop(0.0, Qt.rgba(c2.r, c2.g, c2.b, 0.0));
-                    grad.addColorStop(0.24, Qt.rgba(c2.r, c2.g, c2.b, intensity * 0.55));
-                    grad.addColorStop(0.50, Qt.rgba(c1.r, c1.g, c1.b, intensity * 0.92));
-                    grad.addColorStop(0.76, Qt.rgba(c2.r, c2.g, c2.b, intensity * 0.55));
+                    grad.addColorStop(0.24, Qt.rgba(c2.r, c2.g, c2.b, intensity * 0.52));
+                    grad.addColorStop(0.50, Qt.rgba(c1.r, c1.g, c1.b, intensity * 0.88));
+                    grad.addColorStop(0.76, Qt.rgba(c2.r, c2.g, c2.b, intensity * 0.52));
                     grad.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.0));
                     ctx.fillStyle = grad;
                     ctx.fillRect(0, 0, width, height);
@@ -2826,25 +3504,30 @@ Window {
                 }
             }
 
-            // 2. WAVE (INNER): Flowing multi-layer sine wave inside the island (like media player wave)
+            // 2. WAVE (INNER): Flowing multi-layer sine wave inside the island
             Canvas {
                 id: innerWaveCanvas
-                width: visible ? parent.width : 0
-                height: visible ? parent.height : 0
+                anchors.fill: parent
+                antialiasing: true
                 visible: dndInnerGlowOverlay.visible && dndInnerGlowOverlay.fx === "wave_inner"
                 property real prog: root.dndGlowProg
                 property real alp: root.dndGlowAlpha
+                property real rad: pill.radius
                 onProgChanged: if (visible) requestPaint()
                 onAlpChanged: if (visible) requestPaint()
+                onRadChanged: if (visible) requestPaint()
+                onWidthChanged: if (visible) requestPaint()
+                onHeightChanged: if (visible) requestPaint()
+                Component.onCompleted: if (visible) requestPaint()
                 onPaint: {
                     var ctx = getContext("2d");
                     ctx.clearRect(0, 0, width, height);
-                    if (alp <= 0.01 || width <= 2 || height <= 2) return;
-                    var r = Math.min(pill.radius, height / 2);
+                    if (alp <= 0.005 || width <= 2 || height <= 2) return;
+                    var r = Math.min(rad, height / 2, width / 2);
                     var c1 = dndInnerGlowOverlay.c1;
                     var c2 = dndInnerGlowOverlay.c2;
-                    var th = Math.max(1.2, dndInnerGlowOverlay.thick * 0.65) * root.s;
-                    var phase = prog * Math.PI * 2.4;
+                    var th = Math.max(1.2, dndInnerGlowOverlay.thick * 0.55) * root.s;
+                    var phase = prog * Math.PI * 3.0;
 
                     ctx.save();
                     ctx.beginPath();
@@ -2860,32 +3543,31 @@ Window {
                     ctx.closePath();
                     ctx.clip();
 
-                    // Soft ambient tint
-                    ctx.fillStyle = Qt.rgba(c1.r, c1.g, c1.b, 0.14 * alp);
+                    ctx.fillStyle = Qt.rgba(c1.r, c1.g, c1.b, 0.12 * alp);
                     ctx.fillRect(0, 0, width, height);
 
-                    // 3 flowing sine waves (media-player style)
                     for (var wIdx = 0; wIdx < 3; wIdx++) {
                         var col = wIdx === 1 ? c2 : c1;
-                        var amp = height * (0.20 + wIdx * 0.06);
-                        var freq = (0.045 + wIdx * 0.014) / Math.max(0.5, root.s);
-                        var midY = height * (0.50 + (wIdx - 1) * 0.08);
-                        var ph = phase * (1.0 + wIdx * 0.14) + wIdx * 1.9;
+                        var amp = height * (0.18 + wIdx * 0.05);
+                        var freq = (0.042 + wIdx * 0.013) / Math.max(0.5, root.s);
+                        var midY = height * (0.54 + (wIdx - 1) * 0.07);
+                        var ph = phase * (1.0 + wIdx * 0.15) + wIdx * 1.9;
 
                         ctx.beginPath();
-                        for (var x = 0; x <= width; x += 3) {
+                        for (var x = 0; x < width; x += 3) {
                             var y = midY + Math.sin(x * freq + ph) * amp;
                             if (x === 0) ctx.moveTo(x, y);
                             else ctx.lineTo(x, y);
                         }
-                        ctx.strokeStyle = Qt.rgba(col.r, col.g, col.b, (0.78 - wIdx * 0.18) * alp);
+                        ctx.lineTo(width, midY + Math.sin(width * freq + ph) * amp);
+                        ctx.strokeStyle = Qt.rgba(col.r, col.g, col.b, (0.72 - wIdx * 0.16) * alp);
                         ctx.lineWidth = Math.max(1.0, th * (1.0 - wIdx * 0.18));
                         ctx.stroke();
 
                         ctx.lineTo(width, height);
                         ctx.lineTo(0, height);
                         ctx.closePath();
-                        ctx.fillStyle = Qt.rgba(col.r, col.g, col.b, (0.16 - wIdx * 0.03) * alp);
+                        ctx.fillStyle = Qt.rgba(col.r, col.g, col.b, (0.15 - wIdx * 0.03) * alp);
                         ctx.fill();
                     }
                     ctx.restore();
@@ -2895,22 +3577,27 @@ Window {
             // 3. SHIMMER (INNER): Dual-color gradient flow sweeping inside the island
             Canvas {
                 id: innerShimmerCanvas
-                width: visible ? parent.width : 0
-                height: visible ? parent.height : 0
+                anchors.fill: parent
+                antialiasing: true
                 visible: dndInnerGlowOverlay.visible && dndInnerGlowOverlay.fx === "shimmer_inner"
                 property real prog: root.dndGlowProg
                 property real alp: root.dndGlowAlpha
+                property real rad: pill.radius
                 onProgChanged: if (visible) requestPaint()
                 onAlpChanged: if (visible) requestPaint()
+                onRadChanged: if (visible) requestPaint()
+                onWidthChanged: if (visible) requestPaint()
+                onHeightChanged: if (visible) requestPaint()
+                Component.onCompleted: if (visible) requestPaint()
                 onPaint: {
                     var ctx = getContext("2d");
                     ctx.clearRect(0, 0, width, height);
-                    if (alp <= 0.01 || width <= 2 || height <= 2) return;
-                    var r = Math.min(pill.radius, height / 2);
+                    if (alp <= 0.005 || width <= 2 || height <= 2) return;
+                    var r = Math.min(rad, height / 2, width / 2);
                     var c1 = dndInnerGlowOverlay.c1;
                     var c2 = dndInnerGlowOverlay.c2;
-                    var boost = Math.min(0.92, 0.45 + dndInnerGlowOverlay.thick * 0.05);
-                    var shift = (prog * 2.4 - 0.7) * width;
+                    var boost = Math.min(0.88, 0.40 + dndInnerGlowOverlay.thick * 0.048);
+                    var shift = (prog * 2.2 - 0.6) * width;
 
                     ctx.save();
                     ctx.beginPath();
@@ -2926,11 +3613,11 @@ Window {
                     ctx.closePath();
                     ctx.clip();
 
-                    var grad = ctx.createLinearGradient(shift - width * 0.55, 0, shift + width * 0.55, height * 0.4);
+                    var grad = ctx.createLinearGradient(shift - width * 0.55, 0, shift + width * 0.55, height * 0.45);
                     grad.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.0));
-                    grad.addColorStop(0.28, Qt.rgba(c1.r, c1.g, c1.b, boost * 0.75 * alp));
-                    grad.addColorStop(0.50, Qt.rgba(1.0, 1.0, 1.0, boost * 0.55 * alp));
-                    grad.addColorStop(0.72, Qt.rgba(c2.r, c2.g, c2.b, boost * 0.75 * alp));
+                    grad.addColorStop(0.28, Qt.rgba(c1.r, c1.g, c1.b, boost * 0.72 * alp));
+                    grad.addColorStop(0.50, Qt.rgba(1.0, 1.0, 1.0, boost * 0.52 * alp));
+                    grad.addColorStop(0.72, Qt.rgba(c2.r, c2.g, c2.b, boost * 0.72 * alp));
                     grad.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.0));
                     ctx.fillStyle = grad;
                     ctx.fillRect(0, 0, width, height);
@@ -2969,6 +3656,9 @@ Window {
                     islandSearchInput.forceActiveFocus();
                     return;
                 }
+                if (root.mode === "sudo_prompt") {
+                    return;
+                }
                 if (root.mode === "control_center") {
                     if (root.btSettingsOpen) {
                         root.btSettingsOpen = false;
@@ -2987,7 +3677,7 @@ Window {
                     } else if (root.ccEditMode) {
                         Bridge.cancelCcEdit();
                         root.ccEditMode = false;
-                    } else {
+                    } else if (Qt.platform.pluginName !== "xcb") {
                         Bridge.closeControlCenter();
                     }
                 } else if (mouse.button === Qt.RightButton) {
@@ -3012,7 +3702,7 @@ Window {
             height: root.isSearching ? Math.max(0, parent.height - 10 * root.s) : 0
             clip: !root.isSearching
             spacing: 6 * root.s
-            visible: root.mode !== "control_center" && (root.isHovered || root.isSearching)
+            visible: root.mode !== "control_center" && root.mode !== "sudo_prompt" && (root.isHovered || root.isSearching)
             opacity: root.isSearching ? 1.0 : 0.0
 
             Item {
@@ -3153,9 +3843,18 @@ Window {
             }
         }
 
+        Loader {
+            anchors.fill: parent
+            active: root.progressInFront && root.effectsVisible && !root.isSearching
+                && (root.mode === "media_compact" || root.mode === "media_expanded")
+            opacity: root.taskSwitchOpacity
+            sourceComponent: ProgressCard {}
+        }
+
         // 2. COMPACT MEDIA VIEW (Hidden when typing in search!)
         Item {
             id: cmpTaskStage
+            readonly property bool showPlayer: Bridge.primaryTaskKind === "media"
             anchors.centerIn: parent
             width: Math.max(106, Bridge.primaryTaskKind === "media" ? Math.max(142, Bridge.idleWidth + 52) : Math.max(106, Bridge.idleWidth + 16)) * root.s - 18 * root.s
             height: root.compactBubbleSz
@@ -3165,7 +3864,7 @@ Window {
                 NumberAnimation { duration: 100; easing.type: Easing.OutQuad }
             }
             opacity: cmpFade * (root.mode === "media_compact" ? root.taskSwitchOpacity : 1.0)
-            visible: (root.mode === "media_compact" && !root.isSearching) || cmpFade > 0.02
+            visible: !root.progressInFront && ((root.mode === "media_compact" && !root.isSearching) || cmpFade > 0.02)
             enabled: root.mode === "media_compact" && !root.isSearching
             transform: Translate {
                 y: root.mode === "media_compact" ? (root.taskSwitchOffset * 0.42) : 0
@@ -3173,6 +3872,7 @@ Window {
 
             Item {
                 id: cmpAppIconBox
+                visible: cmpTaskStage.showPlayer
                 width: 15 * root.s
                 height: 15 * root.s
                 anchors.left: parent.left
@@ -3206,15 +3906,16 @@ Window {
                 fontPixelSize: Bridge.fontSize * root.s
                 fontBold: true
                 horizontalAlignment: Bridge.primaryTaskKind === "clock" ? Text.AlignHCenter : Text.AlignLeft
-                anchors.left: cmpAppIconBox.right
-                anchors.right: cmpEqBars.left
-                anchors.leftMargin: 6 * root.s
-                anchors.rightMargin: 6 * root.s
+                anchors.left: cmpTaskStage.showPlayer ? cmpAppIconBox.right : parent.left
+                anchors.right: cmpTaskStage.showPlayer ? cmpEqBars.left : parent.right
+                anchors.leftMargin: cmpTaskStage.showPlayer ? 6 * root.s : 0
+                anchors.rightMargin: anchors.leftMargin
                 anchors.verticalCenter: parent.verticalCenter
             }
 
             Row {
                 id: cmpEqBars
+                visible: cmpTaskStage.showPlayer
                 spacing: 2 * root.s
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
@@ -3228,10 +3929,10 @@ Window {
                         anchors.verticalCenter: parent.verticalCenter
 
                         SequentialAnimation on height {
-                            running: root.effectsVisible && Bridge.isPlaying && root.mode === "media_compact" && !root.isSearching && (!root.fsHidden || root.fsPeek || Bridge.cursorPeek)
+                            running: cmpTaskStage.showPlayer && cmpTaskStage.visible && root.effectsVisible && !Bridge.reduceMotion && Bridge.isPlaying && root.mode === "media_compact" && !root.isSearching && (!root.fsHidden || root.fsPeek || Bridge.cursorPeek)
                             loops: Animation.Infinite
-                            NumberAnimation { to: (12 - (index * 2)) * root.s; duration: 240 + index * 70 }
-                            NumberAnimation { to: (4 + index * 2) * root.s; duration: 240 + index * 60 }
+                            NumberAnimation { to: (12 - (index * 2)) * root.s; duration: 240 + index * 70; easing.type: Easing.InOutSine }
+                            NumberAnimation { to: (4 + index * 2) * root.s; duration: 240 + index * 60; easing.type: Easing.InOutSine }
                         }
                     }
                 }
@@ -3244,19 +3945,19 @@ Window {
             width: 296 * root.s
             height: 78 * root.s
             opacity: (root.mode === "media_expanded" && !root.isSearching) ? 1.0 : 0.0
-            visible: (root.mode === "media_expanded" && !root.isSearching) || opacity > 0.02
+            visible: !root.progressInFront && ((root.mode === "media_expanded" && !root.isSearching) || opacity > 0.02)
             enabled: root.mode === "media_expanded" && !root.isSearching
             Behavior on opacity {
                 enabled: !Bridge.reduceMotion
                 NumberAnimation { duration: 95; easing.type: Easing.OutQuad }
             }
             asynchronous: false
-            active: enabled || opacity > 0.01
+            active: !root.progressInFront && (enabled || opacity > 0.01)
             sourceComponent: Item {
 
                 MediaBgEffect {
                     cornerRadius: pill.radius
-                    visible: !Bridge.expandedShowClock
+                    visible: !Bridge.expandedShowClock && !progressBackdrop.active
                 }
 
                 MouseArea {
@@ -3435,57 +4136,262 @@ Window {
             }
         }
 
-        // 4. SLIDER VIEW
+        // 4. SLIDER VIEW (Classic bar OR Full-Island Fill + interactive mouse drag/click/wheel + charging fill animation)
         Item {
+            id: mainOsdSlider
             anchors.fill: parent
-            anchors.leftMargin: 12 * root.s
-            anchors.rightMargin: 12 * root.s
             visible: root.mode === "slider"
+            readonly property bool isFill: Bridge.osdStyle === "fill"
+            readonly property bool isCharging: Bridge.sliderIcon === "charging"
+            readonly property bool isBattery: Bridge.sliderIcon === "battery" || isCharging
+            readonly property bool adjustable: Bridge.sliderIcon === "volume" || Bridge.sliderIcon === "volume-low" || Bridge.sliderIcon === "mute" || Bridge.sliderIcon === "brightness"
+            readonly property color barCol: {
+                if (Bridge.sliderIcon === "mute") return "#f43f5e";
+                if (Bridge.sliderIcon === "charging") return "#22c55e";
+                if (Bridge.sliderIcon === "battery") return Bridge.sliderPct <= 20 ? "#f59e0b" : root.accentCol;
+                if (Bridge.sliderIcon === "brightness") return "#fbbf24";
+                return root.accentCol;
+            }
+            property bool dragging: false
+            property bool settled: false
+            property real targetFrac: Math.max(0.0, Math.min(1.0, Bridge.sliderPct / 100.0))
+            property real chargeSweepFrac: 1.0
+            property real chargeWaveProg: 0.0
 
-            SysIcon {
-                id: sldIcon
-                kind: Bridge.sliderIcon
-                iconColor: Bridge.sliderIcon === "brightness" ? "#fbbf24" : root.accentCol
-                width: 15 * root.s
-                height: 15 * root.s
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
+            function startChargeEntrance() {
+                chargeFillAnim.stop();
+                if (visible && isCharging && !Bridge.reduceMotion) {
+                    chargeFillAnim.from = Math.max(0.0, targetFrac - 0.42);
+                    chargeFillAnim.to = targetFrac;
+                    chargeFillAnim.start();
+                } else {
+                    chargeSweepFrac = targetFrac;
+                }
             }
 
-            Text {
-                id: sldText
-                text: Bridge.sliderText
-                color: Bridge.textColor
-                font.pixelSize: Bridge.fontSize * root.s
-                font.bold: true
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                horizontalAlignment: Text.AlignRight
+            onVisibleChanged: {
+                if (visible) {
+                    settled = false;
+                    startChargeEntrance();
+                    Qt.callLater(function() { mainOsdSlider.settled = true; });
+                } else {
+                    settled = false;
+                    dragging = false;
+                    chargeFillAnim.stop();
+                }
+            }
+            onIsChargingChanged: if (visible) startChargeEntrance()
+            onTargetFracChanged: {
+                if (!chargeFillAnim.running) chargeSweepFrac = targetFrac;
             }
 
-            Rectangle {
-                id: sldTrack
-                anchors.left: sldIcon.right
-                anchors.right: sldText.left
-                anchors.leftMargin: 10 * root.s
-                anchors.rightMargin: 10 * root.s
-                anchors.verticalCenter: parent.verticalCenter
-                height: 5 * root.s
-                radius: 2.5 * root.s
-                color: Qt.rgba(1, 1, 1, 0.15)
-                clip: true
+            NumberAnimation {
+                id: chargeFillAnim
+                target: mainOsdSlider
+                property: "chargeSweepFrac"
+                duration: 540
+                easing.type: Easing.OutCubic
+            }
 
-                property real animFrac: Math.max(0.0, Math.min(1.0, Bridge.sliderPct / 100.0))
-                Behavior on animFrac {
-                    enabled: !Bridge.reduceMotion
-                    NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
+            NumberAnimation {
+                id: chargeWaveAnim
+                target: mainOsdSlider
+                property: "chargeWaveProg"
+                from: 0.0
+                to: 1.0
+                duration: 1150
+                easing.type: Easing.InOutSine
+                loops: Animation.Infinite
+                running: mainOsdSlider.visible && mainOsdSlider.isCharging && !Bridge.reduceMotion
+            }
+
+            property real animFrac: isCharging ? chargeSweepFrac : targetFrac
+            Behavior on animFrac {
+                enabled: !Bridge.reduceMotion && !mainOsdSlider.dragging && mainOsdSlider.settled && !mainOsdSlider.isCharging
+                NumberAnimation { duration: 100; easing.type: Easing.OutCubic }
+            }
+
+            // Full-Island Fill backdrop (exact capsule-clipped Canvas -> zero corner overflow at 0..15%!)
+            Canvas {
+                id: mainOsdFillCanvas
+                anchors.fill: parent
+                anchors.margins: 1
+                visible: mainOsdSlider.visible && mainOsdSlider.isFill
+                antialiasing: true
+                property real frac: mainOsdSlider.animFrac
+                property color col: mainOsdSlider.barCol
+                property real rad: Math.max(1, pill.radius - 1)
+                property real wave: mainOsdSlider.chargeWaveProg
+                property bool charging: mainOsdSlider.isCharging
+                onFracChanged: if (visible) requestPaint()
+                onColChanged: if (visible) requestPaint()
+                onRadChanged: if (visible) requestPaint()
+                onWaveChanged: if (visible && charging) requestPaint()
+                onChargingChanged: if (visible) requestPaint()
+                onWidthChanged: if (visible) requestPaint()
+                onHeightChanged: if (visible) requestPaint()
+                onVisibleChanged: if (visible) requestPaint()
+                Component.onCompleted: if (visible) requestPaint()
+                onPaint: {
+                    var ctx = getContext("2d");
+                    ctx.clearRect(0, 0, width, height);
+                    if (frac <= 0.002 || width <= 2 || height <= 2) return;
+                    var r = Math.min(rad, height * 0.5, width * 0.5);
+                    var fillW = Math.max(0, Math.min(width, width * frac));
+
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.moveTo(r, 0);
+                    ctx.lineTo(width - r, 0);
+                    ctx.arcTo(width, 0, width, r, r);
+                    ctx.lineTo(width, height - r);
+                    ctx.arcTo(width, height, width - r, height, r);
+                    ctx.lineTo(r, height);
+                    ctx.arcTo(0, height, 0, height - r, r);
+                    ctx.lineTo(0, r);
+                    ctx.arcTo(0, 0, r, 0, r);
+                    ctx.closePath();
+                    ctx.clip();
+
+                    var grad = ctx.createLinearGradient(0, 0, width, 0);
+                    grad.addColorStop(0.0, Qt.darker(col, 1.14));
+                    grad.addColorStop(1.0, col);
+                    ctx.fillStyle = grad;
+                    ctx.fillRect(0, 0, fillW, height);
+
+                    if (charging && fillW > 6) {
+                        var wx = (wave * 1.4 - 0.2) * fillW;
+                        var sw = Math.max(18 * root.s, fillW * 0.34);
+                        var wGrad = ctx.createLinearGradient(wx - sw, 0, wx + sw, 0);
+                        wGrad.addColorStop(0.0, Qt.rgba(1, 1, 1, 0.0));
+                        wGrad.addColorStop(0.5, Qt.rgba(1, 1, 1, 0.40));
+                        wGrad.addColorStop(1.0, Qt.rgba(1, 1, 1, 0.0));
+                        ctx.fillStyle = wGrad;
+                        ctx.fillRect(0, 0, fillW, height);
+                    }
+
+                    if (frac > 0.02 && frac < 0.99) {
+                        var edgeGrad = ctx.createLinearGradient(Math.max(0, fillW - 6 * root.s), 0, fillW, 0);
+                        edgeGrad.addColorStop(0.0, Qt.rgba(1, 1, 1, 0.0));
+                        edgeGrad.addColorStop(1.0, Qt.rgba(1, 1, 1, 0.28));
+                        ctx.fillStyle = edgeGrad;
+                        ctx.fillRect(Math.max(0, fillW - 6 * root.s), 0, Math.min(fillW, 6 * root.s), height);
+                    }
+                    ctx.restore();
+                }
+            }
+
+            Item {
+                id: sldInner
+                anchors.fill: parent
+                anchors.leftMargin: 12 * root.s
+                anchors.rightMargin: 12 * root.s
+
+                SysIcon {
+                    id: sldIcon
+                    kind: Bridge.sliderIcon
+                    iconColor: mainOsdSlider.isFill
+                        ? (Bridge.sliderIcon === "mute" ? "#ffffff" : (mainOsdSlider.animFrac > 0.14 ? "#0d0e13" : mainOsdSlider.barCol))
+                        : mainOsdSlider.barCol
+                    Behavior on iconColor { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 90 } }
+                    width: 15 * root.s
+                    height: 15 * root.s
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    scale: 1.0
+                    SequentialAnimation on scale {
+                        running: mainOsdSlider.visible && mainOsdSlider.isCharging && !Bridge.reduceMotion
+                        loops: Animation.Infinite
+                        NumberAnimation { to: 1.18; duration: 480; easing.type: Easing.InOutSine }
+                        NumberAnimation { to: 1.0; duration: 480; easing.type: Easing.InOutSine }
+                    }
+                }
+
+                Text {
+                    id: sldText
+                    text: Bridge.sliderText
+                    color: mainOsdSlider.isFill
+                        ? (Bridge.sliderIcon === "mute" ? "#ffffff" : (mainOsdSlider.animFrac > 0.78 ? "#0d0e13" : Bridge.textColor))
+                        : Bridge.textColor
+                    Behavior on color { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 90 } }
+                    font.pixelSize: Bridge.fontSize * root.s
+                    font.bold: true
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    horizontalAlignment: Text.AlignRight
                 }
 
                 Rectangle {
-                    width: parent.width * parent.animFrac
-                    height: parent.height
-                    radius: parent.radius
-                    color: Bridge.sliderIcon === "brightness" ? "#fbbf24" : root.accentCol
+                    id: sldTrack
+                    visible: !mainOsdSlider.isFill
+                    anchors.left: sldIcon.right
+                    anchors.right: sldText.left
+                    anchors.leftMargin: 10 * root.s
+                    anchors.rightMargin: 10 * root.s
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: (sldMouse.containsMouse || mainOsdSlider.dragging) ? 6.5 * root.s : 5 * root.s
+                    Behavior on height { enabled: !Bridge.reduceMotion; NumberAnimation { duration: 100; easing.type: Easing.OutCubic } }
+                    radius: height / 2
+                    color: Qt.rgba(1, 1, 1, 0.15)
+                    clip: true
+
+                    Rectangle {
+                        id: sldClassicFill
+                        width: parent.width * mainOsdSlider.animFrac
+                        height: parent.height
+                        radius: parent.radius
+                        color: mainOsdSlider.barCol
+                        clip: true
+
+                        Rectangle {
+                            visible: mainOsdSlider.isCharging && !Bridge.reduceMotion && parent.width > 8
+                            width: Math.max(14 * root.s, parent.width * 0.36)
+                            height: parent.height
+                            x: (mainOsdSlider.chargeWaveProg * 1.4 - 0.2) * parent.width - width * 0.5
+                            radius: height / 2
+                            gradient: Gradient {
+                                orientation: Gradient.Horizontal
+                                GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.0) }
+                                GradientStop { position: 0.5; color: Qt.rgba(1, 1, 1, 0.55) }
+                                GradientStop { position: 1.0; color: Qt.rgba(1, 1, 1, 0.0) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            MouseArea {
+                id: sldMouse
+                anchors.fill: parent
+                enabled: mainOsdSlider.adjustable
+                hoverEnabled: true
+                preventStealing: true
+                cursorShape: Qt.PointingHandCursor
+                function applyX(mx) {
+                    var ratio;
+                    if (mainOsdSlider.isFill) {
+                        ratio = mx / Math.max(1, width);
+                    } else {
+                        var left = sldInner.x + sldTrack.x;
+                        var span = Math.max(1, sldTrack.width);
+                        ratio = (mx - left) / span;
+                    }
+                    var pct = Math.round(Math.max(0.0, Math.min(1.0, ratio)) * 100);
+                    Bridge.setOsdSliderValue(pct);
+                }
+                onPressed: function(mouse) {
+                    mainOsdSlider.dragging = true;
+                    applyX(mouse.x);
+                }
+                onPositionChanged: function(mouse) {
+                    if (pressed) applyX(mouse.x);
+                }
+                onReleased: mainOsdSlider.dragging = false
+                onCanceled: mainOsdSlider.dragging = false
+                onWheel: function(wheel) {
+                    var step = wheel.angleDelta.y > 0 ? 4 : -4;
+                    Bridge.setOsdSliderValue(Bridge.sliderPct + step);
+                    wheel.accepted = true;
                 }
             }
         }
@@ -3495,9 +4401,9 @@ Window {
             anchors.centerIn: parent
             width: ((Bridge.notifActions.length > 0 ? 300 : 276) - 22) * root.s
             height: (Bridge.notifActions.length > 0 ? 74 : 48) * root.s
-            opacity: root.mode === "notification" ? 1.0 : 0.0
-            visible: root.mode === "notification" || opacity > 0.02
-            enabled: root.mode === "notification"
+            opacity: enabled ? 1.0 : 0.0
+            visible: !root.isSearching && (enabled || opacity > 0.02)
+            enabled: root.mode === "notification" && !root.isSearching
             Behavior on opacity {
                 enabled: !Bridge.reduceMotion
                 NumberAnimation { duration: 95; easing.type: Easing.OutQuad }
@@ -3636,6 +4542,236 @@ Window {
                                 hoverEnabled: true
                                 onClicked: Bridge.invokeCurrentNotificationAction(modelData.key)
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5b. IN-ISLAND SUDO PASSWORD PROMPT (Lazy-loaded)
+        Loader {
+            id: sudoPromptLoader
+            anchors.fill: parent
+            anchors.margins: 11 * root.s
+            opacity: root.mode === "sudo_prompt" ? 1.0 : 0.0
+            visible: root.mode === "sudo_prompt" || opacity > 0.02
+            enabled: root.mode === "sudo_prompt"
+            Behavior on opacity {
+                enabled: !Bridge.reduceMotion
+                NumberAnimation { duration: 90; easing.type: Easing.OutQuad }
+            }
+            asynchronous: false
+            active: enabled || opacity > 0.01
+            sourceComponent: Column {
+                id: sudoCard
+                width: sudoPromptLoader.width
+                spacing: 7 * root.s
+                property bool revealed: false
+
+                Component.onCompleted: sudoPassInput.forceActiveFocus()
+
+                Connections {
+                    target: Bridge
+                    function onStateChanged() {
+                        if (root.mode === "sudo_prompt" && Bridge.sudoPromptError !== "" && !Bridge.sudoPromptBusy) {
+                            sudoPassInput.selectAll();
+                            sudoPassInput.forceActiveFocus();
+                        }
+                    }
+                }
+
+                Item {
+                    width: parent.width
+                    height: 18 * root.s
+
+                    Row {
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 6 * root.s
+                        SysIcon {
+                            kind: "update"
+                            iconColor: root.accentCol
+                            width: 14 * root.s
+                            height: 14 * root.s
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            text: Bridge.sudoPromptTitle || (Bridge.tr.sudo_prompt_title || "Sistem Güncellemesi")
+                            color: Bridge.textColor
+                            font.pixelSize: 11 * root.s
+                            font.bold: true
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+
+                    Rectangle {
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: 17 * root.s
+                        width: Math.min(126 * root.s, distroBadgeTxt.implicitWidth + 10 * root.s)
+                        radius: 8.5 * root.s
+                        color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.18)
+                        visible: Bridge.sudoPromptSubtitle !== ""
+                        Text {
+                            id: distroBadgeTxt
+                            anchors.centerIn: parent
+                            width: parent.width - 8 * root.s
+                            text: Bridge.sudoPromptSubtitle
+                            color: root.accentCol
+                            font.pixelSize: 8.5 * root.s
+                            font.bold: true
+                            elide: Text.ElideRight
+                            horizontalAlignment: Text.AlignHCenter
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: parent.width
+                    height: 28 * root.s
+                    radius: 8 * root.s
+                    color: Qt.rgba(1, 1, 1, 0.09)
+                    border.width: 1
+                    border.color: Bridge.sudoPromptError !== ""
+                        ? "#fca5a5"
+                        : (sudoPassInput.activeFocus
+                            ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.75)
+                            : Qt.rgba(1, 1, 1, 0.14))
+
+                    SysIcon {
+                        id: sudoLockIco
+                        kind: "lock"
+                        iconColor: Bridge.textColor
+                        opacity: 0.65
+                        width: 12 * root.s
+                        height: 12 * root.s
+                        anchors.left: parent.left
+                        anchors.leftMargin: 8 * root.s
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+
+                    TextInput {
+                        id: sudoPassInput
+                        anchors.left: sudoLockIco.right
+                        anchors.leftMargin: 6 * root.s
+                        anchors.right: sudoEyeBtn.left
+                        anchors.rightMargin: 4 * root.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: Bridge.textColor
+                        clip: true
+                        enabled: !Bridge.sudoPromptBusy
+                        selectByMouse: true
+                        echoMode: sudoCard.revealed ? TextInput.Normal : TextInput.Password
+                        font.pixelSize: 11 * root.s
+                        onAccepted: {
+                            if (text.length > 0 && !Bridge.sudoPromptBusy) {
+                                Bridge.submitSudoPassword(text);
+                            }
+                        }
+                        Keys.onEscapePressed: Bridge.cancelSudoPrompt()
+
+                        Text {
+                            anchors.fill: parent
+                            verticalAlignment: Text.AlignVCenter
+                            text: Bridge.tr.sudo_password_placeholder || "Sudo şifrenizi girin..."
+                            color: Bridge.textColor
+                            opacity: 0.42
+                            font.pixelSize: 10.5 * root.s
+                            visible: sudoPassInput.text.length === 0
+                            elide: Text.ElideRight
+                        }
+                    }
+
+                    Rectangle {
+                        id: sudoEyeBtn
+                        width: 24 * root.s
+                        height: 22 * root.s
+                        radius: 6 * root.s
+                        anchors.right: parent.right
+                        anchors.rightMargin: 3 * root.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: sudoEyeMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : "transparent"
+                        SysIcon {
+                            anchors.centerIn: parent
+                            kind: sudoCard.revealed ? "eye-off" : "eye"
+                            iconColor: sudoCard.revealed ? root.accentCol : Bridge.textColor
+                            opacity: sudoCard.revealed ? 1.0 : 0.72
+                            width: 13 * root.s
+                            height: 13 * root.s
+                        }
+                        MouseArea {
+                            id: sudoEyeMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                sudoCard.revealed = !sudoCard.revealed;
+                                sudoPassInput.forceActiveFocus();
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    width: parent.width
+                    visible: Bridge.sudoPromptError !== ""
+                    text: Bridge.sudoPromptError
+                    color: "#fca5a5"
+                    font.pixelSize: 9.5 * root.s
+                    elide: Text.ElideRight
+                }
+
+                Row {
+                    width: parent.width
+                    height: 24 * root.s
+                    spacing: 6 * root.s
+
+                    Rectangle {
+                        width: (parent.width - 6 * root.s) * 0.42
+                        height: 24 * root.s
+                        radius: 12 * root.s
+                        color: sudoCancelMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(1, 1, 1, 0.10)
+                        opacity: Bridge.sudoPromptBusy ? 0.45 : 1.0
+                        Text {
+                            anchors.centerIn: parent
+                            text: Bridge.tr.btn_cancel || "İptal"
+                            color: Bridge.textColor
+                            font.pixelSize: 10 * root.s
+                            font.bold: true
+                        }
+                        MouseArea {
+                            id: sudoCancelMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            enabled: !Bridge.sudoPromptBusy
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Bridge.cancelSudoPrompt()
+                        }
+                    }
+
+                    Rectangle {
+                        width: (parent.width - 6 * root.s) * 0.58
+                        height: 24 * root.s
+                        radius: 12 * root.s
+                        color: (sudoPassInput.text.length > 0 && !Bridge.sudoPromptBusy)
+                            ? (sudoOkMouse.containsMouse ? Qt.lighter(root.accentCol, 1.1) : root.accentCol)
+                            : Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.35)
+                        Text {
+                            anchors.centerIn: parent
+                            text: Bridge.sudoPromptBusy
+                                ? (Bridge.tr.sudo_verifying || "Doğrulanıyor...")
+                                : (Bridge.tr.btn_update_now || "Güncelle")
+                            color: (sudoPassInput.text.length > 0 && !Bridge.sudoPromptBusy) ? "#0d0e13" : Bridge.textColor
+                            font.pixelSize: 10 * root.s
+                            font.bold: true
+                        }
+                        MouseArea {
+                            id: sudoOkMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            enabled: sudoPassInput.text.length > 0 && !Bridge.sudoPromptBusy
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Bridge.submitSudoPassword(sudoPassInput.text)
                         }
                     }
                 }
@@ -4209,8 +5345,8 @@ Window {
                         opacity: root.ccPage === root.idxCalendar ? 1.0 : 0.0
                         visible: opacity > 0.01
                         enabled: root.ccPage === root.idxCalendar
-                        Behavior on x { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
-                        Behavior on opacity { enabled: root.animateTabSwitch; NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
+                        Behavior on x { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Math.max(110, Bridge.animDuration); easing.type: Easing.OutCubic } }
+                        Behavior on opacity { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Math.max(90, Math.round(Bridge.animDuration * 0.8)); easing.type: Easing.OutCubic } }
                         asynchronous: false
                         active: root.ccPage === root.idxCalendar || opacity > 0.01
                         focus: true
@@ -4549,7 +5685,7 @@ Window {
                                                 }
                                                 onAccepted: {
                                                     if (calTitleInput.text.trim() !== "") {
-                                                        Bridge.calAddEvent(calTimeInput.text, calTitleInput.text);
+                                                        Bridge.calAddEvent(calTimeInput.text, calTitleInput.text, calRemindRow.selectedMin);
                                                         calTimeInput.text = "";
                                                         calTitleInput.text = "";
                                                     }
@@ -4586,7 +5722,7 @@ Window {
                                                 hoverEnabled: true
                                                 onClicked: {
                                                     if (calTitleInput.text.trim() !== "") {
-                                                        Bridge.calAddEvent(calTimeInput.text, calTitleInput.text);
+                                                        Bridge.calAddEvent(calTimeInput.text, calTitleInput.text, calRemindRow.selectedMin);
                                                         calTimeInput.text = "";
                                                         calTitleInput.text = "";
                                                     } else {
@@ -4597,10 +5733,59 @@ Window {
                                         }
                                     }
 
+                                    // Reminder Lead-Time Selector Strip
+                                    Row {
+                                        id: calRemindRow
+                                        property int selectedMin: 15
+                                        width: parent.width
+                                        height: 19 * root.s
+                                        spacing: 3 * root.s
+
+                                        Repeater {
+                                            model: [
+                                                { min: -1, lbl: Bridge.tr.cal_remind_none || "Yok" },
+                                                { min: 0,  lbl: Bridge.tr.cal_remind_at || "Vaktinde" },
+                                                { min: 5,  lbl: "5 dk" },
+                                                { min: 15, lbl: "15 dk" },
+                                                { min: 30, lbl: "30 dk" },
+                                                { min: 60, lbl: "1 sa" }
+                                            ]
+                                            delegate: Rectangle {
+                                                required property var modelData
+                                                readonly property bool active: calRemindRow.selectedMin === modelData.min
+                                                width: (calRemindRow.width - 5 * 3 * root.s) / 6
+                                                height: parent.height
+                                                radius: 6 * root.s
+                                                color: active
+                                                    ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.28)
+                                                    : (rmChipMa.containsMouse ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(1, 1, 1, 0.05))
+                                                border.width: active ? 1 : 0
+                                                border.color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.7)
+
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: modelData.lbl
+                                                    color: active ? root.accentCol : "#94a3b8"
+                                                    font.pixelSize: 7.4 * root.s
+                                                    font.bold: active
+                                                    elide: Text.ElideRight
+                                                }
+
+                                                MouseArea {
+                                                    id: rmChipMa
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: calRemindRow.selectedMin = modelData.min
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     // Empty State when no plans for selected date
                                     Rectangle {
                                         width: parent.width
-                                        height: 136 * root.s
+                                        height: 112 * root.s
                                         radius: 9 * root.s
                                         color: Qt.rgba(1, 1, 1, 0.04)
                                         visible: Bridge.calSelectedEvents.length === 0
@@ -4621,7 +5806,7 @@ Window {
                                         scrollKey: "calendar"
                                         id: calEventsListView
                                         width: parent.width
-                                        height: 136 * root.s
+                                        height: 112 * root.s
                                         clip: true
                                         spacing: 4 * root.s
                                         boundsBehavior: Flickable.StopAtBounds
@@ -4701,9 +5886,17 @@ Window {
                                                     Text {
                                                         id: calEvTimeTxt
                                                         anchors.centerIn: parent
-                                                        text: modelData.time || ""
+                                                        text: {
+                                                            var t = modelData.time || "";
+                                                            var rm = modelData.remind_before_min;
+                                                            if (t !== "" && rm !== undefined && rm >= 0) {
+                                                                var tag = rm === 0 ? "0dk" : (rm === 60 ? "1sa" : (rm + "dk"));
+                                                                return t + " · -" + tag;
+                                                            }
+                                                            return t;
+                                                        }
                                                         color: root.accentCol
-                                                        font.pixelSize: 8.2 * root.s
+                                                        font.pixelSize: 8.0 * root.s
                                                         font.bold: true
                                                     }
                                                 }
@@ -4764,8 +5957,8 @@ Window {
                         opacity: root.ccPage === root.idxTasks ? 1.0 : 0.0
                         visible: opacity > 0.01
                         enabled: root.ccPage === root.idxTasks
-                        Behavior on x { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
-                        Behavior on opacity { enabled: root.animateTabSwitch; NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
+                        Behavior on x { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Math.max(110, Bridge.animDuration); easing.type: Easing.OutCubic } }
+                        Behavior on opacity { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Math.max(90, Math.round(Bridge.animDuration * 0.8)); easing.type: Easing.OutCubic } }
                         asynchronous: false
                         active: root.ccPage === root.idxTasks || opacity > 0.01
                         focus: true
@@ -5046,7 +6239,7 @@ Window {
                                             Text {
                                                 anchors.left: parent.left
                                                 anchors.verticalCenter: parent.verticalCenter
-                                                text: (root.ctxTaskData.name || "Görev") + " İşlemleri"
+                                                text: (root.ctxTaskData.name || (Bridge.tr.app_col || "Görev")) + " " + (Bridge.tr.actions_suffix || "İşlemleri")
                                                 color: root.accentCol
                                                 font.pixelSize: 9.2 * root.s
                                                 font.bold: true
@@ -5118,8 +6311,8 @@ Window {
                         opacity: root.ccPage === root.idxControls ? 1.0 : 0.0
                         visible: opacity > 0.01
                         enabled: root.ccPage === root.idxControls
-                        Behavior on x { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
-                        Behavior on opacity { enabled: root.animateTabSwitch; NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
+                        Behavior on x { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Math.max(110, Bridge.animDuration); easing.type: Easing.OutCubic } }
+                        Behavior on opacity { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Math.max(90, Math.round(Bridge.animDuration * 0.8)); easing.type: Easing.OutCubic } }
                         asynchronous: false
                         active: root.ccPage === root.idxControls || opacity > 0.01
                         focus: true
@@ -5151,16 +6344,16 @@ Window {
                                         width: parent.width
                                         visible: active
                                         asynchronous: false
-                                        active: (ctrlSecCol.secVis || root.ccEditMode) && ctrlSecCol.secId === "tiles" && Bridge.ccControlsTiles.length > 0
+                                        active: (ctrlSecCol.secVis || root.ccEditMode) && ctrlSecCol.secId === "tiles" && root.visibleControlsTiles.length > 0
                                         sourceComponent: Grid {
                                             id: ctrlTilesGrid
-                                            readonly property int tCount: Math.max(1, Bridge.ccControlsTiles.length)
+                                            readonly property int tCount: Math.max(1, root.visibleControlsTiles.length)
                                             columns: Bridge.ccControlsTileStyle === "large" ? Math.min(2, tCount) : Math.min(4, tCount)
                                             columnSpacing: 8 * root.s
                                             rowSpacing: 8 * root.s
 
                                             Repeater {
-                                                model: Bridge.ccControlsTiles
+                                                model: root.visibleControlsTiles
                                                 DynamicQuickTile {
                                                     tileId: modelData
                                                     tileStyle: Bridge.ccControlsTileStyle
@@ -5181,9 +6374,44 @@ Window {
                                         asynchronous: false
                                         active: (ctrlSecCol.secVis || root.ccEditMode) && ctrlSecCol.secId === "volume"
                                         sourceComponent: Rectangle {
+                                            id: ccVolCard
                                             height: 30 * root.s
                                             radius: 10 * root.s
                                             color: Qt.rgba(1, 1, 1, 0.07)
+                                            readonly property bool isFill: Bridge.osdStyle === "fill"
+                                            property bool dragging: false
+                                            property real animFrac: Bridge.volMuted ? 0.0 : Math.max(0.0, Math.min(1.0, Bridge.volPct / 100.0))
+                                            Behavior on animFrac {
+                                                enabled: !Bridge.reduceMotion && !ccVolCard.dragging
+                                                NumberAnimation { duration: 100; easing.type: Easing.OutCubic }
+                                            }
+
+                                            FillGaugeCanvas {
+                                                anchors.fill: parent
+                                                visible: ccVolCard.isFill
+                                                frac: ccVolCard.animFrac
+                                                fillColor: Bridge.volMuted ? "#f43f5e" : root.accentCol
+                                                cornerRadius: ccVolCard.radius
+                                            }
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                enabled: !root.ccEditMode && ccVolCard.isFill
+                                                preventStealing: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                function applyVol(mx) {
+                                                    var pct = Math.round(Math.max(0.0, Math.min(1.0, mx / Math.max(1, width))) * 100);
+                                                    Bridge.setSystemVolume(pct);
+                                                }
+                                                onPressed: function(mouse) { ccVolCard.dragging = true; applyVol(mouse.x); }
+                                                onPositionChanged: function(mouse) { if (pressed) applyVol(mouse.x); }
+                                                onReleased: ccVolCard.dragging = false
+                                                onCanceled: ccVolCard.dragging = false
+                                                onWheel: function(wheel) {
+                                                    Bridge.setSystemVolume(Math.max(0, Math.min(100, Bridge.volPct + (wheel.angleDelta.y > 0 ? 4 : -4))));
+                                                    wheel.accepted = true;
+                                                }
+                                            }
 
                                             Row {
                                                 anchors.fill: parent
@@ -5199,7 +6427,10 @@ Window {
                                                     SysIcon {
                                                         anchors.centerIn: parent
                                                         kind: Bridge.volMuted ? "mute" : "volume"
-                                                        iconColor: Bridge.volMuted ? "#f43f5e" : root.accentCol
+                                                        iconColor: Bridge.volMuted
+                                                            ? "#f43f5e"
+                                                            : (ccVolCard.isFill && ccVolCard.animFrac > 0.08 ? "#0d0e13" : root.accentCol)
+                                                        Behavior on iconColor { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 90 } }
                                                         width: 14 * root.s
                                                         height: 14 * root.s
                                                     }
@@ -5218,6 +6449,7 @@ Window {
                                                     anchors.verticalCenter: parent.verticalCenter
 
                                                     Rectangle {
+                                                        visible: !ccVolCard.isFill
                                                         anchors.verticalCenter: parent.verticalCenter
                                                         width: parent.width
                                                         height: 6 * root.s
@@ -5225,7 +6457,7 @@ Window {
                                                         color: Qt.rgba(1, 1, 1, 0.16)
 
                                                         Rectangle {
-                                                            width: parent.width * (Bridge.volMuted ? 0 : (Bridge.volPct / 100.0))
+                                                            width: parent.width * ccVolCard.animFrac
                                                             height: parent.height
                                                             radius: parent.radius
                                                             color: root.accentCol
@@ -5234,21 +6466,31 @@ Window {
 
                                                     MouseArea {
                                                         anchors.fill: parent
-                                                        enabled: !root.ccEditMode
+                                                        enabled: !root.ccEditMode && !ccVolCard.isFill
+                                                        preventStealing: true
+                                                        cursorShape: Qt.PointingHandCursor
                                                         onPressed: function(mouse) {
-                                                            Bridge.setSystemVolume(Math.round((mouse.x / width) * 100));
+                                                            ccVolCard.dragging = true;
+                                                            Bridge.setSystemVolume(Math.round(Math.max(0, Math.min(1, mouse.x / Math.max(1, width))) * 100));
                                                         }
                                                         onPositionChanged: function(mouse) {
                                                             if (pressed) {
-                                                                Bridge.setSystemVolume(Math.round((mouse.x / width) * 100));
+                                                                Bridge.setSystemVolume(Math.round(Math.max(0, Math.min(1, mouse.x / Math.max(1, width))) * 100));
                                                             }
+                                                        }
+                                                        onReleased: ccVolCard.dragging = false
+                                                        onCanceled: ccVolCard.dragging = false
+                                                        onWheel: function(wheel) {
+                                                            Bridge.setSystemVolume(Math.max(0, Math.min(100, Bridge.volPct + (wheel.angleDelta.y > 0 ? 4 : -4))));
+                                                            wheel.accepted = true;
                                                         }
                                                     }
                                                 }
 
                                                 Text {
                                                     text: Bridge.volMuted ? "0%" : (Bridge.volPct + "%")
-                                                    color: Bridge.textColor
+                                                    color: (ccVolCard.isFill && ccVolCard.animFrac > 0.80) ? "#0d0e13" : Bridge.textColor
+                                                    Behavior on color { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 90 } }
                                                     font.pixelSize: 10.5 * root.s
                                                     font.bold: true
                                                     width: 30 * root.s
@@ -5261,12 +6503,16 @@ Window {
                                                     height: 22 * root.s
                                                     radius: 7 * root.s
                                                     anchors.verticalCenter: parent.verticalCenter
-                                                    color: audioBtnMa.containsMouse ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.24) : Qt.rgba(1, 1, 1, 0.10)
+                                                    color: audioBtnMa.containsMouse
+                                                        ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.24)
+                                                        : ((ccVolCard.isFill && ccVolCard.animFrac > 0.90) ? Qt.rgba(0, 0, 0, 0.22) : Qt.rgba(1, 1, 1, 0.10))
 
                                                     Text {
                                                         anchors.centerIn: parent
                                                         text: "›"
-                                                        color: audioBtnMa.containsMouse ? root.accentCol : Bridge.textColor
+                                                        color: audioBtnMa.containsMouse
+                                                            ? root.accentCol
+                                                            : ((ccVolCard.isFill && ccVolCard.animFrac > 0.90) ? "#0d0e13" : Bridge.textColor)
                                                         font.pixelSize: 14 * root.s
                                                         font.bold: true
                                                     }
@@ -5291,9 +6537,44 @@ Window {
                                         asynchronous: false
                                         active: (ctrlSecCol.secVis || root.ccEditMode) && ctrlSecCol.secId === "brightness"
                                         sourceComponent: Rectangle {
+                                            id: ccBriCard
                                             height: 30 * root.s
                                             radius: 10 * root.s
                                             color: Qt.rgba(1, 1, 1, 0.07)
+                                            readonly property bool isFill: Bridge.osdStyle === "fill"
+                                            property bool dragging: false
+                                            property real animFrac: Math.max(0.0, Math.min(1.0, Bridge.briPct / 100.0))
+                                            Behavior on animFrac {
+                                                enabled: !Bridge.reduceMotion && !ccBriCard.dragging
+                                                NumberAnimation { duration: 100; easing.type: Easing.OutCubic }
+                                            }
+
+                                            FillGaugeCanvas {
+                                                anchors.fill: parent
+                                                visible: ccBriCard.isFill
+                                                frac: ccBriCard.animFrac
+                                                fillColor: "#fbbf24"
+                                                cornerRadius: ccBriCard.radius
+                                            }
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                enabled: !root.ccEditMode && ccBriCard.isFill
+                                                preventStealing: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                function applyBri(mx) {
+                                                    var pct = Math.round(Math.max(0.0, Math.min(1.0, mx / Math.max(1, width))) * 100);
+                                                    Bridge.setSystemBrightness(pct);
+                                                }
+                                                onPressed: function(mouse) { ccBriCard.dragging = true; applyBri(mouse.x); }
+                                                onPositionChanged: function(mouse) { if (pressed) applyBri(mouse.x); }
+                                                onReleased: ccBriCard.dragging = false
+                                                onCanceled: ccBriCard.dragging = false
+                                                onWheel: function(wheel) {
+                                                    Bridge.setSystemBrightness(Math.max(5, Math.min(100, Bridge.briPct + (wheel.angleDelta.y > 0 ? 4 : -4))));
+                                                    wheel.accepted = true;
+                                                }
+                                            }
 
                                             Row {
                                                 anchors.fill: parent
@@ -5309,7 +6590,10 @@ Window {
                                                     SysIcon {
                                                         anchors.centerIn: parent
                                                         kind: Bridge.nightLightOn ? "nightlight" : "brightness"
-                                                        iconColor: Bridge.nightLightOn ? "#f59e0b" : "#fbbf24"
+                                                        iconColor: (ccBriCard.isFill && ccBriCard.animFrac > 0.08)
+                                                            ? "#0d0e13"
+                                                            : (Bridge.nightLightOn ? "#f59e0b" : "#fbbf24")
+                                                        Behavior on iconColor { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 90 } }
                                                         width: 14 * root.s
                                                         height: 14 * root.s
                                                     }
@@ -5328,6 +6612,7 @@ Window {
                                                     anchors.verticalCenter: parent.verticalCenter
 
                                                     Rectangle {
+                                                        visible: !ccBriCard.isFill
                                                         anchors.verticalCenter: parent.verticalCenter
                                                         width: parent.width
                                                         height: 6 * root.s
@@ -5335,7 +6620,7 @@ Window {
                                                         color: Qt.rgba(1, 1, 1, 0.16)
 
                                                         Rectangle {
-                                                            width: parent.width * (Bridge.briPct / 100.0)
+                                                            width: parent.width * ccBriCard.animFrac
                                                             height: parent.height
                                                             radius: parent.radius
                                                             color: "#fbbf24"
@@ -5344,21 +6629,31 @@ Window {
 
                                                     MouseArea {
                                                         anchors.fill: parent
-                                                        enabled: !root.ccEditMode
+                                                        enabled: !root.ccEditMode && !ccBriCard.isFill
+                                                        preventStealing: true
+                                                        cursorShape: Qt.PointingHandCursor
                                                         onPressed: function(mouse) {
-                                                            Bridge.setSystemBrightness(Math.round((mouse.x / width) * 100));
+                                                            ccBriCard.dragging = true;
+                                                            Bridge.setSystemBrightness(Math.round(Math.max(0, Math.min(1, mouse.x / Math.max(1, width))) * 100));
                                                         }
                                                         onPositionChanged: function(mouse) {
                                                             if (pressed) {
-                                                                Bridge.setSystemBrightness(Math.round((mouse.x / width) * 100));
+                                                                Bridge.setSystemBrightness(Math.round(Math.max(0, Math.min(1, mouse.x / Math.max(1, width))) * 100));
                                                             }
+                                                        }
+                                                        onReleased: ccBriCard.dragging = false
+                                                        onCanceled: ccBriCard.dragging = false
+                                                        onWheel: function(wheel) {
+                                                            Bridge.setSystemBrightness(Math.max(5, Math.min(100, Bridge.briPct + (wheel.angleDelta.y > 0 ? 4 : -4))));
+                                                            wheel.accepted = true;
                                                         }
                                                     }
                                                 }
 
                                                 Text {
                                                     text: Bridge.briPct + "%"
-                                                    color: Bridge.textColor
+                                                    color: (ccBriCard.isFill && ccBriCard.animFrac > 0.80) ? "#0d0e13" : Bridge.textColor
+                                                    Behavior on color { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 90 } }
                                                     font.pixelSize: 10.5 * root.s
                                                     font.bold: true
                                                     width: 30 * root.s
@@ -5371,12 +6666,16 @@ Window {
                                                     height: 22 * root.s
                                                     radius: 7 * root.s
                                                     anchors.verticalCenter: parent.verticalCenter
-                                                    color: dispBtnMa.containsMouse ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.24) : Qt.rgba(1, 1, 1, 0.10)
+                                                    color: dispBtnMa.containsMouse
+                                                        ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.24)
+                                                        : ((ccBriCard.isFill && ccBriCard.animFrac > 0.90) ? Qt.rgba(0, 0, 0, 0.22) : Qt.rgba(1, 1, 1, 0.10))
 
                                                     Text {
                                                         anchors.centerIn: parent
                                                         text: "›"
-                                                        color: dispBtnMa.containsMouse ? root.accentCol : Bridge.textColor
+                                                        color: dispBtnMa.containsMouse
+                                                            ? root.accentCol
+                                                            : ((ccBriCard.isFill && ccBriCard.animFrac > 0.90) ? "#0d0e13" : Bridge.textColor)
                                                         font.pixelSize: 14 * root.s
                                                         font.bold: true
                                                     }
@@ -5515,8 +6814,8 @@ Window {
                         opacity: root.ccPage === root.idxApps ? 1.0 : 0.0
                         visible: opacity > 0.01
                         enabled: root.ccPage === root.idxApps
-                        Behavior on x { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Bridge.animDuration; easing.type: Easing.OutCubic } }
-                        Behavior on opacity { enabled: root.animateTabSwitch; NumberAnimation { duration: Math.round(Bridge.animDuration * 0.8) } }
+                        Behavior on x { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Math.max(110, Bridge.animDuration); easing.type: Easing.OutCubic } }
+                        Behavior on opacity { enabled: root.animateTabSwitch && !Bridge.reduceMotion; NumberAnimation { duration: Math.max(90, Math.round(Bridge.animDuration * 0.8)); easing.type: Easing.OutCubic } }
                         asynchronous: false
                         active: root.ccPage === root.idxApps || opacity > 0.01
                         focus: true
@@ -5548,16 +6847,16 @@ Window {
                                         width: parent.width
                                         visible: active
                                         asynchronous: false
-                                        active: (appsSecCol.secVis || root.ccEditMode) && appsSecCol.secId === "tiles" && Bridge.ccAppsTiles.length > 0
+                                        active: (appsSecCol.secVis || root.ccEditMode) && appsSecCol.secId === "tiles" && root.visibleAppsTiles.length > 0
                                         sourceComponent: Grid {
                                             id: appsTilesGrid
-                                            readonly property int tCount: Math.max(1, Bridge.ccAppsTiles.length)
+                                            readonly property int tCount: Math.max(1, root.visibleAppsTiles.length)
                                             columns: Bridge.ccAppsTileStyle === "large" ? Math.min(2, tCount) : Math.min(4, tCount)
                                             columnSpacing: 8 * root.s
                                             rowSpacing: 8 * root.s
 
                                             Repeater {
-                                                model: Bridge.ccAppsTiles
+                                                model: root.visibleAppsTiles
                                                 DynamicQuickTile {
                                                     tileId: modelData
                                                     tileStyle: Bridge.ccAppsTileStyle
@@ -5576,7 +6875,7 @@ Window {
                                         width: parent.width
                                         visible: active
                                         asynchronous: false
-                                        active: (appsSecCol.secVis || root.ccEditMode) && appsSecCol.secId === "shortcuts" && Bridge.shortcuts.length > 0
+                                        active: (appsSecCol.secVis || root.ccEditMode) && appsSecCol.secId === "shortcuts" && root.visibleShortcuts.length > 0
                                         sourceComponent: Row {
                                             readonly property real baseScH: Bridge.ccShortcutSize === "compact"
                                                 ? (Bridge.showShortcutLabels ? 36 : 30)
@@ -5585,10 +6884,11 @@ Window {
                                             spacing: 6 * root.s
 
                                             Repeater {
-                                                model: Bridge.shortcuts
+                                                model: root.visibleShortcuts
                                                 Rectangle {
                                                     id: scItemRect
-                                                    property int count: Math.max(1, Bridge.shortcuts.length)
+                                                    opacity: modelData.hidden ? 0.52 : 1
+                                                    property int count: Math.max(1, root.visibleShortcuts.length)
                                                     property bool isCtxOpen: root.ctxAppIdx === index
                                                     readonly property real icSz: Bridge.ccShortcutSize === "compact"
                                                         ? (Bridge.showShortcutLabels ? 16 : 18)
@@ -5684,6 +6984,13 @@ Window {
                                                                     onClicked: if (index > 0) Bridge.moveAppShortcut(index, -1)
                                                                 }
                                                             }
+                                                            SysIcon {
+                                                                kind: modelData.hidden ? "eye-off" : "eye"
+                                                                width: 12 * root.s; height: width
+                                                                Accessible.role: Accessible.Button
+                                                                Accessible.name: modelData.name + " · " + (modelData.hidden ? Bridge.tr.sec_hide : Bridge.tr.sec_show)
+                                                                MouseArea { anchors.fill: parent; onClicked: Bridge.toggleShortcutVisibility(index) }
+                                                            }
                                                             Text {
                                                                 text: "›"
                                                                 color: index < scItemRect.count - 1 ? "#ffffff" : "#64748b"
@@ -5748,7 +7055,7 @@ Window {
                                                 }
 
                                                 Text {
-                                                    text: root.ctxAppName + " Seçenekleri"
+                                                    text: root.ctxAppName + " " + (Bridge.tr.options_suffix || "Seçenekleri")
                                                     color: root.accentCol
                                                     font.pixelSize: 9.5 * root.s
                                                     font.bold: true
@@ -5828,11 +7135,11 @@ Window {
                         enabled: root.ccPage === root.idxNotifications
                         Behavior on x {
                             enabled: root.animateTabSwitch && !Bridge.reduceMotion
-                            NumberAnimation { duration: Math.max(120, Bridge.animDuration); easing.type: Easing.OutCubic }
+                            NumberAnimation { duration: Math.max(110, Bridge.animDuration); easing.type: Easing.OutCubic }
                         }
                         Behavior on opacity {
                             enabled: root.animateTabSwitch && !Bridge.reduceMotion
-                            NumberAnimation { duration: 150 }
+                            NumberAnimation { duration: Math.max(90, Math.round(Bridge.animDuration * 0.8)); easing.type: Easing.OutCubic }
                         }
                         asynchronous: false
                         active: root.ccPage === root.idxNotifications || opacity > 0.01
@@ -6516,7 +7823,7 @@ Window {
                                     height: 6 * root.s
                                     radius: 3 * root.s
                                     color: root.ccPage === index ? root.accentCol : Qt.rgba(1, 1, 1, 0.28)
-                                    Behavior on width { NumberAnimation { duration: 140 } }
+                                    Behavior on width { enabled: !Bridge.reduceMotion; NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                                     MouseArea { anchors.fill: parent; anchors.margins: -5; onClicked: root.ccPage = index }
                                 }
                             }
@@ -6547,6 +7854,8 @@ Window {
             active: root.mode === "control_center" && root.subMenu === "wifi"
             visible: active
             sourceComponent: Column {
+            id: wifiMenu
+            readonly property bool editing: Bridge.wifiPasswordSsid !== ""
             width: wifiMenuLoader.width
             spacing: 8 * root.s
 
@@ -6566,18 +7875,19 @@ Window {
                         SysIcon { kind: "back"; iconColor: Bridge.textColor; width: 11 * root.s; height: 11 * root.s; anchors.verticalCenter: parent.verticalCenter }
                         Text { text: Bridge.tr.back || "Geri"; color: Bridge.textColor; font.pixelSize: 10 * root.s; font.bold: true; anchors.verticalCenter: parent.verticalCenter }
                     }
-                    MouseArea { anchors.fill: parent; onClicked: Bridge.closeSubMenu() }
+                    MouseArea { anchors.fill: parent; onClicked: { if (wifiMenu.editing) Bridge.setWifiPasswordSsid(""); else Bridge.closeSubMenu(); } }
                 }
 
                 Text {
                     anchors.centerIn: parent
-                    text: Bridge.wifiScanning ? (Bridge.tr.wifi_scanning || "Wi-Fi Taranıyor...") : (Bridge.tr.wifi_networks || "Wi-Fi Ağları")
+                    text: Bridge.wifiConnecting ? Bridge.tr.wifi_connecting : Bridge.wifiScanning ? (Bridge.tr.wifi_scanning || "Wi-Fi Taranıyor...") : (Bridge.tr.wifi_networks || "Wi-Fi Ağları")
                     color: Bridge.textColor
                     font.pixelSize: 11.5 * root.s
                     font.bold: true
                 }
 
                 Row {
+                    visible: !wifiMenu.editing && !Bridge.wifiConnecting
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 5 * root.s
@@ -6604,56 +7914,95 @@ Window {
                 }
             }
 
-            Rectangle {
+            Text {
+                id: wifiFeedback
                 width: parent.width
-                height: 30 * root.s
-                radius: 9 * root.s
-                color: Qt.rgba(1, 1, 1, 0.10)
-                border.width: 1
-                border.color: root.accentCol
-                visible: Bridge.wifiPasswordSsid !== ""
+                visible: Bridge.wifiError !== ""
+                text: Bridge.tr[Bridge.wifiError] || ""
+                color: "#fca5a5"
+                wrapMode: Text.WordWrap
+                font.pixelSize: 10.5 * root.s
+            }
 
-                Item {
-                    anchors.fill: parent
-                    anchors.leftMargin: 8 * root.s
-                    anchors.rightMargin: 6 * root.s
+            Loader {
+                id: authLoader
+                width: parent.width
+                active: wifiMenu.editing
+                visible: active
+                sourceComponent: Column {
+                    id: authForm
+                    width: parent.width
+                    spacing: 6 * root.s
+                    enabled: !Bridge.wifiConnecting
+                    property bool advanced: true
+                    Component.onCompleted: pass.focusInput()
+                    readonly property var network: Bridge.wifiNetworks.find(n => n.ssid === Bridge.wifiPasswordSsid)
+                    property string method: network?.security?.includes("802.1X") ? "peap" : "personal"
+                    property string inner: "mschapv2"
 
-                    TextInput {
-                        id: wifiPassInput
-                        anchors.left: parent.left
-                        anchors.right: wifiConnBtn.left
-                        anchors.rightMargin: 6 * root.s
-                        anchors.verticalCenter: parent.verticalCenter
-                        color: Bridge.textColor
-                        font.pixelSize: 10.5 * root.s
-                        echoMode: TextInput.Password
-                        clip: true
-                        focus: Bridge.wifiPasswordSsid !== ""
-                        onAccepted: {
-                            Bridge.connectWifiWithPassword(Bridge.wifiPasswordSsid, text);
-                            text = "";
-                        }
-
-                        Text {
-                            text: Bridge.wifiPasswordSsid + " " + (Bridge.tr.wifi_pass_hint || "şifresi...")
-                            color: "#94a3b8"
-                            font.pixelSize: 10 * root.s
-                            visible: !wifiPassInput.text
-                        }
+                    function submit() {
+                        if (Bridge.wifiConnecting) return;
+                        Bridge.connectWifi(Bridge.wifiPasswordSsid, {
+                            method: method, inner: inner, password: pass.value, identity: identity.value,
+                            ca: ca.value, domain: domain.value, cert: cert.value, key: keyFile.value
+                        });
                     }
 
-                    Rectangle {
-                        id: wifiConnBtn
-                        width: 54 * root.s; height: 22 * root.s; radius: 8 * root.s
-                        color: root.accentCol
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                        Text { anchors.centerIn: parent; text: Bridge.tr.connect || "Bağlan"; color: "#0d0e13"; font.pixelSize: 9.5 * root.s; font.bold: true }
-                        MouseArea {
-                            anchors.fill: parent
-                            onClicked: {
-                                Bridge.connectWifiWithPassword(Bridge.wifiPasswordSsid, wifiPassInput.text);
-                                wifiPassInput.text = "";
+                    Text {
+                        width: parent.width
+                        text: Bridge.wifiPasswordSsid
+                        elide: Text.ElideRight
+                        font.bold: true
+                        font.pixelSize: 12 * root.s
+                        color: Bridge.textColor
+                    }
+                    WifiField { id: pass; label: authForm.method === "tls" ? Bridge.tr.wifi_key_password : Bridge.tr.wifi_password; secret: true; onSubmit: authForm.submit() }
+                    Row {
+                        width: parent.width
+                        spacing: 8 * root.s
+                        FormChip { label: Bridge.tr.wifi_advanced + (authForm.advanced ? " ▴" : " ▾"); onClicked: authForm.advanced = !authForm.advanced }
+                        FormChip { label: Bridge.tr.connect; selected: true; onClicked: authForm.submit() }
+                    }
+                    Flickable {
+                        width: parent.width
+                        // Use the form limit, independent of the animated island height.
+                        readonly property real availableHeight: 344 * root.s - 2 * wifiMenuLoader.anchors.margins - authLoader.y - y
+                        height: Math.min(contentHeight, Math.max(0, availableHeight))
+                        visible: authForm.advanced
+                        clip: true
+                        contentHeight: fields.implicitHeight
+                        boundsBehavior: Flickable.StopAtBounds
+                        Column {
+                            id: fields
+                            width: parent.width
+                            spacing: 5 * root.s
+                            SettingsHeading { text: Bridge.tr.wifi_method }
+                            Row {
+                                spacing: 5 * root.s
+                                Repeater {
+                                    model: ["personal", "peap", "ttls", "tls"]
+                                    FormChip {
+                                        label: modelData === "personal" ? Bridge.tr.wifi_personal : modelData.toUpperCase()
+                                        selected: modelData === authForm.method
+                                        onClicked: { authForm.method = modelData; authForm.inner = "mschapv2"; }
+                                    }
+                                }
+                            }
+                            WifiField { id: identity; visible: authForm.method !== "personal"; label: Bridge.tr.wifi_identity; onSubmit: authForm.submit() }
+                            WifiField { id: ca; visible: identity.visible; label: Bridge.tr.wifi_ca; filePath: true }
+                            WifiField { id: domain; visible: identity.visible; label: Bridge.tr.wifi_domain }
+                            WifiField { id: cert; visible: authForm.method === "tls"; label: Bridge.tr.wifi_cert; filePath: true }
+                            WifiField { id: keyFile; visible: cert.visible; label: Bridge.tr.wifi_key; filePath: true }
+                            SettingsHeading { visible: innerChoices.visible; text: Bridge.tr.wifi_inner }
+                            Flow {
+                                id: innerChoices
+                                visible: authForm.method === "peap" || authForm.method === "ttls"
+                                width: parent.width
+                                spacing: 4 * root.s
+                                Repeater {
+                                    model: authForm.method === "ttls" ? ["mschapv2","pap","chap","mschap","gtc"] : ["mschapv2","gtc"]
+                                    FormChip { label: modelData.toUpperCase(); selected: modelData === authForm.inner; onClicked: authForm.inner = modelData }
+                                }
                             }
                         }
                     }
@@ -6662,7 +8011,9 @@ Window {
 
             ListView {
                 width: parent.width
-                height: (Bridge.wifiPasswordSsid !== "" ? 168 : 172) * root.s
+                visible: !wifiMenu.editing
+                enabled: !Bridge.wifiConnecting
+                height: Math.max(0, wifiMenuLoader.height - y)
                 clip: true
                 spacing: 5 * root.s
                 model: Bridge.wifiNetworks
@@ -6863,10 +8214,10 @@ Window {
 
                         SysIcon {
                             id: btdIcon
-                            kind: "bluetooth"
+                            kind: modelData.iconKind || "bluetooth"
                             iconColor: modelData.connected ? root.accentCol : Bridge.textColor
-                            width: 13 * root.s
-                            height: 13 * root.s
+                            width: 14 * root.s
+                            height: 14 * root.s
                             anchors.left: parent.left
                             anchors.verticalCenter: parent.verticalCenter
                         }
@@ -6877,7 +8228,7 @@ Window {
                             anchors.leftMargin: 8 * root.s
                             anchors.rightMargin: 8 * root.s
                             anchors.verticalCenter: parent.verticalCenter
-                            text: modelData.name
+                            text: modelData.name || modelData.mac || "Bluetooth"
                             color: Bridge.textColor
                             fontPixelSize: 10.5 * root.s
                             fontBold: Boolean(modelData.connected)
@@ -6888,8 +8239,8 @@ Window {
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
                             text: modelData.connected
-                                ? (((modelData.battery !== undefined && modelData.battery >= 0) ? (modelData.battery + "% • ") : "") + "Bağlı • Kes")
-                                : "Bağlan"
+                                ? (((modelData.battery !== undefined && modelData.battery >= 0) ? (modelData.battery + "% • ") : "") + (Bridge.tr.bt_disconnect || "Bağlı • Kes"))
+                                : (Bridge.tr.connect || "Bağlan")
                             color: modelData.connected ? "#4ade80" : root.accentCol
                             font.pixelSize: 9.5 * root.s
                             font.bold: true
@@ -7211,8 +8562,23 @@ Window {
                 width: displayMenuLoader.width
                 spacing: 7 * root.s
 
-                readonly property int safeIdx: Math.max(0, Math.min(root.selectedDisplayIdx, Math.max(0, Bridge.displayOutputs.length - 1)))
+                readonly property int safeIdx: Math.max(0, Bridge.displayOutputs.findIndex(o => o.name === root.selectedDisplayName))
                 readonly property var curOut: Bridge.displayOutputs.length > 0 ? Bridge.displayOutputs[safeIdx] : null
+
+                readonly property bool layoutOptions: !!curOut && (curOut.backend === "kscreen" || curOut.backend === "mutter") && Bridge.displayOutputs.length > 1
+                readonly property bool hasHdr: !!curOut && typeof curOut.hdr === "boolean" && curOut.enabled
+                readonly property var primaryOutput: Bridge.displayOutputs.find(o => o.primary)
+                readonly property bool extended: layoutOptions && Bridge.displayOutputs.every(o => o.enabled && o.mirrorId === 0)
+                readonly property bool mirrored: layoutOptions && !!primaryOutput && Bridge.displayOutputs.every(o =>
+                    o.enabled && (o.primary || o.mirrorId === primaryOutput.outputId))
+
+                // Disabled or mirrored connectors do not always produce a new Qt screen.
+                Timer {
+                    interval: 4000
+                    repeat: true
+                    running: displayMenuLoader.active && Bridge.displayConfirmSec === 0
+                    onTriggered: Bridge.refreshDisplays()
+                }
 
                 readonly property var resEntries: (curOut && curOut.resolutions) ? curOut.resolutions : []
 
@@ -7343,7 +8709,7 @@ Window {
                         height: 3 * root.s
                         width: parent.width * Math.max(0.0, Math.min(1.0, Bridge.displayConfirmSec / 10.0))
                         color: "#f59e0b"
-                        Behavior on width { NumberAnimation { duration: 950; easing.type: Easing.Linear } }
+                        Behavior on width { enabled: !Bridge.reduceMotion; NumberAnimation { duration: 950; easing.type: Easing.Linear } }
                     }
 
                     Item {
@@ -7462,7 +8828,7 @@ Window {
                         height: 32 * root.s
                         radius: 10 * root.s
                         color: Bridge.nightLightOn ? "#f59e0b" : Qt.rgba(1, 1, 1, 0.08)
-                        Behavior on color { ColorAnimation { duration: 150 } }
+                        Behavior on color { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 150; easing.type: Easing.OutCubic } }
 
                         Row {
                             anchors.centerIn: parent
@@ -7492,10 +8858,45 @@ Window {
 
                 // Brightness Slider inside Display Menu
                 Rectangle {
+                    id: dispBriCard
                     width: parent.width
                     height: 28 * root.s
                     radius: 9 * root.s
                     color: Qt.rgba(1, 1, 1, 0.08)
+                    readonly property bool isFill: Bridge.osdStyle === "fill"
+                    property bool dragging: false
+                    property real animFrac: Math.max(0.0, Math.min(1.0, Bridge.briPct / 100.0))
+                    Behavior on animFrac {
+                        enabled: !Bridge.reduceMotion && !dispBriCard.dragging
+                        NumberAnimation { duration: 100; easing.type: Easing.OutCubic }
+                    }
+
+                    FillGaugeCanvas {
+                        anchors.fill: parent
+                        visible: dispBriCard.isFill
+                        frac: dispBriCard.animFrac
+                        fillColor: "#fbbf24"
+                        cornerRadius: dispBriCard.radius
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        enabled: dispBriCard.isFill
+                        preventStealing: true
+                        cursorShape: Qt.PointingHandCursor
+                        function applyBri(mx) {
+                            var pct = Math.round(Math.max(0.0, Math.min(1.0, mx / Math.max(1, width))) * 100);
+                            Bridge.setSystemBrightness(pct);
+                        }
+                        onPressed: function(mouse) { dispBriCard.dragging = true; applyBri(mouse.x); }
+                        onPositionChanged: function(mouse) { if (pressed) applyBri(mouse.x); }
+                        onReleased: dispBriCard.dragging = false
+                        onCanceled: dispBriCard.dragging = false
+                        onWheel: function(wheel) {
+                            Bridge.setSystemBrightness(Math.max(5, Math.min(100, Bridge.briPct + (wheel.angleDelta.y > 0 ? 4 : -4))));
+                            wheel.accepted = true;
+                        }
+                    }
 
                     Row {
                         anchors.fill: parent
@@ -7505,7 +8906,8 @@ Window {
 
                         SysIcon {
                             kind: "brightness"
-                            iconColor: "#fbbf24"
+                            iconColor: (dispBriCard.isFill && dispBriCard.animFrac > 0.08) ? "#0d0e13" : "#fbbf24"
+                            Behavior on iconColor { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 90 } }
                             width: 13.5 * root.s
                             height: 13.5 * root.s
                             anchors.verticalCenter: parent.verticalCenter
@@ -7517,6 +8919,7 @@ Window {
                             anchors.verticalCenter: parent.verticalCenter
 
                             Rectangle {
+                                visible: !dispBriCard.isFill
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: parent.width
                                 height: 5.5 * root.s
@@ -7524,7 +8927,7 @@ Window {
                                 color: Qt.rgba(1, 1, 1, 0.16)
 
                                 Rectangle {
-                                    width: parent.width * (Bridge.briPct / 100.0)
+                                    width: parent.width * dispBriCard.animFrac
                                     height: parent.height
                                     radius: parent.radius
                                     color: "#fbbf24"
@@ -7533,20 +8936,31 @@ Window {
 
                             MouseArea {
                                 anchors.fill: parent
+                                enabled: !dispBriCard.isFill
+                                preventStealing: true
+                                cursorShape: Qt.PointingHandCursor
                                 onPressed: function(mouse) {
-                                    Bridge.setSystemBrightness(Math.round((mouse.x / width) * 100));
+                                    dispBriCard.dragging = true;
+                                    Bridge.setSystemBrightness(Math.round(Math.max(0, Math.min(1, mouse.x / Math.max(1, width))) * 100));
                                 }
                                 onPositionChanged: function(mouse) {
                                     if (pressed) {
-                                        Bridge.setSystemBrightness(Math.round((mouse.x / width) * 100));
+                                        Bridge.setSystemBrightness(Math.round(Math.max(0, Math.min(1, mouse.x / Math.max(1, width))) * 100));
                                     }
+                                }
+                                onReleased: dispBriCard.dragging = false
+                                onCanceled: dispBriCard.dragging = false
+                                onWheel: function(wheel) {
+                                    Bridge.setSystemBrightness(Math.max(5, Math.min(100, Bridge.briPct + (wheel.angleDelta.y > 0 ? 4 : -4))));
+                                    wheel.accepted = true;
                                 }
                             }
                         }
 
                         Text {
                             text: Bridge.briPct + "%"
-                            color: Bridge.textColor
+                            color: (dispBriCard.isFill && dispBriCard.animFrac > 0.80) ? "#0d0e13" : Bridge.textColor
+                            Behavior on color { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 90 } }
                             font.pixelSize: 10 * root.s
                             font.bold: true
                             width: 32 * root.s
@@ -7580,9 +8994,11 @@ Window {
 
                     Column {
                         id: dispCfgCol
+                        enabled: !Bridge.displayScanning && Bridge.displayConfirmSec === 0
                         width: parent.width
                         spacing: 6 * root.s
 
+                        SettingsHeading { text: Bridge.tr.display_outputs; visible: Bridge.displayOutputs.length > 1 }
                         // Monitor Selector (shown when multi-monitor)
                         Row {
                             width: parent.width
@@ -7607,15 +9023,87 @@ Window {
                                     }
                                     MouseArea {
                                         anchors.fill: parent
-                                        onClicked: root.selectedDisplayIdx = index
+                                        onClicked: root.selectedDisplayName = modelData.name
                                     }
                                 }
                             }
                         }
 
+                        DisplayGroupHeader { id: layoutGroup; title: Bridge.tr.display_layout; visible: dispMenuCol.layoutOptions; expanded: true }
+
+                        Flow {
+                            width: parent.width
+                            spacing: 5 * root.s
+                            visible: layoutGroup.visible && layoutGroup.expanded
+                            Repeater {
+                                model: [
+                                    { option: "primary", label: Bridge.tr.display_primary, show: dispMenuCol.layoutOptions,
+                                      selected: !!dispMenuCol.curOut?.primary, available: !!dispMenuCol.curOut?.enabled && dispMenuCol.curOut.mirrorId === 0 },
+                                    { option: "extend", label: Bridge.tr.display_extend, show: dispMenuCol.layoutOptions,
+                                      selected: dispMenuCol.extended, available: !!dispMenuCol.primaryOutput },
+                                    { option: "mirror", label: Bridge.tr.display_mirror, show: dispMenuCol.layoutOptions,
+                                      selected: dispMenuCol.mirrored, available: !!dispMenuCol.primaryOutput && dispMenuCol.curOut?.canMirror !== false }
+                                ]
+                                delegate: Rectangle {
+                                    visible: modelData.show
+                                    width: optionText.implicitWidth + 16 * root.s
+                                    height: 23 * root.s
+                                    radius: 8 * root.s
+                                    color: modelData.selected ? root.accentCol : Qt.rgba(1, 1, 1, 0.1)
+                                    opacity: modelData.available ? 1 : 0.5
+                                    Text {
+                                        id: optionText
+                                        anchors.centerIn: parent
+                                        text: modelData.label
+                                        font.pixelSize: 10 * root.s
+                                        color: modelData.selected ? "#0d0e13" : Bridge.textColor
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        enabled: modelData.available && (!modelData.selected || modelData.option === "hdr-off")
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: Bridge.setDisplayOption(dispMenuCol.curOut.name, modelData.option)
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            visible: layoutGroup.visible && layoutGroup.expanded && dispMenuCol.curOut?.canMirror === false
+                            width: parent.width
+                            wrapMode: Text.Wrap
+                            color: Bridge.textColor
+                            font.pixelSize: 10 * root.s
+                            text: dispMenuCol.curOut?.mirrorUnsupported ? Bridge.tr.display_no_clone_support : Bridge.tr.display_no_clone_mode
+                        }
+
+                        Text {
+                            visible: Bridge.displayChangeFailed
+                            text: Bridge.tr.display_change_failed
+                            width: parent.width
+                            wrapMode: Text.Wrap
+                            color: "#fca5a5"
+                            font.pixelSize: 10 * root.s
+                        }
+
+                        DisplayGroupHeader { id: colorGroup; title: Bridge.tr.display_color; visible: dispMenuCol.hasHdr; expanded: dispMenuCol.curOut?.backend === "mutter" }
+                        Item {
+                            visible: colorGroup.visible && colorGroup.expanded
+                            width: parent.width
+                            height: 23 * root.s
+                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "HDR"; color: Bridge.textColor; font.pixelSize: 11 * root.s }
+                            MiniSwitch {
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                checked: dispMenuCol.curOut?.hdr === true
+                                onToggled: Bridge.setDisplayOption(dispMenuCol.curOut.name, checked ? "hdr-off" : "hdr-on")
+                            }
+                        }
+                        DisplayGroupHeader { id: modeGroup; title: Bridge.tr.display_mode; visible: !!dispMenuCol.curOut && dispMenuCol.curOut.enabled !== false; expanded: !dispMenuCol.layoutOptions }
+
                         // 1. Resolution (Screen Size)
                         Text {
-                            visible: dispMenuCol.curOut !== null
+                            visible: modeGroup.visible && modeGroup.expanded
                             text: (Bridge.tr.display_res || "Çözünürlük (Boyut)") + (dispMenuCol.curOut ? (" • " + dispMenuCol.curOut.name) : "")
                             color: Qt.rgba(1, 1, 1, 0.65)
                             font.pixelSize: 9.2 * root.s
@@ -7625,7 +9113,7 @@ Window {
                         Flow {
                             width: parent.width
                             spacing: 5 * root.s
-                            visible: dispMenuCol.curOut !== null
+                            visible: modeGroup.visible && modeGroup.expanded
 
                             Repeater {
                                 model: dispMenuCol.resEntries
@@ -7657,7 +9145,7 @@ Window {
 
                         // 2. Refresh Rate (Hz)
                         Text {
-                            visible: dispMenuCol.hzModesForCurrentRes.length > 0
+                            visible: modeGroup.visible && modeGroup.expanded && dispMenuCol.hzModesForCurrentRes.length > 0
                             text: Bridge.tr.display_hz || "Tazeleme Oranı"
                             color: Qt.rgba(1, 1, 1, 0.65)
                             font.pixelSize: 9.2 * root.s
@@ -7668,7 +9156,7 @@ Window {
                         Flow {
                             width: parent.width
                             spacing: 5 * root.s
-                            visible: dispMenuCol.hzModesForCurrentRes.length > 0
+                            visible: modeGroup.visible && modeGroup.expanded && dispMenuCol.hzModesForCurrentRes.length > 0
 
                             Repeater {
                                 model: dispMenuCol.hzModesForCurrentRes
@@ -7700,7 +9188,7 @@ Window {
 
                         // 3. Screen Orientation (Rotation)
                         Text {
-                            visible: dispMenuCol.curOut !== null
+                            visible: modeGroup.visible && modeGroup.expanded
                             text: Bridge.tr.display_rot || "Ekran Yönü"
                             color: Qt.rgba(1, 1, 1, 0.65)
                             font.pixelSize: 9.2 * root.s
@@ -7711,7 +9199,7 @@ Window {
                         Row {
                             width: parent.width
                             spacing: 5 * root.s
-                            visible: dispMenuCol.curOut !== null
+                            visible: modeGroup.visible && modeGroup.expanded
 
                             Repeater {
                                 model: [
@@ -7748,6 +9236,1113 @@ Window {
                 }
             }
         }
+
+        // 11. IN-ISLAND DO NOT DISTURB MENU (Lazy-loaded)
+        Loader {
+            id: dndMenuLoader
+            anchors.fill: parent
+            anchors.margins: 12 * root.s
+            active: root.mode === "control_center" && root.subMenu === "dnd"
+            visible: active
+            sourceComponent: Column {
+                id: dndMenuCol
+                width: dndMenuLoader.width
+                spacing: 8 * root.s
+
+                Item {
+                    width: parent.width
+                    height: 26 * root.s
+
+                    Rectangle {
+                        width: 58 * root.s; height: 24 * root.s; radius: 12 * root.s
+                        color: Qt.rgba(1, 1, 1, 0.10)
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        Row {
+                            anchors.centerIn: parent
+                            spacing: 3 * root.s
+                            SysIcon { kind: "back"; iconColor: Bridge.textColor; width: 11 * root.s; height: 11 * root.s; anchors.verticalCenter: parent.verticalCenter }
+                            Text { text: Bridge.tr.back || "Geri"; color: Bridge.textColor; font.pixelSize: Math.round(10 * root.s); font.bold: true; anchors.verticalCenter: parent.verticalCenter }
+                        }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Bridge.closeSubMenu() }
+                    }
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: Bridge.tr.dnd || "Rahatsız Etme"
+                        color: Bridge.textColor
+                        font.pixelSize: Math.round(11 * root.s)
+                        font.bold: true
+                    }
+
+                    Rectangle {
+                        width: 52 * root.s; height: 24 * root.s; radius: 12 * root.s
+                        color: Bridge.dndOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.12)
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        Text {
+                            anchors.centerIn: parent
+                            text: Bridge.dndOn ? (Bridge.tr.on || "Açık") : (Bridge.tr.off || "Kapalı")
+                            color: Bridge.dndOn ? "#0d0e13" : Bridge.textColor
+                            font.pixelSize: Math.round(10 * root.s)
+                            font.bold: true
+                        }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Bridge.toggleDnd() }
+                    }
+                }
+
+                // Live DND status card
+                Rectangle {
+                    width: parent.width
+                    height: 42 * root.s
+                    radius: 12 * root.s
+                    color: Bridge.dndOn
+                        ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.16)
+                        : Qt.rgba(1, 1, 1, 0.06)
+                    border.width: 1
+                    border.color: Bridge.dndOn
+                        ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.42)
+                        : Qt.rgba(1, 1, 1, 0.08)
+
+                    Row {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.leftMargin: 11 * root.s
+                        anchors.rightMargin: 11 * root.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 10 * root.s
+
+                        Rectangle {
+                            width: 26 * root.s; height: 26 * root.s; radius: 13 * root.s
+                            color: Bridge.dndOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.10)
+                            anchors.verticalCenter: parent.verticalCenter
+                            SysIcon {
+                                anchors.centerIn: parent
+                                kind: "dnd"
+                                iconColor: Bridge.dndOn ? "#0d0e13" : Bridge.textColor
+                                width: 13 * root.s; height: 13 * root.s
+                            }
+                        }
+
+                        Column {
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 1 * root.s
+                            Text {
+                                text: Bridge.dndOn
+                                    ? (Bridge.dndRemainingMin > 0
+                                        ? (Bridge.tr.sub_active || "Aktif") + " · " + Bridge.dndRemainingMin + " " + (Bridge.tr.sub_remaining_min || "dk kaldı")
+                                        : (Bridge.tr.sub_active || "Aktif") + " · " + (Bridge.tr.sub_indefinite || "Süresiz"))
+                                    : (Bridge.tr.sub_inactive || "Kapalı")
+                                color: Bridge.dndOn ? root.accentCol : Bridge.textColor
+                                font.pixelSize: Math.round(10 * root.s)
+                                font.bold: true
+                            }
+                            Text {
+                                text: Bridge.dndOn
+                                    ? (Bridge.tr.dnd_status_on || "Yalnızca bildirim ışığı yanar")
+                                    : (Bridge.tr.dnd_status_off || "Bildirimler normal görünür")
+                                color: Qt.rgba(1, 1, 1, 0.62)
+                                font.pixelSize: Math.round(9 * root.s)
+                            }
+                        }
+                    }
+                }
+
+                // Duration presets
+                Text {
+                    text: Bridge.tr.sub_duration || "Süre"
+                    color: Qt.rgba(1, 1, 1, 0.65)
+                    font.pixelSize: Math.round(9 * root.s)
+                    font.bold: true
+                }
+
+                Row {
+                    width: parent.width
+                    spacing: 5 * root.s
+
+                    Repeater {
+                        model: [
+                            { m: 0, lbl: Bridge.tr.sub_indefinite || "Süresiz" },
+                            { m: 15, lbl: "15 " + (Bridge.tr.unit_min || "dk") },
+                            { m: 30, lbl: "30 " + (Bridge.tr.unit_min || "dk") },
+                            { m: 60, lbl: "1 " + (Bridge.tr.unit_hr || "sa") },
+                            { m: 120, lbl: "2 " + (Bridge.tr.unit_hr || "sa") }
+                        ]
+                        Rectangle {
+                            readonly property bool sel: Bridge.dndOn && (modelData.m === 0 ? Bridge.dndRemainingMin === 0 : Bridge.dndRemainingMin === modelData.m)
+                            width: (parent.width - 20 * root.s) / 5
+                            height: 25 * root.s
+                            radius: 8 * root.s
+                            color: sel ? root.accentCol : Qt.rgba(1, 1, 1, 0.08)
+                            border.width: sel ? 0 : 1
+                            border.color: Qt.rgba(1, 1, 1, 0.10)
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: modelData.lbl
+                                color: sel ? "#0d0e13" : Bridge.textColor
+                                font.pixelSize: Math.round(9 * root.s)
+                                font.bold: true
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: Bridge.setDndTimer(modelData.m)
+                            }
+                        }
+                    }
+                }
+
+                // Notification Light selector
+                Item {
+                    width: parent.width
+                    height: 18 * root.s
+                    Text {
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: Bridge.tr.dnd_fx_card_title || "Bildirim Işığı"
+                        color: Qt.rgba(1, 1, 1, 0.65)
+                        font.pixelSize: Math.round(9 * root.s)
+                        font.bold: true
+                    }
+                    Rectangle {
+                        visible: Bridge.dndGlowEffect !== "none"
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: prevLbl.implicitWidth + 14 * root.s
+                        height: 18 * root.s
+                        radius: 9 * root.s
+                        color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.18)
+                        Text {
+                            id: prevLbl
+                            anchors.centerIn: parent
+                            text: Bridge.tr.dnd_preview_short || "Önizle"
+                            color: root.accentCol
+                            font.pixelSize: Math.round(9 * root.s)
+                            font.bold: true
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Bridge.previewDndGlow()
+                        }
+                    }
+                }
+
+                Flow {
+                    width: parent.width
+                    spacing: 5 * root.s
+
+                    Repeater {
+                        model: [
+                            { k: "breathe_inner", lbl: Bridge.tr.dnd_fx_breathe_inner || "İç Nefes" },
+                            { k: "breathe_edge", lbl: Bridge.tr.dnd_fx_breathe_edge || "Kenar Nefes" },
+                            { k: "orbit", lbl: Bridge.tr.dnd_fx_orbit || "Yörünge Işığı" },
+                            { k: "wave_inner", lbl: Bridge.tr.dnd_fx_wave_inner || "İç Dalga" },
+                            { k: "shimmer_inner", lbl: Bridge.tr.dnd_fx_shimmer_inner || "İç Renk Akışı" },
+                            { k: "shimmer_edge", lbl: Bridge.tr.dnd_fx_shimmer_edge || "Kenar Renk Akışı" },
+                            { k: "none", lbl: Bridge.tr.dnd_fx_none || "Kapalı" }
+                        ]
+                        Rectangle {
+                            readonly property bool sel: Bridge.dndGlowEffect === modelData.k
+                            width: dndFxTxt.implicitWidth + 14 * root.s
+                            height: 23 * root.s
+                            radius: 8 * root.s
+                            color: sel ? root.accentCol : Qt.rgba(1, 1, 1, 0.08)
+                            border.width: sel ? 0 : 1
+                            border.color: Qt.rgba(1, 1, 1, 0.10)
+
+                            Text {
+                                id: dndFxTxt
+                                anchors.centerIn: parent
+                                text: modelData.lbl
+                                color: sel ? "#0d0e13" : Bridge.textColor
+                                font.pixelSize: Math.round(9 * root.s)
+                                font.bold: sel
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: Bridge.setDndGlowEffect(modelData.k)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 12. IN-ISLAND POWER PROFILE MENU (Lazy-loaded)
+        Loader {
+            id: powerProfileMenuLoader
+            anchors.fill: parent
+            anchors.margins: 12 * root.s
+            active: root.mode === "control_center" && root.subMenu === "powerprofile"
+            visible: active
+            sourceComponent: Column {
+                width: powerProfileMenuLoader.width
+                spacing: 8 * root.s
+
+                Item {
+                    width: parent.width
+                    height: 26 * root.s
+
+                    Rectangle {
+                        width: 58 * root.s; height: 24 * root.s; radius: 12 * root.s
+                        color: Qt.rgba(1, 1, 1, 0.10)
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        Row {
+                            anchors.centerIn: parent
+                            spacing: 3 * root.s
+                            SysIcon { kind: "back"; iconColor: Bridge.textColor; width: 11 * root.s; height: 11 * root.s; anchors.verticalCenter: parent.verticalCenter }
+                            Text { text: Bridge.tr.back || "Geri"; color: Bridge.textColor; font.pixelSize: Math.round(10 * root.s); font.bold: true; anchors.verticalCenter: parent.verticalCenter }
+                        }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Bridge.closeSubMenu() }
+                    }
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: Bridge.tr.power_profile_title || "Güç Profili"
+                        color: Bridge.textColor
+                        font.pixelSize: Math.round(11 * root.s)
+                        font.bold: true
+                    }
+                }
+
+                Column {
+                    width: parent.width
+                    spacing: 6 * root.s
+
+                    Repeater {
+                        model: [
+                            {
+                                id: "power-saver",
+                                icon: "power-saver",
+                                title: Bridge.tr.power_saver || "Güç Tasarrufu",
+                                desc: Bridge.tr.power_saver_desc || "Pil ömrünü uzatır, enerji tüketimini azaltır",
+                                accent: "#10b981"
+                            },
+                            {
+                                id: "balanced",
+                                icon: "power-balanced",
+                                title: Bridge.tr.power_balanced || "Dengeli",
+                                desc: Bridge.tr.power_balanced_desc || "Performans ve enerji arasında denge kurar",
+                                accent: root.accentCol
+                            },
+                            {
+                                id: "performance",
+                                icon: "power-perf",
+                                title: Bridge.tr.power_perf || "Performans",
+                                desc: Bridge.tr.power_perf_desc || "Yüksek işlem gücü, daha fazla enerji tüketir",
+                                accent: "#f59e0b"
+                            }
+                        ]
+                        Rectangle {
+                            readonly property bool sel: Bridge.powerProfile === modelData.id
+                            readonly property color tone: modelData.accent
+                            width: parent.width
+                            height: 46 * root.s
+                            radius: 12 * root.s
+                            color: sel
+                                ? Qt.rgba(tone.r, tone.g, tone.b, 0.18)
+                                : (ppMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.10) : Qt.rgba(1, 1, 1, 0.06))
+                            border.width: 1
+                            border.color: sel ? Qt.rgba(tone.r, tone.g, tone.b, 0.55) : Qt.rgba(1, 1, 1, 0.08)
+
+                            Row {
+                                anchors.left: parent.left
+                                anchors.right: ppDot.left
+                                anchors.leftMargin: 11 * root.s
+                                anchors.rightMargin: 8 * root.s
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 10 * root.s
+
+                                Rectangle {
+                                    width: 28 * root.s; height: 28 * root.s; radius: 14 * root.s
+                                    color: sel ? tone : Qt.rgba(1, 1, 1, 0.10)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    SysIcon {
+                                        anchors.centerIn: parent
+                                        kind: modelData.icon
+                                        iconColor: sel ? "#0d0e13" : tone
+                                        width: 14 * root.s; height: 14 * root.s
+                                    }
+                                }
+
+                                Column {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: parent.width - 38 * root.s
+                                    spacing: 1 * root.s
+                                    Text {
+                                        width: parent.width
+                                        elide: Text.ElideRight
+                                        text: modelData.title
+                                        color: sel ? tone : Bridge.textColor
+                                        font.pixelSize: Math.round(10 * root.s)
+                                        font.bold: true
+                                    }
+                                    Text {
+                                        width: parent.width
+                                        elide: Text.ElideRight
+                                        text: modelData.desc
+                                        color: Qt.rgba(1, 1, 1, 0.62)
+                                        font.pixelSize: Math.round(9 * root.s)
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                id: ppDot
+                                width: 10 * root.s; height: 10 * root.s; radius: 5 * root.s
+                                anchors.right: parent.right
+                                anchors.rightMargin: 12 * root.s
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: sel ? tone : "transparent"
+                                border.width: 1.5
+                                border.color: sel ? tone : Qt.rgba(1, 1, 1, 0.25)
+                            }
+
+                            MouseArea {
+                                id: ppMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: Bridge.setPowerProfile(modelData.id)
+                            }
+                        }
+                    }
+                }
+
+                // Compact live system context bar
+                Rectangle {
+                    width: parent.width
+                    height: 26 * root.s
+                    radius: 9 * root.s
+                    color: Qt.rgba(1, 1, 1, 0.05)
+
+                    Row {
+                        anchors.centerIn: parent
+                        spacing: 14 * root.s
+
+                        Text {
+                            text: "CPU " + Bridge.cpuPct + "%"
+                            color: Qt.rgba(1, 1, 1, 0.72)
+                            font.pixelSize: Math.round(9 * root.s)
+                            font.bold: true
+                        }
+                        Text {
+                            text: "RAM " + Bridge.ramPct + "%"
+                            color: Qt.rgba(1, 1, 1, 0.72)
+                            font.pixelSize: Math.round(9 * root.s)
+                            font.bold: true
+                        }
+                        Row {
+                            visible: Bridge.showBattery
+                            spacing: 4 * root.s
+                            SysIcon {
+                                kind: Bridge.batCharging ? "charging" : "battery"
+                                iconColor: Bridge.batCharging ? "#22c55e" : Qt.rgba(1, 1, 1, 0.78)
+                                width: 12 * root.s; height: 12 * root.s
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                            Text {
+                                text: Bridge.batPct + "%"
+                                color: Bridge.batCharging ? "#22c55e" : Qt.rgba(1, 1, 1, 0.78)
+                                font.pixelSize: Math.round(9 * root.s)
+                                font.bold: true
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 13. IN-ISLAND HOTSPOT MENU (Lazy-loaded)
+        Loader {
+            id: hotspotMenuLoader
+            anchors.fill: parent
+            anchors.margins: 12 * root.s
+            active: root.mode === "control_center" && root.subMenu === "hotspot"
+            visible: active
+            sourceComponent: Column {
+                id: hotspotCol
+                width: hotspotMenuLoader.width
+                spacing: 8 * root.s
+                property bool copiedFlag: false
+
+                Timer {
+                    id: hotspotCopyTimer
+                    interval: 1600
+                    onTriggered: hotspotCol.copiedFlag = false
+                }
+
+                Component.onCompleted: {
+                    hsSsidField.value = Bridge.hotspotSsid;
+                    hsPassField.value = Bridge.hotspotPassword;
+                }
+                Component.onDestruction: Bridge.setHotspotInputActive(false)
+
+                Connections {
+                    target: Bridge
+                    function onSystemChanged() {
+                        if (!hsSsidField.inputFocused && Bridge.hotspotSsid !== "")
+                            hsSsidField.value = Bridge.hotspotSsid;
+                        if (!hsPassField.inputFocused && Bridge.hotspotPassword !== "")
+                            hsPassField.value = Bridge.hotspotPassword;
+                    }
+                }
+
+                function submitHotspot() {
+                    Bridge.startHotspotWithConfig(hsSsidField.value, hsPassField.value);
+                }
+
+                Item {
+                    width: parent.width
+                    height: 26 * root.s
+
+                    Rectangle {
+                        width: 58 * root.s; height: 24 * root.s; radius: 12 * root.s
+                        color: Qt.rgba(1, 1, 1, 0.10)
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        Row {
+                            anchors.centerIn: parent
+                            spacing: 3 * root.s
+                            SysIcon { kind: "back"; iconColor: Bridge.textColor; width: 11 * root.s; height: 11 * root.s; anchors.verticalCenter: parent.verticalCenter }
+                            Text { text: Bridge.tr.back || "Geri"; color: Bridge.textColor; font.pixelSize: Math.round(10 * root.s); font.bold: true; anchors.verticalCenter: parent.verticalCenter }
+                        }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Bridge.closeSubMenu() }
+                    }
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: Bridge.tr.hotspot || "Hotspot"
+                        color: Bridge.textColor
+                        font.pixelSize: Math.round(11 * root.s)
+                        font.bold: true
+                    }
+
+                    Rectangle {
+                        width: 52 * root.s; height: 24 * root.s; radius: 12 * root.s
+                        color: Bridge.hotspotOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.12)
+                        opacity: Bridge.hotspotBusy ? 0.55 : 1.0
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        Text {
+                            anchors.centerIn: parent
+                            text: Bridge.hotspotOn ? (Bridge.tr.on || "Açık") : (Bridge.tr.off || "Kapalı")
+                            color: Bridge.hotspotOn ? "#0d0e13" : Bridge.textColor
+                            font.pixelSize: Math.round(10 * root.s)
+                            font.bold: true
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: !Bridge.hotspotBusy
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (Bridge.hotspotOn) Bridge.stopHotspot();
+                                else hotspotCol.submitHotspot();
+                            }
+                        }
+                    }
+                }
+
+                // Live status card
+                Rectangle {
+                    width: parent.width
+                    height: 38 * root.s
+                    radius: 11 * root.s
+                    color: Bridge.hotspotOn
+                        ? Qt.rgba(0.13, 0.77, 0.37, 0.14)
+                        : Qt.rgba(1, 1, 1, 0.06)
+                    border.width: 1
+                    border.color: Bridge.hotspotOn
+                        ? Qt.rgba(0.13, 0.77, 0.37, 0.42)
+                        : Qt.rgba(1, 1, 1, 0.08)
+
+                    Row {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.leftMargin: 10 * root.s
+                        anchors.rightMargin: 10 * root.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 9 * root.s
+
+                        Rectangle {
+                            width: 24 * root.s; height: 24 * root.s; radius: 12 * root.s
+                            color: Bridge.hotspotOn ? "#22c55e" : Qt.rgba(1, 1, 1, 0.10)
+                            anchors.verticalCenter: parent.verticalCenter
+                            SysIcon {
+                                anchors.centerIn: parent
+                                kind: "hotspot"
+                                iconColor: Bridge.hotspotOn ? "#0d0e13" : Bridge.textColor
+                                width: 13 * root.s; height: 13 * root.s
+                            }
+                        }
+
+                        Column {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - 34 * root.s
+                            spacing: 1 * root.s
+                            Text {
+                                width: parent.width
+                                elide: Text.ElideRight
+                                text: Bridge.hotspotBusy
+                                    ? (Bridge.tr.hotspot_starting || "Başlatılıyor...")
+                                    : (Bridge.hotspotOn
+                                        ? (Bridge.tr.hotspot_active_prefix || "Yayın aktif") + " · " + Bridge.hotspotSsid
+                                        : (Bridge.tr.sub_inactive || "Kapalı"))
+                                color: Bridge.hotspotOn ? "#4ade80" : Bridge.textColor
+                                font.pixelSize: Math.round(10 * root.s)
+                                font.bold: true
+                            }
+                            Text {
+                                visible: !Bridge.hotspotOn && !Bridge.hotspotBusy
+                                width: parent.width
+                                elide: Text.ElideRight
+                                text: Bridge.tr.hotspot_inactive_desc || "İnternetinizi Wi-Fi üzerinden paylaşın"
+                                color: Qt.rgba(1, 1, 1, 0.60)
+                                font.pixelSize: Math.round(9 * root.s)
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    visible: Bridge.hotspotError !== ""
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: Bridge.tr[Bridge.hotspotError] || Bridge.hotspotError
+                    color: "#fca5a5"
+                    font.pixelSize: Math.round(10 * root.s)
+                }
+
+                WifiField {
+                    id: hsSsidField
+                    label: Bridge.tr.hotspot_ssid || "Ağ Adı"
+                    enabled: !Bridge.hotspotBusy
+                    onInputFocusedChanged: {
+                        Bridge.setHotspotInputActive(hsSsidField.inputFocused || hsPassField.inputFocused);
+                        if (hsSsidField.inputFocused) Bridge.requestWindowActivate();
+                    }
+                    onSubmit: hotspotCol.submitHotspot()
+                }
+
+                WifiField {
+                    id: hsPassField
+                    label: Bridge.tr.hotspot_pass || "Şifre"
+                    secret: true
+                    enabled: !Bridge.hotspotBusy
+                    onInputFocusedChanged: {
+                        Bridge.setHotspotInputActive(hsSsidField.inputFocused || hsPassField.inputFocused);
+                        if (hsPassField.inputFocused) Bridge.requestWindowActivate();
+                    }
+                    onSubmit: hotspotCol.submitHotspot()
+                }
+
+                Row {
+                    width: parent.width
+                    spacing: 6 * root.s
+
+                    Rectangle {
+                        readonly property bool dirty: hsSsidField.value.trim() !== Bridge.hotspotSsid || hsPassField.value.trim() !== Bridge.hotspotPassword
+                        width: hsPassField.value.trim() !== "" ? (parent.width - 6 * root.s) * 0.56 : parent.width
+                        height: 28 * root.s
+                        radius: 9 * root.s
+                        color: (Bridge.hotspotOn && !dirty) ? Qt.rgba(0.94, 0.27, 0.27, 0.22) : root.accentCol
+                        border.width: (Bridge.hotspotOn && !dirty) ? 1 : 0
+                        border.color: Qt.rgba(0.94, 0.27, 0.27, 0.45)
+                        opacity: Bridge.hotspotBusy ? 0.55 : 1.0
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: Bridge.hotspotBusy
+                                ? (Bridge.tr.hotspot_starting || "Başlatılıyor...")
+                                : (Bridge.hotspotOn
+                                    ? (parent.dirty ? (Bridge.tr.hotspot_apply || "Güncelle") : (Bridge.tr.hotspot_stop || "Durdur"))
+                                    : (Bridge.tr.hotspot_start || "Hotspot Başlat"))
+                            color: (Bridge.hotspotOn && !parent.dirty) ? "#fca5a5" : "#0d0e13"
+                            font.pixelSize: Math.round(10 * root.s)
+                            font.bold: true
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: !Bridge.hotspotBusy
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (Bridge.hotspotOn && !parent.dirty) Bridge.stopHotspot();
+                                else hotspotCol.submitHotspot();
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        visible: hsPassField.value.trim() !== ""
+                        width: (parent.width - 6 * root.s) * 0.44
+                        height: 28 * root.s
+                        radius: 9 * root.s
+                        color: Qt.rgba(1, 1, 1, 0.10)
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: hotspotCol.copiedFlag
+                                ? (Bridge.tr.hotspot_copied || "Kopyalandı")
+                                : (Bridge.tr.hotspot_copy_pass || "Şifreyi Kopyala")
+                            color: hotspotCol.copiedFlag ? "#4ade80" : Bridge.textColor
+                            font.pixelSize: Math.round(10 * root.s)
+                            font.bold: true
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                Bridge.copyText(hsPassField.value.trim());
+                                hotspotCol.copiedFlag = true;
+                                hotspotCopyTimer.restart();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 14. IN-ISLAND KEEP AWAKE (CAFFEINE) MENU (Lazy-loaded)
+        Loader {
+            id: caffeineMenuLoader
+            anchors.fill: parent
+            anchors.margins: 12 * root.s
+            active: root.mode === "control_center" && root.subMenu === "caffeine"
+            visible: active
+            sourceComponent: Column {
+                width: caffeineMenuLoader.width
+                spacing: 8 * root.s
+
+                Item {
+                    width: parent.width
+                    height: 26 * root.s
+
+                    Rectangle {
+                        width: 58 * root.s; height: 24 * root.s; radius: 12 * root.s
+                        color: Qt.rgba(1, 1, 1, 0.10)
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        Row {
+                            anchors.centerIn: parent
+                            spacing: 3 * root.s
+                            SysIcon { kind: "back"; iconColor: Bridge.textColor; width: 11 * root.s; height: 11 * root.s; anchors.verticalCenter: parent.verticalCenter }
+                            Text { text: Bridge.tr.back || "Geri"; color: Bridge.textColor; font.pixelSize: Math.round(10 * root.s); font.bold: true; anchors.verticalCenter: parent.verticalCenter }
+                        }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Bridge.closeSubMenu() }
+                    }
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: Bridge.tr.caffeine || "Uykuyu Engelle"
+                        color: Bridge.textColor
+                        font.pixelSize: Math.round(11 * root.s)
+                        font.bold: true
+                    }
+
+                    Rectangle {
+                        width: 52 * root.s; height: 24 * root.s; radius: 12 * root.s
+                        color: Bridge.caffeineOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.12)
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        Text {
+                            anchors.centerIn: parent
+                            text: Bridge.caffeineOn ? (Bridge.tr.on || "Açık") : (Bridge.tr.off || "Kapalı")
+                            color: Bridge.caffeineOn ? "#0d0e13" : Bridge.textColor
+                            font.pixelSize: Math.round(10 * root.s)
+                            font.bold: true
+                        }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Bridge.toggleCaffeine() }
+                    }
+                }
+
+                Rectangle {
+                    width: parent.width
+                    height: 44 * root.s
+                    radius: 12 * root.s
+                    color: Bridge.caffeineOn
+                        ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.16)
+                        : Qt.rgba(1, 1, 1, 0.06)
+                    border.width: 1
+                    border.color: Bridge.caffeineOn
+                        ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.42)
+                        : Qt.rgba(1, 1, 1, 0.08)
+
+                    Row {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.leftMargin: 11 * root.s
+                        anchors.rightMargin: 11 * root.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 10 * root.s
+
+                        Rectangle {
+                            width: 28 * root.s; height: 28 * root.s; radius: 14 * root.s
+                            color: Bridge.caffeineOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.10)
+                            anchors.verticalCenter: parent.verticalCenter
+                            SysIcon {
+                                anchors.centerIn: parent
+                                kind: "caffeine"
+                                iconColor: Bridge.caffeineOn ? "#0d0e13" : Bridge.textColor
+                                width: 14 * root.s; height: 14 * root.s
+                            }
+                        }
+
+                        Column {
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 1 * root.s
+                            Text {
+                                text: Bridge.caffeineOn
+                                    ? (Bridge.caffeineRemainingMin > 0
+                                        ? (Bridge.tr.sub_active || "Aktif") + " · " + Bridge.caffeineRemainingMin + " " + (Bridge.tr.sub_remaining_min || "dk kaldı")
+                                        : (Bridge.tr.sub_active || "Aktif") + " · " + (Bridge.tr.sub_indefinite || "Süresiz"))
+                                    : (Bridge.tr.sub_inactive || "Kapalı")
+                                color: Bridge.caffeineOn ? root.accentCol : Bridge.textColor
+                                font.pixelSize: Math.round(10 * root.s)
+                                font.bold: true
+                            }
+                            Text {
+                                text: Bridge.caffeineOn
+                                    ? (Bridge.tr.caffeine_status_on || "Ekran ve uyku modu engelleniyor")
+                                    : (Bridge.tr.caffeine_status_off || "Ekran normal sürede kapanır")
+                                color: Qt.rgba(1, 1, 1, 0.62)
+                                font.pixelSize: Math.round(9 * root.s)
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: Bridge.tr.sub_duration || "Süre"
+                    color: Qt.rgba(1, 1, 1, 0.65)
+                    font.pixelSize: Math.round(9 * root.s)
+                    font.bold: true
+                }
+
+                Grid {
+                    width: parent.width
+                    columns: 3
+                    columnSpacing: 6 * root.s
+                    rowSpacing: 6 * root.s
+
+                    Repeater {
+                        model: [
+                            { m: 0, lbl: Bridge.tr.sub_indefinite || "Süresiz" },
+                            { m: 15, lbl: "15 " + (Bridge.tr.unit_min || "dk") },
+                            { m: 30, lbl: "30 " + (Bridge.tr.unit_min || "dk") },
+                            { m: 60, lbl: "1 " + (Bridge.tr.unit_hr || "sa") },
+                            { m: 120, lbl: "2 " + (Bridge.tr.unit_hr || "sa") },
+                            { m: 240, lbl: "4 " + (Bridge.tr.unit_hr || "sa") }
+                        ]
+                        Rectangle {
+                            readonly property bool sel: Bridge.caffeineOn && (modelData.m === 0 ? Bridge.caffeineRemainingMin === 0 : Bridge.caffeineRemainingMin === modelData.m)
+                            width: (parent.width - 12 * root.s) / 3
+                            height: 28 * root.s
+                            radius: 9 * root.s
+                            color: sel ? root.accentCol : Qt.rgba(1, 1, 1, 0.08)
+                            border.width: sel ? 0 : 1
+                            border.color: Qt.rgba(1, 1, 1, 0.10)
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: modelData.lbl
+                                color: sel ? "#0d0e13" : Bridge.textColor
+                                font.pixelSize: Math.round(10 * root.s)
+                                font.bold: true
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: Bridge.setCaffeineTimer(modelData.m)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 15. IN-ISLAND AIRPLANE MODE MENU (Lazy-loaded)
+        Loader {
+            id: airplaneMenuLoader
+            anchors.fill: parent
+            anchors.margins: 12 * root.s
+            active: root.mode === "control_center" && root.subMenu === "airplane"
+            visible: active
+            sourceComponent: Column {
+                width: airplaneMenuLoader.width
+                spacing: 8 * root.s
+
+                Item {
+                    width: parent.width
+                    height: 26 * root.s
+
+                    Rectangle {
+                        width: 58 * root.s; height: 24 * root.s; radius: 12 * root.s
+                        color: Qt.rgba(1, 1, 1, 0.10)
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        Row {
+                            anchors.centerIn: parent
+                            spacing: 3 * root.s
+                            SysIcon { kind: "back"; iconColor: Bridge.textColor; width: 11 * root.s; height: 11 * root.s; anchors.verticalCenter: parent.verticalCenter }
+                            Text { text: Bridge.tr.back || "Geri"; color: Bridge.textColor; font.pixelSize: Math.round(10 * root.s); font.bold: true; anchors.verticalCenter: parent.verticalCenter }
+                        }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Bridge.closeSubMenu() }
+                    }
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: Bridge.tr.airplane || "Uçak Modu"
+                        color: Bridge.textColor
+                        font.pixelSize: Math.round(11 * root.s)
+                        font.bold: true
+                    }
+
+                    Rectangle {
+                        width: 52 * root.s; height: 24 * root.s; radius: 12 * root.s
+                        color: Bridge.airplaneOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.12)
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        Text {
+                            anchors.centerIn: parent
+                            text: Bridge.airplaneOn ? (Bridge.tr.on || "Açık") : (Bridge.tr.off || "Kapalı")
+                            color: Bridge.airplaneOn ? "#0d0e13" : Bridge.textColor
+                            font.pixelSize: Math.round(10 * root.s)
+                            font.bold: true
+                        }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Bridge.toggleAirplaneMode() }
+                    }
+                }
+
+                Rectangle {
+                    width: parent.width
+                    height: 40 * root.s
+                    radius: 12 * root.s
+                    color: Bridge.airplaneOn
+                        ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.16)
+                        : Qt.rgba(1, 1, 1, 0.06)
+                    border.width: 1
+                    border.color: Bridge.airplaneOn
+                        ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.42)
+                        : Qt.rgba(1, 1, 1, 0.08)
+
+                    Row {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.leftMargin: 11 * root.s
+                        anchors.rightMargin: 11 * root.s
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 10 * root.s
+
+                        Rectangle {
+                            width: 26 * root.s; height: 26 * root.s; radius: 13 * root.s
+                            color: Bridge.airplaneOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.10)
+                            anchors.verticalCenter: parent.verticalCenter
+                            SysIcon {
+                                anchors.centerIn: parent
+                                kind: "airplane"
+                                iconColor: Bridge.airplaneOn ? "#0d0e13" : Bridge.textColor
+                                width: 13 * root.s; height: 13 * root.s
+                            }
+                        }
+
+                        Column {
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 1 * root.s
+                            Text {
+                                text: Bridge.airplaneOn
+                                    ? (Bridge.tr.sub_active || "Aktif")
+                                    : (Bridge.tr.sub_inactive || "Kapalı")
+                                color: Bridge.airplaneOn ? root.accentCol : Bridge.textColor
+                                font.pixelSize: Math.round(10 * root.s)
+                                font.bold: true
+                            }
+                            Text {
+                                text: Bridge.airplaneOn
+                                    ? (Bridge.tr.airplane_status_on || "Tüm kablosuz bağlantılar kapalı")
+                                    : (Bridge.tr.airplane_status_off || "Kablosuz bağlantılar kullanılabilir")
+                                color: Qt.rgba(1, 1, 1, 0.62)
+                                font.pixelSize: Math.round(9 * root.s)
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: Bridge.tr.airplane_radios_title || "Kablosuz Bağlantılar"
+                    color: Qt.rgba(1, 1, 1, 0.65)
+                    font.pixelSize: Math.round(9 * root.s)
+                    font.bold: true
+                }
+
+                Column {
+                    width: parent.width
+                    spacing: 5 * root.s
+
+                    // Wi-Fi Radio Row
+                    Rectangle {
+                        visible: Bridge.wifiPresent
+                        width: parent.width
+                        height: 34 * root.s
+                        radius: 10 * root.s
+                        color: Qt.rgba(1, 1, 1, 0.06)
+
+                        Row {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 10 * root.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 8 * root.s
+                            SysIcon {
+                                kind: Bridge.wifiOn ? "wifi-3" : "wifi-off"
+                                iconColor: Bridge.wifiOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.50)
+                                width: 14 * root.s; height: 14 * root.s
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                            Column {
+                                anchors.verticalCenter: parent.verticalCenter
+                                Text {
+                                    text: Bridge.tr.wifi || "Wi-Fi"
+                                    color: Bridge.textColor
+                                    font.pixelSize: Math.round(10 * root.s)
+                                    font.bold: true
+                                }
+                                Text {
+                                    text: Bridge.wifiOn ? (Bridge.wifiSsid !== "" ? Bridge.wifiSsid : (Bridge.tr.on || "Açık")) : (Bridge.tr.off || "Kapalı")
+                                    color: Qt.rgba(1, 1, 1, 0.56)
+                                    font.pixelSize: Math.round(8 * root.s)
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 48 * root.s; height: 22 * root.s; radius: 11 * root.s
+                            anchors.right: parent.right
+                            anchors.rightMargin: 8 * root.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: Bridge.wifiOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.12)
+                            Text {
+                                anchors.centerIn: parent
+                                text: Bridge.wifiOn ? (Bridge.tr.on || "Açık") : (Bridge.tr.off || "Kapalı")
+                                color: Bridge.wifiOn ? "#0d0e13" : Bridge.textColor
+                                font.pixelSize: Math.round(9 * root.s)
+                                font.bold: true
+                            }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Bridge.toggleWifi() }
+                        }
+                    }
+
+                    // Bluetooth Radio Row
+                    Rectangle {
+                        visible: Bridge.btPresent
+                        width: parent.width
+                        height: 34 * root.s
+                        radius: 10 * root.s
+                        color: Qt.rgba(1, 1, 1, 0.06)
+
+                        Row {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 10 * root.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 8 * root.s
+                            SysIcon {
+                                kind: "bluetooth"
+                                iconColor: Bridge.btOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.50)
+                                width: 14 * root.s; height: 14 * root.s
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                            Column {
+                                anchors.verticalCenter: parent.verticalCenter
+                                Text {
+                                    text: Bridge.tr.bluetooth || "Bluetooth"
+                                    color: Bridge.textColor
+                                    font.pixelSize: Math.round(10 * root.s)
+                                    font.bold: true
+                                }
+                                Text {
+                                    text: Bridge.btOn
+                                        ? (Bridge.btConnectedCount > 0 && Bridge.btConnectedName !== "" ? Bridge.btConnectedName : (Bridge.tr.on || "Açık"))
+                                        : (Bridge.tr.off || "Kapalı")
+                                    color: Qt.rgba(1, 1, 1, 0.56)
+                                    font.pixelSize: Math.round(8 * root.s)
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 48 * root.s; height: 22 * root.s; radius: 11 * root.s
+                            anchors.right: parent.right
+                            anchors.rightMargin: 8 * root.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: Bridge.btOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.12)
+                            Text {
+                                anchors.centerIn: parent
+                                text: Bridge.btOn ? (Bridge.tr.on || "Açık") : (Bridge.tr.off || "Kapalı")
+                                color: Bridge.btOn ? "#0d0e13" : Bridge.textColor
+                                font.pixelSize: Math.round(9 * root.s)
+                                font.bold: true
+                            }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Bridge.toggleBluetooth() }
+                        }
+                    }
+
+                    // Hotspot Radio Row
+                    Rectangle {
+                        visible: Bridge.wifiPresent
+                        width: parent.width
+                        height: 34 * root.s
+                        radius: 10 * root.s
+                        color: Qt.rgba(1, 1, 1, 0.06)
+
+                        Row {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 10 * root.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 8 * root.s
+                            SysIcon {
+                                kind: "hotspot"
+                                iconColor: Bridge.hotspotOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.50)
+                                width: 14 * root.s; height: 14 * root.s
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                            Column {
+                                anchors.verticalCenter: parent.verticalCenter
+                                Text {
+                                    text: Bridge.tr.hotspot || "Hotspot"
+                                    color: Bridge.textColor
+                                    font.pixelSize: Math.round(10 * root.s)
+                                    font.bold: true
+                                }
+                                Text {
+                                    text: Bridge.hotspotOn ? Bridge.hotspotSsid : (Bridge.tr.off || "Kapalı")
+                                    color: Qt.rgba(1, 1, 1, 0.56)
+                                    font.pixelSize: Math.round(8 * root.s)
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 48 * root.s; height: 22 * root.s; radius: 11 * root.s
+                            anchors.right: parent.right
+                            anchors.rightMargin: 8 * root.s
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: Bridge.hotspotOn ? root.accentCol : Qt.rgba(1, 1, 1, 0.12)
+                            Text {
+                                anchors.centerIn: parent
+                                text: Bridge.hotspotOn ? (Bridge.tr.on || "Açık") : (Bridge.tr.off || "Kapalı")
+                                color: Bridge.hotspotOn ? "#0d0e13" : Bridge.textColor
+                                font.pixelSize: Math.round(9 * root.s)
+                                font.bold: true
+                            }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Bridge.toggleHotspot() }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // FLOATING SECONDARY OSD PILL (Shown below pill when Notification or Expanded Media Player is active -> zero overlap!)
@@ -7755,69 +10350,249 @@ Window {
         id: floatingOsdPill
         z: 30
         anchors.horizontalCenter: pill.horizontalCenter
-        y: pill.y + pill.height + (root.expBackCount > 0 ? root.expBackCount * 12 * root.s + 6 : 0) + (root.showFloatingOsd ? 6 * root.s : 0)
+        y: pill.y + pill.height + (root.expBackCount > 0 ? root.expBackCount * 12 * root.s + 6 : 0) + 6 * root.s
         width: 188 * root.s
         height: 30 * root.s
         opacity: root.showFloatingOsd ? 1.0 : 0.0
         visible: opacity > 0.01
-        Behavior on opacity {
-            enabled: !Bridge.reduceMotion
-            NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+        transform: Translate {
+            y: root.showFloatingOsd ? 0 : -6 * root.s
+            Behavior on y {
+                enabled: !Bridge.reduceMotion
+                NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+            }
         }
-        Behavior on y {
+        Behavior on opacity {
             enabled: !Bridge.reduceMotion
             NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
         }
         asynchronous: false
         active: root.showFloatingOsd || opacity > 0.01
         sourceComponent: Rectangle {
+            id: fltOsdBox
             radius: height / 2
             color: Qt.rgba(Bridge.bgColor.r, Bridge.bgColor.g, Bridge.bgColor.b, Bridge.bgOpacity)
             border.width: 1
             border.color: Qt.rgba(1, 1, 1, 0.15)
+            clip: true
 
+            readonly property bool isFill: Bridge.osdStyle === "fill"
+            readonly property bool isCharging: Bridge.sliderIcon === "charging"
+            readonly property bool adjustable: Bridge.sliderIcon === "volume" || Bridge.sliderIcon === "volume-low" || Bridge.sliderIcon === "mute" || Bridge.sliderIcon === "brightness"
+            readonly property color barCol: {
+                if (Bridge.sliderIcon === "mute") return "#f43f5e";
+                if (Bridge.sliderIcon === "charging") return "#22c55e";
+                if (Bridge.sliderIcon === "battery") return Bridge.sliderPct <= 20 ? "#f59e0b" : root.accentCol;
+                if (Bridge.sliderIcon === "brightness") return "#fbbf24";
+                return root.accentCol;
+            }
+            property bool dragging: false
+            property bool settled: false
+            property real targetFrac: Math.max(0.0, Math.min(1.0, Bridge.sliderPct / 100.0))
+            property real chargeSweepFrac: targetFrac
+            property real chargeWaveProg: 0.0
 
-            Row {
+            function startChargeEntrance() {
+                fltChargeFillAnim.stop();
+                if (isCharging && !Bridge.reduceMotion) {
+                    fltChargeFillAnim.from = Math.max(0.0, targetFrac - 0.42);
+                    fltChargeFillAnim.to = targetFrac;
+                    fltChargeFillAnim.start();
+                } else {
+                    chargeSweepFrac = targetFrac;
+                }
+            }
+
+            Component.onCompleted: {
+                startChargeEntrance();
+                Qt.callLater(function() { fltOsdBox.settled = true; });
+            }
+            onIsChargingChanged: startChargeEntrance()
+            onTargetFracChanged: if (!fltChargeFillAnim.running) chargeSweepFrac = targetFrac
+
+            NumberAnimation {
+                id: fltChargeFillAnim
+                target: fltOsdBox
+                property: "chargeSweepFrac"
+                duration: 540
+                easing.type: Easing.OutCubic
+            }
+
+            NumberAnimation {
+                target: fltOsdBox
+                property: "chargeWaveProg"
+                from: 0.0
+                to: 1.0
+                duration: 1150
+                easing.type: Easing.InOutSine
+                loops: Animation.Infinite
+                running: fltOsdBox.isCharging && !Bridge.reduceMotion
+            }
+
+            property real animFrac: isCharging ? chargeSweepFrac : targetFrac
+            Behavior on animFrac {
+                enabled: !Bridge.reduceMotion && !fltOsdBox.dragging && fltOsdBox.settled && !fltOsdBox.isCharging
+                NumberAnimation { duration: 100; easing.type: Easing.OutCubic }
+            }
+
+            // Full-Island Fill backdrop (exact capsule-clipped Canvas -> zero corner overflow at 0..15%!)
+            Canvas {
+                id: fltOsdFillCanvas
+                anchors.fill: parent
+                anchors.margins: 1
+                visible: fltOsdBox.isFill
+                antialiasing: true
+                property real frac: fltOsdBox.animFrac
+                property color col: fltOsdBox.barCol
+                property real rad: Math.max(1, fltOsdBox.radius - 1)
+                property real wave: fltOsdBox.chargeWaveProg
+                property bool charging: fltOsdBox.isCharging
+                onFracChanged: if (visible) requestPaint()
+                onColChanged: if (visible) requestPaint()
+                onRadChanged: if (visible) requestPaint()
+                onWaveChanged: if (visible && charging) requestPaint()
+                onChargingChanged: if (visible) requestPaint()
+                onWidthChanged: if (visible) requestPaint()
+                onHeightChanged: if (visible) requestPaint()
+                onVisibleChanged: if (visible) requestPaint()
+                Component.onCompleted: if (visible) requestPaint()
+                onPaint: {
+                    var ctx = getContext("2d");
+                    ctx.clearRect(0, 0, width, height);
+                    if (frac <= 0.002 || width <= 2 || height <= 2) return;
+                    var r = Math.min(rad, height * 0.5, width * 0.5);
+                    var fillW = Math.max(0, Math.min(width, width * frac));
+
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.moveTo(r, 0);
+                    ctx.lineTo(width - r, 0);
+                    ctx.arcTo(width, 0, width, r, r);
+                    ctx.lineTo(width, height - r);
+                    ctx.arcTo(width, height, width - r, height, r);
+                    ctx.lineTo(r, height);
+                    ctx.arcTo(0, height, 0, height - r, r);
+                    ctx.lineTo(0, r);
+                    ctx.arcTo(0, 0, r, 0, r);
+                    ctx.closePath();
+                    ctx.clip();
+
+                    var grad = ctx.createLinearGradient(0, 0, width, 0);
+                    grad.addColorStop(0.0, Qt.darker(col, 1.14));
+                    grad.addColorStop(1.0, col);
+                    ctx.fillStyle = grad;
+                    ctx.fillRect(0, 0, fillW, height);
+
+                    if (charging && fillW > 6) {
+                        var wx = (wave * 1.4 - 0.2) * fillW;
+                        var sw = Math.max(18 * root.s, fillW * 0.34);
+                        var wGrad = ctx.createLinearGradient(wx - sw, 0, wx + sw, 0);
+                        wGrad.addColorStop(0.0, Qt.rgba(1, 1, 1, 0.0));
+                        wGrad.addColorStop(0.5, Qt.rgba(1, 1, 1, 0.40));
+                        wGrad.addColorStop(1.0, Qt.rgba(1, 1, 1, 0.0));
+                        ctx.fillStyle = wGrad;
+                        ctx.fillRect(0, 0, fillW, height);
+                    }
+
+                    if (frac > 0.02 && frac < 0.99) {
+                        var edgeGrad = ctx.createLinearGradient(Math.max(0, fillW - 6 * root.s), 0, fillW, 0);
+                        edgeGrad.addColorStop(0.0, Qt.rgba(1, 1, 1, 0.0));
+                        edgeGrad.addColorStop(1.0, Qt.rgba(1, 1, 1, 0.28));
+                        ctx.fillStyle = edgeGrad;
+                        ctx.fillRect(Math.max(0, fillW - 6 * root.s), 0, Math.min(fillW, 6 * root.s), height);
+                    }
+                    ctx.restore();
+                }
+            }
+
+            Item {
+                id: fltInner
                 anchors.fill: parent
                 anchors.leftMargin: 12 * root.s
                 anchors.rightMargin: 12 * root.s
-                spacing: 8 * root.s
 
                 SysIcon {
+                    id: fltIcon
                     kind: Bridge.sliderIcon
-                    iconColor: Bridge.sliderIcon === "mute" ? "#f43f5e" : root.accentCol
+                    iconColor: fltOsdBox.isFill
+                        ? (Bridge.sliderIcon === "mute" ? "#ffffff" : (fltOsdBox.animFrac > 0.14 ? "#0d0e13" : fltOsdBox.barCol))
+                        : fltOsdBox.barCol
+                    Behavior on iconColor { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 90 } }
                     width: 14 * root.s
                     height: 14 * root.s
+                    anchors.left: parent.left
                     anchors.verticalCenter: parent.verticalCenter
-                }
-
-                Rectangle {
-                    width: parent.width - 66 * root.s
-                    height: 5 * root.s
-                    radius: 2.5 * root.s
-                    color: Qt.rgba(1, 1, 1, 0.18)
-                    anchors.verticalCenter: parent.verticalCenter
-
-                    Rectangle {
-                        width: parent.width * Math.max(0, Math.min(1, Bridge.sliderPct / 100.0))
-                        height: parent.height
-                        radius: parent.radius
-                        color: Bridge.sliderIcon === "mute" ? "#f43f5e" : root.accentCol
-                        Behavior on width {
-                            enabled: !Bridge.reduceMotion
-                            NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
-                        }
-                    }
                 }
 
                 Text {
+                    id: fltText
                     text: Bridge.sliderText
-                    color: Bridge.textColor
+                    color: fltOsdBox.isFill
+                        ? (Bridge.sliderIcon === "mute" ? "#ffffff" : (fltOsdBox.animFrac > 0.78 ? "#0d0e13" : Bridge.textColor))
+                        : Bridge.textColor
+                    Behavior on color { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 90 } }
                     font.pixelSize: 10.5 * root.s
                     font.bold: true
-                    width: 34 * root.s
-                    horizontalAlignment: Text.AlignRight
+                    anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
+                    horizontalAlignment: Text.AlignRight
+                }
+
+                Rectangle {
+                    id: fltTrack
+                    visible: !fltOsdBox.isFill
+                    anchors.left: fltIcon.right
+                    anchors.right: fltText.left
+                    anchors.leftMargin: 8 * root.s
+                    anchors.rightMargin: 8 * root.s
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: (fltMouse.containsMouse || fltOsdBox.dragging) ? 6.5 * root.s : 5 * root.s
+                    Behavior on height { enabled: !Bridge.reduceMotion; NumberAnimation { duration: 100; easing.type: Easing.OutCubic } }
+                    radius: height / 2
+                    color: Qt.rgba(1, 1, 1, 0.18)
+                    clip: true
+
+                    Rectangle {
+                        width: parent.width * fltOsdBox.animFrac
+                        height: parent.height
+                        radius: parent.radius
+                        color: fltOsdBox.barCol
+                    }
+                }
+            }
+
+            MouseArea {
+                id: fltMouse
+                anchors.fill: parent
+                enabled: fltOsdBox.adjustable
+                hoverEnabled: true
+                preventStealing: true
+                cursorShape: Qt.PointingHandCursor
+                function applyX(mx) {
+                    var ratio;
+                    if (fltOsdBox.isFill) {
+                        ratio = mx / Math.max(1, width);
+                    } else {
+                        var left = fltInner.x + fltTrack.x;
+                        var span = Math.max(1, fltTrack.width);
+                        ratio = (mx - left) / span;
+                    }
+                    var pct = Math.round(Math.max(0.0, Math.min(1.0, ratio)) * 100);
+                    Bridge.setOsdSliderValue(pct);
+                }
+                onPressed: function(mouse) {
+                    fltOsdBox.dragging = true;
+                    applyX(mouse.x);
+                }
+                onPositionChanged: function(mouse) {
+                    if (pressed) applyX(mouse.x);
+                }
+                onReleased: fltOsdBox.dragging = false
+                onCanceled: fltOsdBox.dragging = false
+                onWheel: function(wheel) {
+                    var step = wheel.angleDelta.y > 0 ? 4 : -4;
+                    Bridge.setOsdSliderValue(Bridge.sliderPct + step);
+                    wheel.accepted = true;
                 }
             }
         }
@@ -7834,7 +10609,7 @@ Window {
         property bool isEdgeFx: true
         visible: true
         property real thick: Math.max(1, Math.min(10, Bridge.dndGlowThickness || 3))
-        property real padPx: (10 + thick * 1.4) * root.s
+        property real padPx: Math.ceil((6 + thick * 1.4) * root.s)
         x: pill.x - padPx
         y: pill.y - padPx
         width: pill.width + padPx * 2
@@ -7845,47 +10620,57 @@ Window {
         // Effect 1: BREATHE (EDGE) — Smooth breathing luminous dual-halo around the pill perimeter
         Rectangle {
             visible: dndEdgeGlowOverlay.fx === "breathe_edge"
+            antialiasing: true
             anchors.centerIn: parent
             property real breath: 0.5 - 0.5 * Math.cos(root.dndGlowProg * Math.PI * 2)
-            width: pill.width + dndEdgeGlowOverlay.thick * (1.0 + 0.8 * breath) * root.s
-            height: pill.height + dndEdgeGlowOverlay.thick * (1.0 + 0.8 * breath) * root.s
-            radius: pill.radius + dndEdgeGlowOverlay.thick * (0.5 + 0.4 * breath) * root.s
+            property real expand: Math.min(dndEdgeGlowOverlay.padPx * 1.2, dndEdgeGlowOverlay.thick * (0.8 + 0.55 * breath) * root.s)
+            width: pill.width + expand
+            height: pill.height + expand
+            radius: Math.min(width * 0.5, height * 0.5, pill.radius + expand * 0.5)
             color: "transparent"
-            border.width: dndEdgeGlowOverlay.thick * (0.55 + 0.55 * breath) * root.s
+            border.width: Math.max(1.0, dndEdgeGlowOverlay.thick * (0.55 + 0.45 * breath) * root.s)
             border.color: Qt.rgba(dndEdgeGlowOverlay.c1.r, dndEdgeGlowOverlay.c1.g, dndEdgeGlowOverlay.c1.b, (0.45 + 0.50 * breath) * root.dndGlowAlpha)
         }
         Rectangle {
             visible: dndEdgeGlowOverlay.fx === "breathe_edge"
+            antialiasing: true
             anchors.centerIn: parent
             property real breath: 0.5 - 0.5 * Math.cos(root.dndGlowProg * Math.PI * 2)
-            width: pill.width + (dndEdgeGlowOverlay.thick * (2.2 + 1.0 * breath) + 3) * root.s
-            height: pill.height + (dndEdgeGlowOverlay.thick * (2.2 + 1.0 * breath) + 3) * root.s
-            radius: pill.radius + (dndEdgeGlowOverlay.thick * (1.1 + 0.5 * breath) + 1.5) * root.s
+            property real expand: Math.min(dndEdgeGlowOverlay.padPx * 1.9, (dndEdgeGlowOverlay.thick * (1.5 + 0.7 * breath) + 2.5) * root.s)
+            width: pill.width + expand
+            height: pill.height + expand
+            radius: Math.min(width * 0.5, height * 0.5, pill.radius + expand * 0.5)
             color: "transparent"
-            border.width: dndEdgeGlowOverlay.thick * (0.45 + 0.45 * breath) * root.s
-            border.color: Qt.rgba(dndEdgeGlowOverlay.c2.r, dndEdgeGlowOverlay.c2.g, dndEdgeGlowOverlay.c2.b, (0.20 + 0.30 * breath) * root.dndGlowAlpha)
+            border.width: Math.max(1.0, dndEdgeGlowOverlay.thick * (0.40 + 0.35 * breath) * root.s)
+            border.color: Qt.rgba(dndEdgeGlowOverlay.c2.r, dndEdgeGlowOverlay.c2.g, dndEdgeGlowOverlay.c2.b, (0.18 + 0.28 * breath) * root.dndGlowAlpha)
         }
 
-        // Effect 2: ORBIT — Glowing colored comet racing around the rounded island border
+        // Effect 2: ORBIT — Seamless glowing dual-comet racing around the rounded island border
         Canvas {
             id: dndOrbitCanvas
-            width: visible ? parent.width : 0
-            height: visible ? parent.height : 0
+            anchors.fill: parent
+            antialiasing: true
             visible: dndEdgeGlowOverlay.visible && dndEdgeGlowOverlay.fx === "orbit"
             property real prog: root.dndGlowProg
             property real alp: root.dndGlowAlpha
+            property real rad: pill.radius
             onProgChanged: if (visible) requestPaint()
             onAlpChanged: if (visible) requestPaint()
+            onRadChanged: if (visible) requestPaint()
+            onWidthChanged: if (visible) requestPaint()
+            onHeightChanged: if (visible) requestPaint()
+            Component.onCompleted: if (visible) requestPaint()
             onPaint: {
                 var ctx = getContext("2d");
                 ctx.clearRect(0, 0, width, height);
-                if (alp <= 0.01) return;
-                var pad = dndEdgeGlowOverlay.padPx - 1.0 * root.s;
+                if (alp <= 0.005 || width <= 4 || height <= 4) return;
+                var pad = dndEdgeGlowOverlay.padPx - 0.5 * root.s;
                 var th = dndEdgeGlowOverlay.thick * root.s;
                 var w = Math.max(8, width - pad * 2);
                 var h = Math.max(8, height - pad * 2);
-                var r = Math.min(pill.radius + 1 * root.s, h / 2);
-                var perim = 2 * (w - 2 * r) + 2 * (h - 2 * r) + 2 * Math.PI * r;
+                var r = Math.min(rad + 0.5 * root.s, h / 2, w / 2);
+                var perim = Math.max(1, 2 * (w - 2 * r) + 2 * (h - 2 * r) + 2 * Math.PI * r);
+
                 ctx.save();
                 ctx.beginPath();
                 ctx.moveTo(pad + r, pad);
@@ -7901,54 +10686,87 @@ Window {
 
                 var c1 = dndEdgeGlowOverlay.c1;
                 var c2 = dndEdgeGlowOverlay.c2;
-                ctx.strokeStyle = Qt.rgba(c1.r, c1.g, c1.b, 0.22 * alp);
-                ctx.lineWidth = Math.max(1.0, th * 0.65);
+
+                // Subtle ambient perimeter ring
+                ctx.setLineDash([]);
+                ctx.strokeStyle = Qt.rgba(c1.r, c1.g, c1.b, 0.20 * alp);
+                ctx.lineWidth = Math.max(1.0, th * 0.55);
                 ctx.stroke();
 
-                var arcLen = Math.max(24 * root.s, perim * 0.28);
-                ctx.setLineDash([arcLen, perim]);
-                ctx.lineDashOffset = -prog * perim * 2.0;
+                // Seamless dash period: arcLen + gap === perim (zero jump/teleport!)
+                var arcLen = Math.min(perim * 0.34, Math.max(20 * root.s, perim * 0.24));
+                var gap = Math.max(1.0, perim - arcLen);
+                var offset1 = -prog * perim * 2.0;
+                var offset2 = offset1 - perim * 0.5;
+                ctx.lineCap = "round";
+
+                // Comet 1 soft bloom + bright core
+                ctx.setLineDash([arcLen, gap]);
+                ctx.lineDashOffset = offset1;
+                ctx.strokeStyle = Qt.rgba(c1.r, c1.g, c1.b, 0.30 * alp);
+                ctx.lineWidth = th * 2.1;
+                ctx.stroke();
+
                 ctx.strokeStyle = Qt.rgba(c1.r, c1.g, c1.b, 0.96 * alp);
                 ctx.lineWidth = th;
-                ctx.lineCap = "round";
                 ctx.stroke();
 
-                ctx.lineDashOffset = -(prog * perim * 2.0 + perim * 0.5);
-                ctx.strokeStyle = Qt.rgba(c2.r, c2.g, c2.b, 0.78 * alp);
-                ctx.lineWidth = Math.max(1.0, th * 0.82);
+                // Comet 2 (opposite side) soft bloom + core
+                ctx.lineDashOffset = offset2;
+                ctx.strokeStyle = Qt.rgba(c2.r, c2.g, c2.b, 0.26 * alp);
+                ctx.lineWidth = th * 1.85;
                 ctx.stroke();
+
+                ctx.strokeStyle = Qt.rgba(c2.r, c2.g, c2.b, 0.85 * alp);
+                ctx.lineWidth = Math.max(1.0, th * 0.85);
+                ctx.stroke();
+
                 ctx.restore();
             }
         }
 
-        // Effect 3: SHIMMER (EDGE) — Dual-color gradient flow sweeping across the pill border
+        // Effect 3: SHIMMER (EDGE) — Luminous dual-color gradient flow sweeping across the pill border
         Canvas {
             id: dndShimmerCanvas
-            width: visible ? parent.width : 0
-            height: visible ? parent.height : 0
+            anchors.fill: parent
+            antialiasing: true
             visible: dndEdgeGlowOverlay.visible && dndEdgeGlowOverlay.fx === "shimmer_edge"
             property real prog: root.dndGlowProg
             property real alp: root.dndGlowAlpha
+            property real rad: pill.radius
             onProgChanged: if (visible) requestPaint()
             onAlpChanged: if (visible) requestPaint()
+            onRadChanged: if (visible) requestPaint()
+            onWidthChanged: if (visible) requestPaint()
+            onHeightChanged: if (visible) requestPaint()
+            Component.onCompleted: if (visible) requestPaint()
             onPaint: {
                 var ctx = getContext("2d");
                 ctx.clearRect(0, 0, width, height);
-                if (alp <= 0.01) return;
-                var pad = dndEdgeGlowOverlay.padPx - 1.0 * root.s;
+                if (alp <= 0.005 || width <= 4 || height <= 4) return;
+                var pad = dndEdgeGlowOverlay.padPx - 0.5 * root.s;
                 var th = dndEdgeGlowOverlay.thick * root.s;
                 var w = Math.max(8, width - pad * 2);
                 var h = Math.max(8, height - pad * 2);
-                var r = Math.min(pill.radius + 1 * root.s, h / 2);
+                var r = Math.min(rad + 0.5 * root.s, h / 2, w / 2);
                 var c1 = dndEdgeGlowOverlay.c1;
                 var c2 = dndEdgeGlowOverlay.c2;
-                var shift = (prog * 2.4 - 0.7) * w;
-                var grad = ctx.createLinearGradient(pad + shift - w * 0.5, pad, pad + shift + w * 0.5, pad + h);
-                grad.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.25 * alp));
+                var shift = (prog * 2.2 - 0.6) * w;
+
+                var bloomGrad = ctx.createLinearGradient(pad + shift - w * 0.55, pad, pad + shift + w * 0.55, pad + h);
+                bloomGrad.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.08 * alp));
+                bloomGrad.addColorStop(0.35, Qt.rgba(c1.r, c1.g, c1.b, 0.32 * alp));
+                bloomGrad.addColorStop(0.52, Qt.rgba(1.0, 1.0, 1.0, 0.26 * alp));
+                bloomGrad.addColorStop(0.72, Qt.rgba(c2.r, c2.g, c2.b, 0.32 * alp));
+                bloomGrad.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.08 * alp));
+
+                var grad = ctx.createLinearGradient(pad + shift - w * 0.55, pad, pad + shift + w * 0.55, pad + h);
+                grad.addColorStop(0.0, Qt.rgba(c1.r, c1.g, c1.b, 0.22 * alp));
                 grad.addColorStop(0.35, Qt.rgba(c1.r, c1.g, c1.b, 0.96 * alp));
-                grad.addColorStop(0.55, Qt.rgba(1.0, 1.0, 1.0, 0.85 * alp));
-                grad.addColorStop(0.75, Qt.rgba(c2.r, c2.g, c2.b, 0.96 * alp));
-                grad.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.25 * alp));
+                grad.addColorStop(0.52, Qt.rgba(1.0, 1.0, 1.0, 0.88 * alp));
+                grad.addColorStop(0.72, Qt.rgba(c2.r, c2.g, c2.b, 0.96 * alp));
+                grad.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.22 * alp));
+
                 ctx.save();
                 ctx.beginPath();
                 ctx.moveTo(pad + r, pad);
@@ -7961,6 +10779,11 @@ Window {
                 ctx.lineTo(pad, pad + r);
                 ctx.arcTo(pad, pad, pad + r, pad, r);
                 ctx.closePath();
+
+                ctx.strokeStyle = bloomGrad;
+                ctx.lineWidth = th * 2.1;
+                ctx.stroke();
+
                 ctx.strokeStyle = grad;
                 ctx.lineWidth = th;
                 ctx.stroke();

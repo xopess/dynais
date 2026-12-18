@@ -160,6 +160,13 @@ void SettingsQtBridge::importBackupDialog() {
 
 void SettingsQtBridge::createQuickSnapshot() { callRust("createQuickSnapshot"); }
 void SettingsQtBridge::restoreLatestSnapshot() { callRust("restoreLatestSnapshot"); }
+void SettingsQtBridge::restartService() {
+    if (m_saveTimer.isActive()) {
+        m_saveTimer.stop();
+        callRust("flushConfig");
+    }
+    callRust("restartService");
+}
 void SettingsQtBridge::checkUpdate() { callRust("checkUpdate"); }
 void SettingsQtBridge::installUpdate() { callRust("installUpdate"); }
 void SettingsQtBridge::sendPreviewCmd(const QString &cmd, const QString &a1, const QString &a2) {
@@ -235,7 +242,7 @@ int qt_run_settings_app(
 ) {
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("dynais-settings"));
-    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "3.1.0"));
+    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "4.0.0"));
     app.setDesktopFileName(QStringLiteral("dynais-settings"));
     app.setStyle(QStringLiteral("Fusion"));
 

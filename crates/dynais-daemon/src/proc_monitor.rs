@@ -171,25 +171,54 @@ fn memory_pct(meminfo: &str) -> Option<i32> {
     (total != 0).then(|| (total.saturating_sub(available) as f64 / total as f64 * 100.0).round() as i32)
 }
 
-pub fn read_sys_metrics(prev_cpu: &mut (u64, u64)) -> (i32, bool, i32, i32) {
+pub fn read_battery_power_state() -> Option<(i32, bool)> {
+    let entries = fs::read_dir("/sys/class/power_supply").ok()?;
+    let mut found_bat = false;
     let mut bat_pct = 100;
     let mut bat_charging = false;
-    if let Ok(supplies) = fs::read_dir("/sys/class/power_supply") {
-        for entry in supplies.flatten() {
-            if entry.file_name().to_string_lossy().starts_with("BAT") {
-                let path = entry.path();
-                if let Ok(capacity) = fs::read_to_string(path.join("capacity")) {
-                    if let Ok(value) = capacity.trim().parse::<i32>() {
-                        bat_pct = value.clamp(0, 100);
-                    }
+    let mut ac_online = false;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ptype = fs::read_to_string(path.join("type"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let name = entry.file_name().to_string_lossy().to_string();
+
+        if ptype == "battery" || name.starts_with("BAT") {
+            let scope = fs::read_to_string(path.join("scope"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if scope == "device" {
+                continue;
+            }
+            if let Ok(capacity) = fs::read_to_string(path.join("capacity")) {
+                if let Ok(value) = capacity.trim().parse::<i32>() {
+                    bat_pct = value.clamp(0, 100);
+                    found_bat = true;
                 }
-                if let Ok(status) = fs::read_to_string(path.join("status")) {
-                    bat_charging = status.trim().eq_ignore_ascii_case("charging");
+            }
+            if let Ok(status) = fs::read_to_string(path.join("status")) {
+                if status.trim().eq_ignore_ascii_case("charging") {
+                    bat_charging = true;
                 }
-                break;
+            }
+        } else if ptype == "mains" || ptype.starts_with("usb") {
+            if let Ok(online) = fs::read_to_string(path.join("online")) {
+                if online.trim() == "1" {
+                    ac_online = true;
+                }
             }
         }
     }
+
+    found_bat.then_some((bat_pct, bat_charging || ac_online))
+}
+
+pub fn read_sys_metrics(prev_cpu: &mut (u64, u64)) -> (i32, bool, i32, i32) {
+    let (bat_pct, bat_charging) = read_battery_power_state().unwrap_or((100, false));
 
     let ram_pct = fs::read_to_string("/proc/meminfo")
         .ok()
@@ -655,6 +684,7 @@ pub struct X11PointerPosition {
     pub width: i32,
     pub height: i32,
     pub buttons: u32,
+    pub child_window: u64,
 }
 
 pub struct CursorProbe {
@@ -903,6 +933,7 @@ impl X11Display {
                 width,
                 height,
                 buttons: mask,
+                child_window: child as u64,
             })
         }
     }

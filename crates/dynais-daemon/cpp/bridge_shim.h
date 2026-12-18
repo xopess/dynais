@@ -45,6 +45,13 @@ class DynaisQtBridge : public QObject {
     // State & Submenu & Fullscreen
     Q_PROPERTY(QString mode READ mode NOTIFY stateChanged)
     Q_PROPERTY(QString ccSubMenu READ ccSubMenu NOTIFY stateChanged)
+    Q_PROPERTY(QString wifiError READ wifiError NOTIFY wifiListChanged)
+    Q_PROPERTY(bool wifiConnecting READ wifiConnecting NOTIFY wifiListChanged)
+    Q_PROPERTY(bool wifiPresent READ wifiPresent NOTIFY systemChanged)
+    Q_PROPERTY(bool wiredAvailable READ wiredAvailable NOTIFY systemChanged)
+    Q_PROPERTY(bool wiredConnected READ wiredConnected NOTIFY systemChanged)
+    Q_PROPERTY(bool btPresent READ btPresent NOTIFY systemChanged)
+    Q_PROPERTY(QVariantList ccHiddenTiles READ ccHiddenTiles NOTIFY ccLayoutChanged)
     Q_PROPERTY(QString wifiPasswordSsid READ wifiPasswordSsid NOTIFY wifiListChanged)
     Q_PROPERTY(QVariantList wifiNetworks READ wifiNetworks NOTIFY wifiListChanged)
     Q_PROPERTY(QVariantList btDevices READ btDevices NOTIFY btListChanged)
@@ -76,6 +83,7 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(QString sliderText READ sliderText NOTIFY stateChanged)
     Q_PROPERTY(bool osdPopupActive READ osdPopupActive NOTIFY stateChanged)
     Q_PROPERTY(QString dndGlowEffect READ dndGlowEffect NOTIFY configChanged)
+    Q_PROPERTY(QString osdStyle READ osdStyle NOTIFY configChanged)
     Q_PROPERTY(int dndGlowThickness READ dndGlowThickness NOTIFY configChanged)
     Q_PROPERTY(int dndGlowSpeedMs READ dndGlowSpeedMs NOTIFY configChanged)
     Q_PROPERTY(QString dndGlowColor1 READ dndGlowColor1 NOTIFY stateChanged)
@@ -91,6 +99,11 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(int notifDbusId READ notifDbusId NOTIFY stateChanged)
     Q_PROPERTY(QVariantList notifActions READ notifActions NOTIFY stateChanged)
     Q_PROPERTY(bool notifClickActivate READ notifClickActivate NOTIFY configChanged)
+    Q_PROPERTY(QString sudoPromptTitle READ sudoPromptTitle NOTIFY stateChanged)
+    Q_PROPERTY(QString sudoPromptSubtitle READ sudoPromptSubtitle NOTIFY stateChanged)
+    Q_PROPERTY(QString sudoPromptError READ sudoPromptError NOTIFY stateChanged)
+    Q_PROPERTY(bool sudoPromptBusy READ sudoPromptBusy NOTIFY stateChanged)
+    Q_PROPERTY(bool distroUpdateRunning READ distroUpdateRunning NOTIFY stateChanged)
 
     // Media & Multi-Task Dynamic Island
     Q_PROPERTY(bool hasMedia READ hasMedia NOTIFY mediaChanged)
@@ -107,6 +120,10 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(QString trackLenText READ trackLenText NOTIFY mediaProgressChanged)
     Q_PROPERTY(double trackProgressRatio READ trackProgressRatio NOTIFY mediaProgressChanged)
 
+    Q_PROPERTY(QVariantMap progressTask READ progressTask NOTIFY progressChanged)
+    Q_PROPERTY(QString progressEdgeEffect READ progressEdgeEffect NOTIFY configChanged)
+    Q_PROPERTY(QString progressEffect READ progressEffect NOTIFY configChanged)
+    Q_PROPERTY(QString progressColor READ progressColor NOTIFY configChanged)
     Q_PROPERTY(QString primaryTaskKind READ primaryTaskKind NOTIFY mediaChanged)
     Q_PROPERTY(QVariantList secondaryTasks READ secondaryTasks NOTIFY mediaChanged)
     Q_PROPERTY(bool expandedShowClock READ expandedShowClock NOTIFY mediaChanged)
@@ -128,11 +145,17 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(int btBatteryPct READ btBatteryPct NOTIFY systemChanged)
     Q_PROPERTY(bool darkTheme READ darkTheme NOTIFY systemChanged)
     Q_PROPERTY(bool hotspotOn READ hotspotOn NOTIFY systemChanged)
+    Q_PROPERTY(QString hotspotSsid READ hotspotSsid NOTIFY systemChanged)
+    Q_PROPERTY(QString hotspotPassword READ hotspotPassword NOTIFY systemChanged)
+    Q_PROPERTY(QString hotspotError READ hotspotError NOTIFY systemChanged)
+    Q_PROPERTY(bool hotspotBusy READ hotspotBusy NOTIFY systemChanged)
     Q_PROPERTY(bool nightLightOn READ nightLightOn NOTIFY systemChanged)
     Q_PROPERTY(bool caffeineOn READ caffeineOn NOTIFY systemChanged)
+    Q_PROPERTY(int caffeineRemainingMin READ caffeineRemainingMin NOTIFY systemChanged)
     Q_PROPERTY(QString powerProfile READ powerProfile NOTIFY systemChanged)
     Q_PROPERTY(bool airplaneOn READ airplaneOn NOTIFY systemChanged)
     Q_PROPERTY(bool dndOn READ dndOn NOTIFY systemChanged)
+    Q_PROPERTY(int dndRemainingMin READ dndRemainingMin NOTIFY systemChanged)
     Q_PROPERTY(int batPct READ batPct NOTIFY systemChanged)
     Q_PROPERTY(bool batCharging READ batCharging NOTIFY systemChanged)
     Q_PROPERTY(int cpuPct READ cpuPct NOTIFY systemChanged)
@@ -172,6 +195,7 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(int ccBtnAnimSpeedMs READ ccBtnAnimSpeedMs NOTIFY configChanged)
     Q_PROPERTY(QVariantList displayOutputs READ displayOutputs NOTIFY displayListChanged)
     Q_PROPERTY(bool displayScanning READ displayScanning NOTIFY displayListChanged)
+    Q_PROPERTY(bool displayChangeFailed READ displayChangeFailed NOTIFY displayListChanged)
     Q_PROPERTY(int displayConfirmSec READ displayConfirmSec NOTIFY displayListChanged)
     Q_PROPERTY(bool clock24h READ clock24h NOTIFY configChanged)
     Q_PROPERTY(QString clockFontUrl READ clockFontUrl NOTIFY configChanged)
@@ -237,6 +261,13 @@ public:
 
     QString mode() const { return strProp(QStringLiteral("mode"), QStringLiteral("idle")); }
     QString ccSubMenu() const { return strProp(QStringLiteral("ccSubMenu")); }
+    QString wifiError() const { return strProp(QStringLiteral("wifiError")); }
+    bool wifiConnecting() const { return boolProp(QStringLiteral("wifiConnecting")); }
+    bool wifiPresent() const { return boolProp(QStringLiteral("wifiPresent")); }
+    bool wiredAvailable() const { return boolProp(QStringLiteral("wiredAvailable")); }
+    bool wiredConnected() const { return boolProp(QStringLiteral("wiredConnected")); }
+    bool btPresent() const { return boolProp(QStringLiteral("btPresent")); }
+    QVariantList ccHiddenTiles() const { return listProp(QStringLiteral("ccHiddenTiles")); }
     QString wifiPasswordSsid() const { return strProp(QStringLiteral("wifiPasswordSsid")); }
     QVariantList wifiNetworks() const { return listProp(QStringLiteral("wifiNetworks")); }
     QVariantList btDevices() const { return listProp(QStringLiteral("btDevices")); }
@@ -267,6 +298,7 @@ public:
     QString sliderText() const { return strProp(QStringLiteral("sliderText"), QStringLiteral("75%")); }
     bool osdPopupActive() const { return boolProp(QStringLiteral("osdPopupActive")); }
     QString dndGlowEffect() const { return strProp(QStringLiteral("dndGlowEffect"), QStringLiteral("breathe_inner")); }
+    QString osdStyle() const { return strProp(QStringLiteral("osdStyle"), QStringLiteral("classic")); }
     int dndGlowThickness() const { return intProp(QStringLiteral("dndGlowThickness"), 3); }
     int dndGlowSpeedMs() const { return intProp(QStringLiteral("dndGlowSpeedMs"), 2100); }
     QString dndGlowColor1() const { return strProp(QStringLiteral("dndGlowColor1"), QStringLiteral("#89b4fa")); }
@@ -282,6 +314,11 @@ public:
     int notifDbusId() const { return intProp(QStringLiteral("notifDbusId")); }
     QVariantList notifActions() const { return listProp(QStringLiteral("notifActions")); }
     bool notifClickActivate() const { return boolProp(QStringLiteral("notifClickActivate"), true); }
+    QString sudoPromptTitle() const { return strProp(QStringLiteral("sudoPromptTitle")); }
+    QString sudoPromptSubtitle() const { return strProp(QStringLiteral("sudoPromptSubtitle")); }
+    QString sudoPromptError() const { return strProp(QStringLiteral("sudoPromptError")); }
+    bool sudoPromptBusy() const { return boolProp(QStringLiteral("sudoPromptBusy")); }
+    bool distroUpdateRunning() const { return boolProp(QStringLiteral("distroUpdateRunning")); }
 
     bool hasMedia() const { return boolProp(QStringLiteral("hasMedia")); }
     bool isPlaying() const { return boolProp(QStringLiteral("isPlaying")); }
@@ -297,6 +334,10 @@ public:
     QString trackLenText() const { return strProp(QStringLiteral("trackLenText"), QStringLiteral("00:00")); }
     double trackProgressRatio() const { return dblProp(QStringLiteral("trackProgressRatio")); }
 
+    QVariantMap progressTask() const { return mapProp(QStringLiteral("progressTask")); }
+    QString progressEdgeEffect() const { return strProp(QStringLiteral("progressEdgeEffect"), QStringLiteral("none")); }
+    QString progressEffect() const { return strProp(QStringLiteral("progressEffect"), QStringLiteral("gradient")); }
+    QString progressColor() const { return strProp(QStringLiteral("progressColor")); }
     QString primaryTaskKind() const { return strProp(QStringLiteral("primaryTaskKind"), QStringLiteral("clock")); }
     QVariantList secondaryTasks() const { return listProp(QStringLiteral("secondaryTasks")); }
     bool expandedShowClock() const { return boolProp(QStringLiteral("expandedShowClock")); }
@@ -317,11 +358,17 @@ public:
     int btBatteryPct() const { return intProp(QStringLiteral("btBatteryPct"), -1); }
     bool darkTheme() const { return boolProp(QStringLiteral("darkTheme"), true); }
     bool hotspotOn() const { return boolProp(QStringLiteral("hotspotOn")); }
+    QString hotspotSsid() const { return strProp(QStringLiteral("hotspotSsid"), QStringLiteral("DynaIS-Hotspot")); }
+    QString hotspotPassword() const { return strProp(QStringLiteral("hotspotPassword")); }
+    QString hotspotError() const { return strProp(QStringLiteral("hotspotError")); }
+    bool hotspotBusy() const { return boolProp(QStringLiteral("hotspotBusy")); }
     bool nightLightOn() const { return boolProp(QStringLiteral("nightLightOn")); }
     bool caffeineOn() const { return boolProp(QStringLiteral("caffeineOn")); }
+    int caffeineRemainingMin() const { return intProp(QStringLiteral("caffeineRemainingMin"), 0); }
     QString powerProfile() const { return strProp(QStringLiteral("powerProfile"), QStringLiteral("balanced")); }
     bool airplaneOn() const { return boolProp(QStringLiteral("airplaneOn")); }
     bool dndOn() const { return boolProp(QStringLiteral("dndOn")); }
+    int dndRemainingMin() const { return intProp(QStringLiteral("dndRemainingMin"), 0); }
     int batPct() const { return intProp(QStringLiteral("batPct"), 100); }
     bool batCharging() const { return boolProp(QStringLiteral("batCharging")); }
     int cpuPct() const { return intProp(QStringLiteral("cpuPct")); }
@@ -360,6 +407,7 @@ public:
     int ccBtnAnimSpeedMs() const { return intProp(QStringLiteral("ccBtnAnimSpeedMs"), 240); }
     QVariantList displayOutputs() const { return listProp(QStringLiteral("displayOutputs")); }
     bool displayScanning() const { return boolProp(QStringLiteral("displayScanning")); }
+    bool displayChangeFailed() const { return boolProp(QStringLiteral("displayChangeFailed")); }
     int displayConfirmSec() const { return intProp(QStringLiteral("displayConfirmSec"), 0); }
     bool clock24h() const { return boolProp(QStringLiteral("clock24h"), true); }
     QString clockFontUrl() const { return strProp(QStringLiteral("clockFontUrl")); }
@@ -399,6 +447,7 @@ public:
     void setKWinFullscreenInfo(bool isFs, const QString &winClass, const QString &window, int pid, bool inZone);
     void setGnomeFullscreenInfo(bool isFs, const QString &winClass, const QString &window, int pid, bool inZone);
     void setGnomeBridgeDisabled();
+    void onGnomeBrightnessChanged(int pct);
     Q_INVOKABLE void setCursorPeek(bool peek);
     Q_INVOKABLE void setDesktopFocused(bool focused);
     Q_INVOKABLE void requestWindowActivate();
@@ -421,10 +470,12 @@ public:
     Q_INVOKABLE void activateHistoryNotification(int histId);
     Q_INVOKABLE void removeNotification(int notifId);
     Q_INVOKABLE void clearNotifications();
+    Q_INVOKABLE void submitSudoPassword(const QString &password);
+    Q_INVOKABLE void cancelSudoPrompt();
 
     Q_INVOKABLE void calChangeMonth(int delta);
     Q_INVOKABLE void calSelectDate(const QString &dateStr);
-    Q_INVOKABLE void calAddEvent(const QString &timeStr, const QString &title);
+    Q_INVOKABLE void calAddEvent(const QString &timeStr, const QString &title, int remindBeforeMin = -1);
     Q_INVOKABLE void calToggleEventDone(int eventId);
     Q_INVOKABLE void calRemoveEvent(int eventId);
     Q_INVOKABLE void setCalInputActive(bool active);
@@ -451,7 +502,10 @@ public:
     Q_INVOKABLE void setWifiPasswordSsid(const QString &ssid);
     Q_INVOKABLE void scanWifi(bool forceRescan = false);
     Q_INVOKABLE void clickWifiNetwork(const QString &ssid, bool connected, bool needsPassword);
-    Q_INVOKABLE void connectWifiWithPassword(const QString &ssid, const QString &password);
+    Q_INVOKABLE void connectWifi(const QString &ssid, const QVariantMap &form) { callRust("connectWifi", {ssid, form}); }
+    Q_INVOKABLE void toggleShortcutVisibility(int index) { callRust("toggleShortcutVisibility", {index}); }
+    Q_INVOKABLE void toggleWired() { callRust("toggleWired"); }
+    Q_INVOKABLE void toggleCcTileVisibility(const QString &id) { callRust("toggleCcTileVisibility", {id}); }
     Q_INVOKABLE void scanBluetooth(bool forceRescan = false);
     Q_INVOKABLE void toggleBtDevice(const QString &mac, bool connected);
     Q_INVOKABLE void refreshAudioDevices();
@@ -460,11 +514,20 @@ public:
     Q_INVOKABLE void setMicVolume(int pct);
     Q_INVOKABLE void toggleMicMute();
     Q_INVOKABLE void refreshDisplays();
+    Q_INVOKABLE void setDisplayOption(const QString &output, const QString &option) { callRust("setDisplayOption", {output, option}); }
     Q_INVOKABLE void applyDisplayConfig(const QString &backend, const QString &outputName, const QString &resWh, double hz, const QString &modeId, const QString &rotation);
     Q_INVOKABLE void confirmDisplayChange();
     Q_INVOKABLE void revertDisplayChange();
     Q_INVOKABLE void toggleCaffeine();
+    Q_INVOKABLE void setCaffeineTimer(int minutes);
     Q_INVOKABLE void cyclePowerProfile();
+    Q_INVOKABLE void setPowerProfile(const QString &profile);
+    Q_INVOKABLE void setDndTimer(int minutes);
+    Q_INVOKABLE void setDndGlowEffect(const QString &effect);
+    Q_INVOKABLE void previewDndGlow();
+    Q_INVOKABLE void startHotspotWithConfig(const QString &ssid, const QString &password);
+    Q_INVOKABLE void stopHotspot();
+    Q_INVOKABLE void setHotspotInputActive(bool active);
 
     Q_INVOKABLE void openGuiSettings();
     Q_INVOKABLE void launchShortcut(const QString &cmd);
@@ -473,6 +536,7 @@ public:
     Q_INVOKABLE void setSystemVolume(int pct);
     Q_INVOKABLE void toggleMute();
     Q_INVOKABLE void setSystemBrightness(int pct);
+    Q_INVOKABLE void setOsdSliderValue(int pct);
     Q_INVOKABLE void toggleWifi();
     Q_INVOKABLE void toggleBluetooth();
     Q_INVOKABLE void toggleDarkTheme();
@@ -496,6 +560,7 @@ signals:
     void stateChanged();
     void configChanged();
     void mediaChanged();
+    void progressChanged();
     void mediaProgressChanged();
     void systemChanged();
     void shortcutsChanged();
@@ -522,9 +587,13 @@ private slots:
     void scheduleLayerSurfaceRecovery();
     void onKGlobalAccelPressed(const QString &componentUnique, const QString &actionUnique, qlonglong timestamp);
     void onKdeBrightnessChanged(int value);
+    void onGnomePowerPropsChanged(const QString &iface, const QVariantMap &changed, const QStringList &invalidated);
 
 private:
+    void restartAfterDisplayPreview(double previousHz);
     void callRust(const char *method, const QVariantList &args = QVariantList());
+    QScreen *preferredScreen() const;
+    QString m_primaryOutput;
     void syncMediaTimer();
     bool m_mediaWatchStarted = false;
     void syncGamescopeInput();
@@ -573,6 +642,7 @@ public slots:
         m_bridge->setGnomeFullscreenInfo(isFs, winClass, window, pid, inZone);
     }
     void setGnomeBridgeDisabled() { m_bridge->setGnomeBridgeDisabled(); }
+    void onGnomeBrightnessChanged(int pct) { m_bridge->onGnomeBrightnessChanged(pct); }
     void setCursorPeek(bool peek) { m_bridge->setCursorPeek(peek); }
     void setDesktopFocused(bool focused) { m_bridge->setDesktopFocused(focused); }
     void onDesktopSearchTyped(const QString &term) { m_bridge->onDesktopSearchTyped(term); }

@@ -8,7 +8,6 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use dynais_core::calendar::{
     build_cal_days, build_cal_month_title, build_cal_selected_date_text, build_today_date_str,
-    format_cal_time_input, local_now_parts, load_cal_events, now_hm_string, save_cal_events,
+    format_cal_time_input, is_reminder_due, local_now_parts, load_cal_events, now_hm_string, save_cal_events,
     today_ymd_string, weekday_headers, CalendarEvent,
 };
 use dynais_core::config::{
@@ -33,6 +32,7 @@ use dynais_core::i18n::shared_translations;
 use dynais_core::math::{format_math_value, safe_eval_math};
 use dynais_core::security::{is_safe_public_http_url, sanitize_cache_filename};
 
+use crate::display::DisplayChange;
 use crate::ffi::*;
 use crate::proc_monitor::{
     read_sys_metrics, CursorProbe, CursorSample, TaskManagerSampler,
@@ -1145,16 +1145,6 @@ pub struct EditSnapshot {
     show_tile_labels: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct DisplayRevertSnapshot {
-    pub backend: String,
-    pub output_name: String,
-    pub res_wh: String,
-    pub hz: f64,
-    pub mode_id: String,
-    pub rotation: String,
-}
-
 pub struct DynaisState {
     pub cfg: DynaisConfig,
     pub tr: Arc<BTreeMap<String, String>>,
@@ -1171,6 +1161,8 @@ pub struct DynaisState {
     pub wifi_networks: Vec<Value>,
     pub bt_devices_raw: Vec<Value>,
     pub wifi_scanning: bool,
+    pub wifi_connecting: bool,
+    pub wifi_error: &'static str,
     pub bt_scanning: bool,
     pub wifi_password_ssid: String,
 
@@ -1185,6 +1177,7 @@ pub struct DynaisState {
     fullscreen_cursor_probe: Option<CursorProbe>,
     pub kwin_cursor_active: bool,
     gnome_cursor_active: bool,
+    legacy_gnome_fullscreen: bool,
     fullscreen_bridge_epoch: u64,
     pub cursor_peek: bool,
     pub desktop_focused: bool,
@@ -1197,6 +1190,7 @@ pub struct DynaisState {
     pub all_players: Vec<MprisPlayer>,
     pub primary_player_idx: usize,
     pub primary_task_key: String,
+    progress_tasks: Vec<crate::progress::Task>,
     pub selected_service: String,
     pub active_service: String,
     pub task_queue: Vec<String>,
@@ -1235,7 +1229,8 @@ pub struct DynaisState {
     pub audio_scanning: bool,
     pub display_outputs: Vec<Value>,
     pub display_scanning: bool,
-    pub display_revert_snap: Option<DisplayRevertSnapshot>,
+    pub display_revert_snap: Option<DisplayChange>,
+    pub display_change_failed: bool,
     pub display_confirm_sec: i32,
     pub use_layer_shell: bool,
 
@@ -1250,6 +1245,13 @@ pub struct DynaisState {
     pub notif_rules: BTreeMap<String, Value>,
     pub notif_history: Vec<Value>,
     pub notif_seq: i64,
+
+    pub sudo_prompt_title: String,
+    pub sudo_prompt_subtitle: String,
+    pub sudo_prompt_error: String,
+    pub sudo_prompt_busy: bool,
+    pub distro_update_running: bool,
+    pub pending_distro_plan: Option<crate::distro_update::DistroUpdatePlan>,
 
     pub cal_year: i32,
     pub cal_month: u32,
@@ -1266,6 +1268,8 @@ pub struct DynaisState {
     pub vol_muted: bool,
     pub bri_pct: i32,
     pub bri_max: i32,
+    pub adapters: crate::network::Adapters,
+    pub bt_present: bool,
     pub wifi_on: bool,
     pub wifi_ssid: String,
     pub wifi_signal_pct: i32,
@@ -1275,11 +1279,20 @@ pub struct DynaisState {
     pub bt_battery_pct: i32,
     pub dark_theme: bool,
     pub hotspot_on: bool,
+    pub hotspot_ssid: String,
+    pub hotspot_password: String,
+    pub hotspot_error: &'static str,
+    pub hotspot_busy: bool,
+    pub hotspot_input_active: bool,
     pub nightlight_on: bool,
     pub airplane_on: bool,
     pub dnd_on: bool,
+    pub dnd_until: Option<Instant>,
+    pub dnd_remaining_min: i32,
     pub dnd_cookie: u32,
     pub caffeine_on: bool,
+    pub caffeine_until: Option<Instant>,
+    pub caffeine_remaining_min: i32,
     pub caffeine_cookie: u32,
     pub caffeine_proc: Option<std::process::Child>,
     pub power_profile: String,
@@ -1361,6 +1374,8 @@ impl DynaisEngine {
             wifi_networks: Vec::new(),
             bt_devices_raw: Vec::new(),
             wifi_scanning: false,
+            wifi_connecting: false,
+            wifi_error: "",
             bt_scanning: false,
             wifi_password_ssid: String::new(),
             fullscreen_active: false,
@@ -1374,6 +1389,7 @@ impl DynaisEngine {
             fullscreen_cursor_probe: None,
             kwin_cursor_active: false,
             gnome_cursor_active: false,
+            legacy_gnome_fullscreen: false,
             fullscreen_bridge_epoch: 0,
             cursor_peek: false,
             desktop_focused: false,
@@ -1386,6 +1402,7 @@ impl DynaisEngine {
             all_players: Vec::new(),
             primary_player_idx: 0,
             primary_task_key: "clock".to_string(),
+            progress_tasks: Vec::new(),
             selected_service: String::new(),
             active_service: String::new(),
             task_queue: vec!["clock".to_string()],
@@ -1422,6 +1439,7 @@ impl DynaisEngine {
             display_outputs: Vec::new(),
             display_scanning: false,
             display_revert_snap: None,
+            display_change_failed: false,
             display_confirm_sec: 0,
             use_layer_shell: true,
             notif_title: String::new(),
@@ -1435,6 +1453,12 @@ impl DynaisEngine {
             notif_rules,
             notif_history,
             notif_seq,
+            sudo_prompt_title: String::new(),
+            sudo_prompt_subtitle: String::new(),
+            sudo_prompt_error: String::new(),
+            sudo_prompt_busy: false,
+            distro_update_running: false,
+            pending_distro_plan: None,
             cal_year,
             cal_month,
             cal_selected_date,
@@ -1448,20 +1472,31 @@ impl DynaisEngine {
             vol_muted,
             bri_pct,
             bri_max,
-            wifi_on: true,
+            adapters: Default::default(),
+            bt_present: false,
+            wifi_on: false,
             wifi_ssid: String::new(),
             wifi_signal_pct: 0,
-            bt_on: true,
+            bt_on: false,
             bt_connected_count: 0,
             bt_connected_name: String::new(),
             bt_battery_pct: -1,
             dark_theme: true,
             hotspot_on: false,
+            hotspot_ssid: "DynaIS-Hotspot".to_string(),
+            hotspot_password: String::new(),
+            hotspot_error: "",
+            hotspot_busy: false,
+            hotspot_input_active: false,
             nightlight_on: false,
             airplane_on: false,
             dnd_on: false,
+            dnd_until: None,
+            dnd_remaining_min: 0,
             dnd_cookie: 0,
             caffeine_on: false,
+            caffeine_until: None,
+            caffeine_remaining_min: 0,
             caffeine_cookie: 0,
             caffeine_proc: None,
             power_profile: "balanced".to_string(),
@@ -1643,7 +1678,9 @@ impl DynaisEngine {
                 trim_process_heap();
             }
             TIMER_COLLAPSE => {
-                self.on_collapse_timeout();
+                if self.state.lock().unwrap().collapse_timer_running {
+                    self.on_collapse_timeout();
+                }
             }
             TIMER_CC_LEAVE => {
                 let should_close = {
@@ -1651,8 +1688,10 @@ impl DynaisEngine {
                     st.wifi_password_ssid.is_empty()
                         && st.search_query.is_empty()
                         && !st.cal_input_active
+                        && !st.hotspot_input_active
+                        && !st.hotspot_busy
                         && !st.cc_edit_active
-                        && st.display_confirm_sec == 0
+                        && !st.display_scanning && st.display_confirm_sec == 0
                 };
                 if should_close {
                     self.on_collapse_timeout();
@@ -1674,6 +1713,10 @@ impl DynaisEngine {
                 } else if tick % 2 == 0 {
                     self.poll_mpris_async(false);
                 }
+                if tick % 5 == 0 {
+                    self.check_due_calendar_reminders();
+                }
+                self.check_timed_toggles();
                 if mode == "control_center" {
                     let changed = {
                         let mut st = self.state.lock().unwrap();
@@ -1704,6 +1747,7 @@ impl DynaisEngine {
                         None
                     } else {
                         st.display_confirm_sec = 0;
+                        if st.display_revert_snap.is_some() { st.display_scanning = true; }
                         st.display_revert_snap.take()
                     }
                 };
@@ -1783,10 +1827,18 @@ impl DynaisEngine {
                 unsafe { libc::malloc_trim(0); }
             }
             "setFullscreen" => self.set_fullscreen_info(b0(), ""),
-            "setFullscreenInfo" => self.set_fullscreen_info(b0(), &s1()),
+            "setFullscreenInfo" => {
+                // A running Shell may still have the previous bridge module loaded.
+                // It reports fullscreen transitions but supplies no pointer coordinates.
+                if self.current_desktop.contains("gnome") {
+                    self.state.lock().unwrap().legacy_gnome_fullscreen = true;
+                }
+                self.set_fullscreen_info(b0(), &s1());
+            }
             "setKWinFullscreenInfo" | "setGnomeFullscreenInfo" => {
                 if method == "setGnomeFullscreenInfo" {
                     let mut st = self.state.lock().unwrap();
+                    st.legacy_gnome_fullscreen = false;
                     if !st.gnome_cursor_active {
                         st.fullscreen_bridge_epoch = st.fullscreen_bridge_epoch.wrapping_add(1);
                         st.gnome_cursor_active = true;
@@ -1813,7 +1865,8 @@ impl DynaisEngine {
             "onDesktopSearchTyped" => self.on_desktop_search_typed(&s0()),
             "onGlobalHotkey" => self.on_global_hotkey(&s0()),
             "onKdeBrightnessChanged" => self.show_bri_osd(i0(), true),
-            "setSearchQuery" => self.set_search_query(&s0()),
+            "onGnomeBrightnessChanged" => self.show_bri_osd(i0(), false),
+            "setSearchQuery" => self.update_search_query(Some(&s0())),
             "clearSearch" => self.clear_search(),
             "executeSearchResult" => self.execute_search_result(&s0()),
             "swapActiveTask" => {
@@ -1835,7 +1888,7 @@ impl DynaisEngine {
             "openMediaExpanded" => {
                 let changed = {
                     let mut st = self.state.lock().unwrap();
-                    if st.has_media {
+                    if st.has_media || !st.progress_tasks.is_empty() {
                         stop_qt_timer(TIMER_COLLAPSE);
                         st.collapse_timer_running = false;
                         st.mode = "media_expanded".to_string();
@@ -1917,6 +1970,8 @@ impl DynaisEngine {
                 }
                 self.emit_groups(SIG_NOTIF_HISTORY, 0);
             }
+            "submitSudoPassword" => self.submit_sudo_password(s0()),
+            "cancelSudoPrompt" => self.cancel_sudo_prompt(),
             "calChangeMonth" => {
                 let delta = i0();
                 {
@@ -1963,8 +2018,10 @@ impl DynaisEngine {
             "calAddEvent" => {
                 let time_s = s0();
                 let title = s1().trim().to_string();
+                let remind_min = args.get(2).and_then(|v| v.as_i64()).unwrap_or(-1) as i32;
                 if !title.is_empty() {
                     let clean_time = format_cal_time_input(&time_s);
+                    let clean_remind = if clean_time.is_empty() { -1 } else { remind_min.clamp(-1, 1440) };
                     {
                         let mut st = self.state.lock().unwrap();
                         st.cal_seq += 1;
@@ -1974,6 +2031,8 @@ impl DynaisEngine {
                             time: clean_time,
                             title,
                             done: false,
+                            remind_before_min: clean_remind,
+                            reminded: false,
                         };
                         st.cal_events.push(ev);
                         save_cal_events(&st.cal_events);
@@ -2109,6 +2168,18 @@ impl DynaisEngine {
             "onOutsideWindowClicked" => {
                 self.on_outside_window_clicked();
             }
+            "toggleCcTileVisibility" => {
+                let id = s0();
+                {
+                    let mut st = self.state.lock().unwrap();
+                    let layout = &mut st.cc_layout;
+                    if !layout.controls_tiles.contains(&id) && !layout.apps_tiles.contains(&id) { return; }
+                    if let Some(idx) = layout.hidden_tiles.iter().position(|s| s == &id) {
+                        layout.hidden_tiles.remove(idx);
+                    } else { layout.hidden_tiles.push(id); }
+                }
+                self.emit_groups(SIG_CC_LAYOUT, 0);
+            }
             "moveCcTile" => {
                 let (page, idx, delta) = (s0(), i1(), i2());
                 let changed = {
@@ -2170,6 +2241,15 @@ impl DynaisEngine {
                 }
                 self.emit_groups(SIG_CC_LAYOUT | SIG_STATE, 0);
             }
+            "toggleShortcutVisibility" => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    let Some(shortcut) = st.shortcuts_raw.get_mut(i0() as usize) else { return };
+                    shortcut.hidden = !shortcut.hidden;
+                    st.rebuild_shortcuts_val();
+                }
+                self.emit_groups(SIG_SHORTCUTS, 0);
+            }
             "moveAppShortcut" => {
                 let (idx, delta) = (i0(), i1());
                 let changed = {
@@ -2198,9 +2278,12 @@ impl DynaisEngine {
                 {
                     let mut st = self.state.lock().unwrap();
                     st.cc_sub_menu = menu.clone();
+                    st.wifi_error = "";
                     st.wifi_password_ssid.clear();
+                    st.hotspot_error = "";
+                    st.hotspot_input_active = false;
                 }
-                self.emit_groups(SIG_STATE | SIG_WIFI_LIST, 0);
+                self.emit_groups(SIG_STATE | SIG_WIFI_LIST | SIG_SYSTEM, 0);
                 if menu == "wifi" {
                     self.scan_wifi(true);
                 } else if menu == "bluetooth" {
@@ -2209,6 +2292,10 @@ impl DynaisEngine {
                     self.refresh_audio_devices();
                 } else if menu == "display" {
                     self.refresh_displays();
+                } else if menu == "hotspot" {
+                    self.refresh_hotspot_config();
+                } else if menu == "powerprofile" || menu == "airplane" {
+                    self.refresh_system_controls();
                 }
             }
             "closeSubMenu" => {
@@ -2216,8 +2303,10 @@ impl DynaisEngine {
                     let mut st = self.state.lock().unwrap();
                     st.cc_sub_menu.clear();
                     st.wifi_password_ssid.clear();
+                    st.hotspot_input_active = false;
+                    st.hotspot_error = "";
                 }
-                self.emit_groups(SIG_STATE | SIG_WIFI_LIST, 0);
+                self.emit_groups(SIG_STATE | SIG_WIFI_LIST | SIG_SYSTEM, 0);
             }
             "toggleBtHideUnnamed" => {
                 {
@@ -2228,12 +2317,12 @@ impl DynaisEngine {
                 self.emit_groups(SIG_CONFIG | SIG_BT_LIST | SIG_STATE, 0);
             }
             "setWifiPasswordSsid" => {
-                self.state.lock().unwrap().wifi_password_ssid = s0();
+                { let mut st = self.state.lock().unwrap(); st.wifi_password_ssid = s0(); st.wifi_error = ""; }
                 self.emit_groups(SIG_WIFI_LIST | SIG_STATE, 0);
             }
             "scanWifi" => self.scan_wifi(b0()),
             "clickWifiNetwork" => self.click_wifi_network(&s0(), b1(), b2()),
-            "connectWifiWithPassword" => self.connect_wifi_with_password(&s0(), &s1()),
+            "connectWifi" => self.connect_wifi(&s0(), args.get(1).cloned()),
             "scanBluetooth" => self.scan_bluetooth(b0()),
             "toggleBtDevice" => self.toggle_bt_device(&s0(), b1()),
             "refreshAudioDevices" => self.refresh_audio_devices(),
@@ -2245,10 +2334,27 @@ impl DynaisEngine {
             "applyDisplayConfig" => {
                 self.apply_display_config(&s0(), &s1(), &s2(), d3(), &s4(), &s5());
             }
+            "setDisplayOption" => {
+                let (name, option) = (s0(), s1());
+                self.preview_display_change(move || {
+                    let outputs = crate::display::collect_displays_json();
+                    crate::display::output_change(&outputs, &name, &option)
+                });
+            }
             "confirmDisplayChange" => self.confirm_display_change(),
             "revertDisplayChange" => self.revert_display_change(),
             "toggleCaffeine" => self.toggle_caffeine(),
+            "setCaffeineTimer" => self.set_caffeine_timer(i0()),
             "cyclePowerProfile" => self.cycle_power_profile(),
+            "setPowerProfile" => self.set_power_profile(&s0()),
+            "setDndTimer" => self.set_dnd_timer(i0()),
+            "setDndGlowEffect" => self.set_dnd_glow_effect(&s0()),
+            "previewDndGlow" => self.preview_dnd_glow(),
+            "startHotspotWithConfig" => self.start_hotspot_with_config(&s0(), &s1()),
+            "stopHotspot" => self.stop_hotspot(),
+            "setHotspotInputActive" => {
+                self.state.lock().unwrap().hotspot_input_active = b0();
+            }
             "openGuiSettings" => {
                 let settings_bin = bin_dir().join("dynais-settings");
                 spawn_isolated_argv(&[settings_bin.to_string_lossy().into_owned()]);
@@ -2283,6 +2389,11 @@ impl DynaisEngine {
             "setSystemVolume" => self.set_system_volume(i0()),
             "toggleMute" => self.toggle_mute(),
             "setSystemBrightness" => self.set_system_brightness(i0()),
+            "setOsdSliderValue" => self.set_osd_slider_value(i0()),
+            "toggleWired" => {
+                let eng = Arc::clone(self);
+                thread::spawn(move || { crate::network::toggle_wired(); eng.refresh_system_controls(); });
+            }
             "toggleWifi" => self.toggle_wifi(),
             "toggleBluetooth" => self.toggle_bluetooth(),
             "toggleDarkTheme" => self.toggle_dark_theme(),
@@ -2574,7 +2685,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             st.search_forced = true;
             combined
         };
-        self.set_search_query(&next_q);
+        self.update_search_query(Some(&next_q));
     }
 
     pub fn open_search_popup(&self, initial_query: &str) {
@@ -2599,11 +2710,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             }
             st.search_forced = true;
         }
-        if !initial_query.is_empty() {
-            self.set_search_query(initial_query);
-        } else {
-            self.emit_groups(SIG_STATE | SIG_SEARCH, 0);
-        }
+        self.update_search_query((!initial_query.is_empty()).then_some(initial_query));
     }
 
     fn open_cc_tab(self: &Arc<Self>, tab_id: &str) {
@@ -2741,21 +2848,32 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
     }
 
     // --- Search ---
-    fn set_search_query(&self, q: &str) {
+    fn update_search_query(&self, query: Option<&str>) {
+        let mut st = self.state.lock().unwrap();
+        let mut mask = SIG_SEARCH | SIG_STATE;
+        if st.mode == "notification" && (st.search_forced || query.is_some_and(|q| !q.is_empty())) {
+            stop_qt_timer(TIMER_COLLAPSE);
+            st.collapse_timer_running = false;
+            st.mode = st.resting_mode();
+            st.update_secondary_bubble_info();
+            mask |= SIG_MEDIA;
+        }
+        let Some(q) = query.filter(|q| *q != st.search_query) else {
+            // Opening an empty search can change focus and mode without changing the query.
+            let patch = st.build_patch(mask);
+            drop(st);
+            push_patch_to_qt(mask, 0, &patch);
+            return;
+        };
+        st.search_query = q.to_string();
         let q_clean = q.trim().to_string();
         let q_low = q_clean.to_lowercase();
 
-        let mut st = self.state.lock().unwrap();
-        if st.search_query == q {
-            return;
-        }
-        st.search_query = q.to_string();
-
         if q_clean.is_empty() {
             st.search_results.clear();
-            let patch = st.build_patch(SIG_SEARCH | SIG_STATE);
+            let patch = st.build_patch(mask);
             drop(st);
-            push_patch_to_qt(SIG_SEARCH | SIG_STATE, 0, &patch);
+            push_patch_to_qt(mask, 0, &patch);
             return;
         }
 
@@ -2882,9 +3000,9 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
 
         results.truncate(5);
         st.search_results = results;
-        let patch = st.build_patch(SIG_SEARCH | SIG_STATE);
+        let patch = st.build_patch(mask);
         drop(st);
-        push_patch_to_qt(SIG_SEARCH | SIG_STATE, 0, &patch);
+        push_patch_to_qt(mask, 0, &patch);
     }
 
     fn clear_search(&self) {
@@ -2948,7 +3066,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         let mut art_job: Option<MediaArtRequest> = None;
         let switched = {
             let mut st = self.state.lock().unwrap();
-            if !st.has_media || st.all_players.len() <= 1 {
+            if st.progress_tasks.is_empty() && (!st.has_media || st.all_players.len() <= 1) {
                 return;
             }
             st.update_secondary_bubble_info();
@@ -2956,7 +3074,9 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 return;
             }
             let mut q = if st.mode == "media_expanded" {
-                let cur_front = if st.expanded_show_clock {
+                let cur_front = if st.front_progress().is_some() {
+                    st.primary_task_key.clone()
+                } else if st.expanded_show_clock {
                     "clock".to_string()
                 } else if !st.selected_service.is_empty() {
                     st.selected_service.clone()
@@ -2984,7 +3104,9 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             st.task_queue = q;
             st.primary_task_key = nxt.clone();
 
-            if nxt == "clock" {
+            if st.front_progress().is_some() {
+                st.expanded_show_clock = false;
+            } else if nxt == "clock" {
                 st.expanded_show_clock = st.mode == "media_expanded";
             } else {
                 st.expanded_show_clock = false;
@@ -3018,10 +3140,10 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         let mut art_job: Option<MediaArtRequest> = None;
         let switched = {
             let mut st = self.state.lock().unwrap();
-            if !st.has_media || st.all_players.len() <= 1 {
+            if st.progress_tasks.is_empty() && (!st.has_media || st.all_players.len() <= 1) {
                 return;
             }
-            if key != "clock" && !st.all_players.iter().any(|p| p.service == key) {
+            if key != "clock" && !st.all_players.iter().any(|p| p.service == key) && !st.progress_tasks.iter().any(|t| t.key == key) {
                 return;
             }
             let old_primary = if st.mode == "media_expanded" && st.expanded_show_clock {
@@ -3039,7 +3161,10 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 st.task_queue.push(old_primary);
             }
 
-            if key == "clock" {
+            if st.progress_tasks.iter().any(|t| t.key == key) {
+                st.primary_task_key = key.to_string();
+                st.expanded_show_clock = false;
+            } else if key == "clock" {
                 st.primary_task_key = "clock".to_string();
                 st.expanded_show_clock = st.mode == "media_expanded";
             } else {
@@ -3067,6 +3192,30 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         }
     }
 
+    pub fn set_progress(&self, tasks: Vec<crate::progress::Task>) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.progress_tasks == tasks {
+                return;
+            }
+            let was_empty = st.progress_tasks.is_empty();
+            let front_removed = st.front_progress().is_some()
+                && !tasks.iter().any(|t| t.key == st.primary_task_key);
+            if let Some(task) = tasks.iter().find(|t| t.key == "progress:preview" && !st.progress_tasks.iter().any(|old| old.key == t.key))
+                .or_else(|| tasks.first().filter(|_| (was_empty && st.mode == "hidden") || front_removed)) {
+                st.primary_task_key = task.key.clone();
+                st.expanded_show_clock = false;
+            }
+            st.progress_tasks = tasks;
+            if matches!(st.mode.as_str(), "idle" | "hidden" | "media_compact")
+                || (front_removed && st.mode == "media_expanded" && !st.has_media && st.progress_tasks.is_empty()) {
+                st.mode = st.resting_mode();
+            }
+            st.update_secondary_bubble_info();
+        }
+        self.emit_groups(SIG_STATE | SIG_MEDIA, 0);
+    }
+
     fn set_hovered(&self, hovered: bool) {
         let mut mask = 0u32;
         {
@@ -3083,13 +3232,13 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 return;
             }
             if hovered {
-                if st.has_media
+                if (st.has_media || !st.progress_tasks.is_empty())
                     && (st.mode == "idle" || st.mode == "media_compact" || st.mode == "media_expanded")
                 {
                     stop_qt_timer(TIMER_COLLAPSE);
                     st.collapse_timer_running = false;
                     if st.mode != "media_expanded" {
-                        st.expanded_show_clock = false;
+                        st.expanded_show_clock = !st.progress_tasks.is_empty() && st.primary_task_key == "clock";
                         st.mode = "media_expanded".to_string();
                         st.update_secondary_bubble_info();
                         mask |= SIG_MEDIA;
@@ -3240,7 +3389,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 let started = Instant::now();
                 let epoch = {
                     let st = engine.state.lock().unwrap();
-                    if st.compositor_cursor_active() {
+                    if st.compositor_cursor_active() || st.legacy_gnome_fullscreen {
                         delay = interval;
                         continue;
                     }
@@ -3248,7 +3397,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 };
                 if let Some((fs, class, pid)) = engine.detect_other_de_fullscreen() {
                     let st = engine.state.lock().unwrap();
-                    if !st.compositor_cursor_active() && st.fullscreen_bridge_epoch == epoch {
+                    if !st.compositor_cursor_active() && !st.legacy_gnome_fullscreen && st.fullscreen_bridge_epoch == epoch {
                         engine.apply_fullscreen_window(st, fs, &class, "", pid, None);
                     }
                 }
@@ -3504,7 +3653,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 let prev_back = st.expanded_back_tasks.clone();
 
                 st.all_players = active_list;
-                if prev_player_count <= 1 && st.all_players.len() >= 2 && st.primary_task_key == "clock" {
+                if st.progress_tasks.is_empty() && prev_player_count <= 1 && st.all_players.len() >= 2 && st.primary_task_key == "clock" {
                     st.primary_task_key = st.all_players[0].service.clone();
                 }
                 st.primary_player_idx = st
@@ -3528,6 +3677,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 let track_changed = (st.track_title != prev_title) || !was_media;
                 if track_changed
                     && st.is_playing
+                    && st.front_progress().is_none()
                     && st.cfg.expand_on_track_change
                     && !game_cursor_hidden
                     && !matches!(st.mode.as_str(), "slider" | "notification" | "control_center")
@@ -3553,7 +3703,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 st.raw_art_url.clear();
                 st.update_secondary_bubble_info();
                 mask |= SIG_MEDIA;
-                if st.mode == "media_compact" || st.mode == "media_expanded" {
+                if (st.mode == "media_compact" || st.mode == "media_expanded") && st.progress_tasks.is_empty() {
                     st.mode = st.resting_mode();
                     mask |= SIG_STATE;
                 }
@@ -3768,7 +3918,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 mask |= SIG_STATE | SIG_DND_GLOW;
             }
 
-            if !game_cursor_hidden && !st.dnd_on && st.mode != "control_center" && rule != "silent" {
+            if !game_cursor_hidden && st.can_show_notification_popup() && rule != "silent" {
                 st.notif_title = clean_title;
                 st.notif_body = clean_body;
                 st.notif_icon_url = clean_icon;
@@ -3926,22 +4076,279 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         }
     }
 
-    fn invoke_current_notif_action(&self, action_key: &str) {
-        let (id, de, an, hd) = {
+    fn check_due_calendar_reminders(&self) {
+        let now_epoch = unsafe { libc::time(std::ptr::null_mut()) as i64 };
+        let due: Vec<(String, String, i32)> = {
+            let mut st = self.state.lock().unwrap();
+            let mut fired = Vec::new();
+            let mut changed = false;
+            for ev in st.cal_events.iter_mut() {
+                if is_reminder_due(ev, now_epoch) {
+                    ev.reminded = true;
+                    changed = true;
+                    fired.push((ev.title.clone(), ev.time.clone(), ev.remind_before_min));
+                }
+            }
+            if changed {
+                save_cal_events(&st.cal_events);
+            }
+            fired
+        };
+
+        if due.is_empty() {
+            return;
+        }
+        let (lbl_now, lbl_min, lbl_hr) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.tr.get("cal_remind_now").cloned().unwrap_or_else(|| "Şimdi başlıyor".into()),
+                st.tr.get("cal_remind_min_before").cloned().unwrap_or_else(|| "dk sonra".into()),
+                st.tr.get("cal_remind_hr_before").cloned().unwrap_or_else(|| "1 saat sonra".into()),
+            )
+        };
+        for (title, time, lead) in due {
+            let body = if lead <= 0 {
+                format!("{lbl_now} • {time}")
+            } else if lead == 60 {
+                format!("{lbl_hr} • {time}")
+            } else {
+                format!("{lead} {lbl_min} • {time}")
+            };
+            self.handle_external_notification(
+                0,
+                "DynaIS".to_string(),
+                "office-calendar".to_string(),
+                title,
+                body,
+                Vec::new(),
+                "dev.dynais.Overlay".to_string(),
+                false,
+            );
+        }
+        self.emit_groups(SIG_CALENDAR, 0);
+    }
+
+    fn show_internal_distro_notif(&self, title: &str, body: &str) {
+        self.handle_external_notification(
+            0,
+            "DynaIS".to_string(),
+            "system-software-update".to_string(),
+            title.to_string(),
+            body.to_string(),
+            Vec::new(),
+            "dev.dynais.Overlay".to_string(),
+            false,
+        );
+    }
+
+    fn spawn_distro_update_worker(
+        self: &Arc<Self>,
+        plan: crate::distro_update::DistroUpdatePlan,
+        password: String,
+    ) {
+        let started_msg = {
+            let mut st = self.state.lock().unwrap();
+            st.distro_update_running = true;
+            st.sudo_prompt_busy = false;
+            st.sudo_prompt_error.clear();
+            st.pending_distro_plan = None;
+            st.tr
+                .get("distro_upd_started")
+                .cloned()
+                .unwrap_or_else(|| "Sistem güncellemesi arkaplanda başlatıldı.".into())
+        };
+        self.on_collapse_timeout();
+        self.show_internal_distro_notif(&plan.distro_label, &started_msg);
+
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            let res = crate::distro_update::run_background_update(&plan, &password);
+            drop(password);
+            let (title, body) = {
+                let mut st = eng.state.lock().unwrap();
+                st.distro_update_running = false;
+                match res {
+                    Ok(()) => (
+                        st.tr
+                            .get("distro_upd_done_title")
+                            .cloned()
+                            .unwrap_or_else(|| "Sistem Güncellendi".into()),
+                        st.tr
+                            .get("distro_upd_done_body")
+                            .cloned()
+                            .unwrap_or_else(|| "Tüm paketler başarıyla güncellendi.".into()),
+                    ),
+                    Err(err) => (
+                        st.tr
+                            .get("distro_upd_fail_title")
+                            .cloned()
+                            .unwrap_or_else(|| "Güncelleme Başarısız".into()),
+                        err,
+                    ),
+                }
+            };
+            eng.emit_groups(SIG_STATE, 0);
+            eng.show_internal_distro_notif(&title, &body);
+        });
+    }
+
+    fn maybe_handle_distro_update_action(
+        self: &Arc<Self>,
+        app_name: &str,
+        desktop_entry: &str,
+        title: &str,
+        body: &str,
+        action_key: &str,
+        action_label: &str,
+    ) -> bool {
+        if !crate::distro_update::is_system_update_notification(app_name, desktop_entry, title, body)
+            || !crate::distro_update::is_update_action(action_key, action_label)
+        {
+            return false;
+        }
+        let Some(plan) = crate::distro_update::detect_distro_update_plan() else {
+            return false;
+        };
+
+        stop_qt_timer(TIMER_COLLAPSE);
+        stop_qt_timer(TIMER_CC_LEAVE);
+
+        let already_running = {
+            let st = self.state.lock().unwrap();
+            st.distro_update_running
+        };
+        if already_running {
+            let (t, b) = {
+                let st = self.state.lock().unwrap();
+                (
+                    st.tr
+                        .get("sudo_prompt_title")
+                        .cloned()
+                        .unwrap_or_else(|| "Sistem Güncellemesi".into()),
+                    st.tr
+                        .get("distro_upd_running")
+                        .cloned()
+                        .unwrap_or_else(|| "Sistem güncellemesi zaten devam ediyor.".into()),
+                )
+            };
+            self.on_collapse_timeout();
+            self.show_internal_distro_notif(&t, &b);
+            return true;
+        }
+
+        if !plan.needs_sudo {
+            self.spawn_distro_update_worker(plan, String::new());
+            return true;
+        }
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.collapse_timer_running = false;
+            st.cc_sub_menu.clear();
+            st.sudo_prompt_title = st
+                .tr
+                .get("sudo_prompt_title")
+                .cloned()
+                .unwrap_or_else(|| "Sistem Güncellemesi".into());
+            st.sudo_prompt_subtitle = plan.distro_label.clone();
+            st.sudo_prompt_error.clear();
+            st.sudo_prompt_busy = false;
+            st.pending_distro_plan = Some(plan);
+            st.mode = "sudo_prompt".to_string();
+        }
+        self.emit_groups(SIG_STATE, 0);
+        true
+    }
+
+    fn submit_sudo_password(self: &Arc<Self>, password: String) {
+        if password.is_empty() {
+            return;
+        }
+        let plan = {
+            let mut st = self.state.lock().unwrap();
+            if st.sudo_prompt_busy || st.mode != "sudo_prompt" {
+                return;
+            }
+            let Some(p) = st.pending_distro_plan.clone() else {
+                return;
+            };
+            st.sudo_prompt_busy = true;
+            st.sudo_prompt_error.clear();
+            p
+        };
+        self.emit_groups(SIG_STATE, 0);
+
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            match crate::distro_update::verify_sudo_password(&password) {
+                Ok(()) => {
+                    eng.spawn_distro_update_worker(plan, password);
+                }
+                Err(err_key) => {
+                    drop(password);
+                    {
+                        let mut st = eng.state.lock().unwrap();
+                        st.sudo_prompt_busy = false;
+                        st.sudo_prompt_error = st
+                            .tr
+                            .get(err_key)
+                            .cloned()
+                            .unwrap_or_else(|| "Hatalı şifre, tekrar deneyin".into());
+                    }
+                    eng.emit_groups(SIG_STATE, 0);
+                }
+            }
+        });
+    }
+
+    fn cancel_sudo_prompt(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.sudo_prompt_busy {
+                return;
+            }
+            st.sudo_prompt_error.clear();
+            st.sudo_prompt_title.clear();
+            st.sudo_prompt_subtitle.clear();
+            st.pending_distro_plan = None;
+        }
+        self.on_collapse_timeout();
+    }
+
+    fn invoke_current_notif_action(self: &Arc<Self>, action_key: &str) {
+        let (id, de, an, ti, bo, lbl, hd) = {
             let st = self.state.lock().unwrap();
             let app = if st.notif_app_name.is_empty() {
                 st.notif_title.clone()
             } else {
                 st.notif_app_name.clone()
             };
-            (st.notif_dbus_id, st.notif_desktop_entry.clone(), app, st.notif_has_default)
+            let lbl = st
+                .notif_actions
+                .iter()
+                .find(|a| a.get("key").and_then(|v| v.as_str()) == Some(action_key))
+                .and_then(|a| a.get("label").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
+            (
+                st.notif_dbus_id,
+                st.notif_desktop_entry.clone(),
+                app,
+                st.notif_title.clone(),
+                st.notif_body.clone(),
+                lbl,
+                st.notif_has_default,
+            )
         };
+        if self.maybe_handle_distro_update_action(&an, &de, &ti, &bo, action_key, &lbl) {
+            return;
+        }
         self.invoke_or_focus_app(id, action_key, &de, &an, hd);
         stop_qt_timer(TIMER_COLLAPSE);
         self.on_collapse_timeout();
     }
 
-    fn activate_current_notif(&self) {
+    fn activate_current_notif(self: &Arc<Self>) {
         let click_act = self.state.lock().unwrap().cfg.notif_click_activate;
         if !click_act {
             return;
@@ -3949,7 +4356,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         self.invoke_current_notif_action("default");
     }
 
-    fn invoke_history_notif_action(&self, hist_id: i64, action_key: &str) {
+    fn invoke_history_notif_action(self: &Arc<Self>, hist_id: i64, action_key: &str) {
         let found = {
             let st = self.state.lock().unwrap();
             st.notif_history
@@ -3960,12 +4367,25 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         if let Some(n) = found {
             let dbus_id = n.get("dbusId").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let de = n.get("desktopEntry").and_then(|v| v.as_str()).unwrap_or("");
+            let ti = n.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let bo = n.get("body").and_then(|v| v.as_str()).unwrap_or("");
             let an = n
                 .get("appName")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
-                .or_else(|| n.get("title").and_then(|v| v.as_str()))
+                .unwrap_or(ti);
+            let lbl = n
+                .get("actions")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|a| a.get("key").and_then(|v| v.as_str()) == Some(action_key))
+                        .and_then(|a| a.get("label").and_then(|v| v.as_str()))
+                })
                 .unwrap_or("");
+            if self.maybe_handle_distro_update_action(an, de, ti, bo, action_key, lbl) {
+                return;
+            }
             let hd = n.get("hasDefault").and_then(|v| v.as_bool()).unwrap_or(false);
             self.invoke_or_focus_app(dbus_id, action_key, de, an, hd);
             stop_qt_timer(TIMER_CC_LEAVE);
@@ -3973,7 +4393,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         }
     }
 
-    fn activate_history_notif(&self, hist_id: i64) {
+    fn activate_history_notif(self: &Arc<Self>, hist_id: i64) {
         if !self.state.lock().unwrap().cfg.notif_click_activate {
             return;
         }
@@ -3996,22 +4416,21 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             let mut nets: Vec<Value> = Vec::new();
             if let Some(nmcli) = which_bin("nmcli") {
                 let mut saved_names = HashSet::new();
-                if let Ok(s_out) = Command::new(&nmcli)
-                    .args(["-t", "-f", "NAME", "connection", "show"])
+                if let Ok(s_out) = cmd_c(&nmcli)
+                    .args(["-t", "-e", "no", "-f", "NAME,TYPE", "connection", "show"])
                     .stderr(Stdio::null())
                     .output()
                 {
                     for ln in String::from_utf8_lossy(&s_out.stdout).lines() {
-                        let t = ln.trim();
-                        if !t.is_empty() {
-                            saved_names.insert(t.to_string());
+                        if let Some(name) = ln.strip_suffix(":802-11-wireless") {
+                            saved_names.insert(name.to_string());
                         }
                     }
                 }
                 let rescan_arg = if force_rescan { "yes" } else { "no" };
-                if let Ok(out) = Command::new(&nmcli)
+                if let Ok(out) = cmd_c(&nmcli)
                     .args([
-                        "-t",
+                        "-t", "-e", "no",
                         "-f",
                         "IN-USE,SSID,SIGNAL,SECURITY",
                         "device",
@@ -4028,23 +4447,20 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                         if ln.trim().is_empty() {
                             continue;
                         }
-                        let parts: Vec<&str> = ln.split(':').collect();
-                        if parts.len() < 4 {
-                            continue;
-                        }
-                        let in_use = parts[0].trim() == "*";
-                        let ssid = parts[1].trim().to_string();
-                        if ssid.is_empty() {
-                            continue;
-                        }
-                        let sig = parts[2].trim().parse::<i32>().unwrap_or(50);
-                        let sec = parts[3..].join(":").trim().to_string();
-                        let secured = !sec.is_empty() && sec != "--";
+                        let Some((active, rest)) = ln.split_once(':') else { continue };
+                        let mut fields = rest.rsplitn(3, ':');
+                        let (Some(sec), Some(sig), Some(ssid)) = (fields.next(), fields.next(), fields.next()) else { continue };
+                        let ssid = ssid.to_owned();
+                        if ssid.is_empty() { continue; }
+                        let in_use = active == "*";
+                        let sig = sig.parse::<i32>().unwrap_or(50);
+                        let sec = sec.trim().to_string();
+                        let secured = !sec.is_empty() && sec != "--" && sec != "OWE";
                         let is_saved = saved_names.contains(&ssid);
                         let sec_lbl = if secured { sec } else { "Açık".to_string() };
                         let replace = match by_ssid.get(&ssid) {
                             None => true,
-                            Some(prev) => in_use || sig > prev.1,
+                            Some(prev) => in_use || (!prev.0 && sig > prev.1),
                         };
                         if replace {
                             by_ssid.insert(ssid, (in_use, sig, secured, is_saved, sec_lbl));
@@ -4093,6 +4509,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
     }
 
     fn click_wifi_network(self: &Arc<Self>, ssid: &str, connected: bool, needs_password: bool) {
+        if self.state.lock().unwrap().wifi_connecting { return; }
         if connected {
             let ssid_s = ssid.to_string();
             let eng = Arc::clone(self);
@@ -4109,6 +4526,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         } else if needs_password {
             {
                 let mut st = self.state.lock().unwrap();
+                st.wifi_error = "";
                 if st.wifi_password_ssid == ssid {
                     st.wifi_password_ssid.clear();
                 } else {
@@ -4117,61 +4535,197 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             }
             self.emit_groups(SIG_WIFI_LIST | SIG_STATE, 0);
         } else {
-            self.connect_wifi_with_password(ssid, "");
+            self.connect_wifi(ssid, None);
         }
     }
 
-    fn connect_wifi_with_password(self: &Arc<Self>, ssid: &str, password: &str) {
-        {
+    fn connect_wifi(self: &Arc<Self>, ssid: &str, form: Option<Value>) {
+        let security = {
             let mut st = self.state.lock().unwrap();
-            st.wifi_password_ssid.clear();
-            st.wifi_scanning = true;
-        }
-        self.emit_groups(SIG_WIFI_LIST | SIG_STATE, 0);
-
-        let ssid_s = ssid.to_string();
-        let pass_s = password.to_string();
+            if st.wifi_connecting || ssid.is_empty() { return; }
+            let Some(network) = st.wifi_networks.iter().find(|n| n["ssid"] == ssid) else { return };
+            let security = network["security"].as_str().unwrap_or("").to_owned();
+            st.wifi_connecting = true;
+            st.wifi_error = "";
+            security
+        };
+        self.emit_groups(SIG_WIFI_LIST, 0);
         let eng = Arc::clone(self);
+        let ssid = ssid.to_owned();
         thread::spawn(move || {
-            if let Some(nmcli) = which_bin("nmcli") {
-                if !pass_s.is_empty() {
-                    let pw_file = runtime_dir().join(format!(".dynais_wp_{}", std::process::id()));
-                    if fs::write(
-                        &pw_file,
-                        format!("802-11-wireless-security.psk:{}\n", pass_s),
-                    )
-                    .is_ok()
-                    {
-                        let _ = fs::set_permissions(&pw_file, fs::Permissions::from_mode(0o600));
-                        let _ = Command::new(&nmcli)
-                            .args([
-                                "device",
-                                "wifi",
-                                "connect",
-                                &ssid_s,
-                                "passwd-file",
-                                &pw_file.to_string_lossy(),
-                            ])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                        let _ = fs::remove_file(&pw_file);
+            let result = crate::network::connect(&ssid, &security, form.as_ref());
+            {
+                let mut st = eng.state.lock().unwrap();
+                st.wifi_connecting = false;
+                if st.cc_sub_menu == "wifi" {
+                    if let Err(key) = result {
+                        st.wifi_error = key;
+                        if key == "wifi_save_error" {
+                            st.wifi_password_ssid.clear();
+                        } else if st.wifi_networks.iter().any(|n| n["ssid"] == ssid && n["secured"] == true) {
+                            st.wifi_password_ssid = ssid;
+                        }
+                    } else {
+                        st.wifi_password_ssid.clear();
                     }
-                } else {
-                    let _ = Command::new(&nmcli)
-                        .args(["device", "wifi", "connect", &ssid_s])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
                 }
             }
+            eng.emit_groups(SIG_WIFI_LIST | SIG_STATE, 0);
             eng.scan_wifi(false);
         });
     }
 
+    fn bt_device_icon_kind(bluez_icon: &str, name: &str) -> &'static str {
+        let ic = bluez_icon.trim().to_ascii_lowercase();
+        let nm = name.trim().to_ascii_lowercase();
+
+        // Check name for TV first since many smart TVs report "audio-card" or "video-display" or empty icon.
+        if ic == "video-display"
+            || ic == "video-television"
+            || nm.contains(" tv")
+            || nm.ends_with("tv")
+            || nm.contains("smarttv")
+            || nm.contains("bravia")
+            || nm.contains("webos")
+            || nm.contains("tizen")
+            || nm.contains("oled")
+            || nm.contains("qled")
+            || nm.contains("fire tv")
+            || nm.contains("apple tv")
+            || nm.contains("mi box")
+            || nm.contains("chromecast")
+            || nm.contains("televizyon")
+        {
+            return "bt-tv";
+        }
+
+        match ic.as_str() {
+            "phone" | "smartphone" => return "bt-phone",
+            "audio-headset" | "audio-headphones" => return "bt-headphones",
+            "audio-card" | "audio-speakers" | "multimedia-player" => {
+                if nm.contains("buds") || nm.contains("airpod") || nm.contains("headphone") || nm.contains("headset") || nm.contains("earbud") {
+                    return "bt-headphones";
+                }
+                return "bt-speaker";
+            }
+            "input-gaming" => return "bt-gamepad",
+            "input-keyboard" => return "bt-keyboard",
+            "input-mouse" | "input-tablet" => return "bt-mouse",
+            "computer" => return "bt-computer",
+            "camera-photo" | "camera-video" => return "bt-camera",
+            "printer" => return "bt-printer",
+            _ => {}
+        }
+
+        if nm.contains("buds")
+            || nm.contains("airpod")
+            || nm.contains("headphone")
+            || nm.contains("headset")
+            || nm.contains("earbud")
+            || nm.contains("earphone")
+            || nm.contains("freebuds")
+            || nm.contains("wh-1000")
+            || nm.contains("wf-1000")
+            || nm.contains("kulaklık")
+            || nm.contains("kulaklik")
+        {
+            return "bt-headphones";
+        }
+        if nm.contains("soundcore")
+            || nm.contains("speaker")
+            || nm.contains("soundbar")
+            || nm.contains("jbl")
+            || nm.contains("motion+")
+            || nm.contains("marshall")
+            || nm.contains("hoparlör")
+            || nm.contains("hoparlor")
+        {
+            return "bt-speaker";
+        }
+        if nm.contains("controller")
+            || nm.contains("dualsense")
+            || nm.contains("dualshock")
+            || nm.contains("gamepad")
+            || nm.contains("xbox")
+            || nm.contains("joy-con")
+            || nm.contains("pro controller")
+            || nm.contains("8bitdo")
+            || nm.contains("oyun kolu")
+        {
+            return "bt-gamepad";
+        }
+        if nm.contains("keyboard") || nm.contains("keychron") || nm.contains("klavye") {
+            return "bt-keyboard";
+        }
+        if nm.contains("mouse")
+            || nm.contains("mx master")
+            || nm.contains("mx anywhere")
+            || nm.contains("superlight")
+            || nm.contains("fare")
+        {
+            return "bt-mouse";
+        }
+        if nm.contains("watch") || nm.contains("band") || nm.contains("garmin") || nm.contains("fitbit") || nm.contains("saat") {
+            return "bt-watch";
+        }
+        if nm.contains("iphone")
+            || nm.contains("galaxy")
+            || nm.contains("pixel")
+            || nm.contains("redmi")
+            || nm.contains("xiaomi")
+            || nm.contains("poco")
+            || nm.contains("oneplus")
+            || nm.contains("huawei")
+            || nm.contains("phone")
+            || nm.contains("telefon")
+        {
+            return "bt-phone";
+        }
+        if nm.contains("macbook")
+            || nm.contains("laptop")
+            || nm.contains("thinkpad")
+            || nm.contains("desktop")
+            || nm.contains("bilgisayar")
+        {
+            return "bt-computer";
+        }
+
+        "bluetooth"
+    }
+
+    fn bt_icon_fallback_name(icon: &str, mac: &str) -> Option<String> {
+        let label = match icon.trim().to_ascii_lowercase().as_str() {
+            "audio-headset" | "audio-headphones" => "Bluetooth Kulaklık",
+            "audio-card" | "audio-speakers" | "multimedia-player" => "Bluetooth Ses Cihazı",
+            "input-gaming" => "Bluetooth Oyun Kolu",
+            "input-keyboard" => "Bluetooth Klavye",
+            "input-mouse" | "input-tablet" => "Bluetooth Fare",
+            "phone" => "Bluetooth Telefon",
+            "computer" => "Bluetooth Bilgisayar",
+            "video-display" => "Bluetooth Ekran",
+            "camera-photo" | "camera-video" => "Bluetooth Kamera",
+            "printer" => "Bluetooth Yazıcı",
+            _ => return None,
+        };
+        let suffix: String = mac
+            .trim()
+            .chars()
+            .rev()
+            .take(5)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if suffix.is_empty() {
+            Some(label.to_string())
+        } else {
+            Some(format!("{label} ({suffix})"))
+        }
+    }
+
     fn collect_bluez_devices() -> Vec<Value> {
         let mut by_mac: HashMap<String, Value> = HashMap::new();
-        let mut buf = vec![0u8; 65536];
+        let mut buf = vec![0u8; 262144];
         let n = unsafe { qt_bluez_collect_json(buf.as_mut_ptr() as *mut c_char, buf.len()) };
         if n > 0 {
             if let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&buf[..n]) {
@@ -4182,29 +4736,37 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                     }
                     let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let alias = item.get("alias").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    let name = if !raw_name.is_empty() && !is_unnamed_bt_device(raw_name, &mac) {
-                        raw_name.to_string()
-                    } else if !alias.is_empty() && !is_unnamed_bt_device(alias, &mac) {
-                        alias.to_string()
-                    } else if !raw_name.is_empty() {
-                        raw_name.to_string()
-                    } else if !alias.is_empty() {
-                        alias.to_string()
-                    } else {
-                        mac.clone()
-                    };
+                    let icon = item.get("icon").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let connected = item.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
                     let paired = item.get("paired").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let trusted = item.get("trusted").and_then(|v| v.as_bool()).unwrap_or(false);
                     let rssi = item.get("rssi").and_then(|v| v.as_i64()).unwrap_or(-100) as i32;
                     let battery = item.get("battery").and_then(|v| v.as_i64()).unwrap_or(-1) as i32;
-                    let unnamed = is_unnamed_bt_device(&name, &mac);
+
+                    let (name, unnamed) = if !alias.is_empty() && !is_unnamed_bt_device(alias, &mac) {
+                        (alias.to_string(), false)
+                    } else if !raw_name.is_empty() && !is_unnamed_bt_device(raw_name, &mac) {
+                        (raw_name.to_string(), false)
+                    } else if let Some(friendly) = Self::bt_icon_fallback_name(icon, &mac) {
+                        (friendly, false)
+                    } else if !alias.is_empty() {
+                        (alias.to_string(), is_unnamed_bt_device(alias, &mac))
+                    } else if !raw_name.is_empty() {
+                        (raw_name.to_string(), is_unnamed_bt_device(raw_name, &mac))
+                    } else {
+                        (mac.clone(), true)
+                    };
+
+                    let icon_kind = Self::bt_device_icon_kind(icon, &name);
+
                     by_mac.insert(
                         mac.clone(),
                         json!({
                             "mac": mac,
                             "name": name,
+                            "iconKind": icon_kind,
                             "connected": connected,
-                            "paired": paired,
+                            "paired": paired || trusted,
                             "rssi": rssi,
                             "battery": battery,
                             "unnamed": unnamed,
@@ -4230,6 +4792,20 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                         }
                     }
                 }
+                let mut paired_macs = HashSet::new();
+                if let Ok(p_out) = Command::new(&btctl)
+                    .args(["devices", "Paired"])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    for ln in String::from_utf8_lossy(&p_out.stdout).lines() {
+                        if let Some(rest) = ln.trim().strip_prefix("Device ") {
+                            if let Some(mac) = rest.split_whitespace().next() {
+                                paired_macs.insert(mac.to_string());
+                            }
+                        }
+                    }
+                }
                 if let Ok(out) = Command::new(&btctl)
                     .arg("devices")
                     .stderr(Stdio::null())
@@ -4237,23 +4813,31 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 {
                     for ln in String::from_utf8_lossy(&out.stdout).lines() {
                         if let Some(rest) = ln.trim().strip_prefix("Device ") {
-                            if let Some((mac, name)) = rest.split_once(' ') {
-                                let m = mac.trim().to_string();
-                                let nm = name.trim().to_string();
-                                let unnamed = is_unnamed_bt_device(&nm, &m);
-                                let conn = conn_macs.contains(&m);
-                                by_mac.insert(
-                                    m.clone(),
-                                    json!({
-                                        "mac": m,
-                                        "name": nm,
-                                        "connected": conn,
-                                        "paired": false,
-                                        "rssi": -100,
-                                        "unnamed": unnamed,
-                                    }),
-                                );
+                            let (m, nm_raw) = match rest.split_once(' ') {
+                                Some((mac, name)) => (mac.trim().to_string(), name.trim().to_string()),
+                                None => (rest.trim().to_string(), rest.trim().to_string()),
+                            };
+                            if m.is_empty() {
+                                continue;
                             }
+                            let nm = if nm_raw.is_empty() { m.clone() } else { nm_raw };
+                            let unnamed = is_unnamed_bt_device(&nm, &m);
+                            let conn = conn_macs.contains(&m);
+                            let paired = paired_macs.contains(&m);
+                            let icon_kind = Self::bt_device_icon_kind("", &nm);
+                            by_mac.insert(
+                                m.clone(),
+                                json!({
+                                    "mac": m,
+                                    "name": nm,
+                                    "iconKind": icon_kind,
+                                    "connected": conn,
+                                    "paired": paired,
+                                    "rssi": -100,
+                                    "battery": -1,
+                                    "unnamed": unnamed,
+                                }),
+                            );
                         }
                     }
                 }
@@ -4273,12 +4857,12 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             let an = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
             let bn = b.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
             bc.cmp(&ac)
-                .then_with(|| au.cmp(&bu))
                 .then_with(|| bp.cmp(&ap))
+                .then_with(|| au.cmp(&bu))
                 .then_with(|| br.cmp(&ar))
                 .then_with(|| an.cmp(&bn))
         });
-        devs.truncate(30);
+        devs.truncate(80);
         devs
     }
 
@@ -4296,16 +4880,17 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         let eng = Arc::clone(self);
         thread::spawn(move || {
             let initial = Self::collect_bluez_devices();
-            let init_len = initial.len();
             if !initial.is_empty() {
                 eng.state.lock().unwrap().bt_devices_raw = initial;
                 eng.emit_groups(SIG_BT_LIST, 0);
             }
-            if (force_rescan || init_len <= 1) && bt_on {
+            if force_rescan && bt_on {
                 let started = unsafe { qt_bluez_set_discovery(true) };
                 if started {
-                    for _ in 0..4 {
-                        thread::sleep(Duration::from_secs(1));
+                    // 9 x 750ms (~6.75s) gives both Classic BT EIR and BLE scan-response
+                    // packets enough time to resolve remote device names.
+                    for _ in 0..9 {
+                        thread::sleep(Duration::from_millis(750));
                         let mid = Self::collect_bluez_devices();
                         if !mid.is_empty() {
                             eng.state.lock().unwrap().bt_devices_raw = mid;
@@ -4317,7 +4902,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                     }
                 } else if let Some(btctl) = which_bin("bluetoothctl") {
                     let _ = Command::new(btctl)
-                        .args(["--timeout", "4", "scan", "on"])
+                        .args(["--timeout", "6", "scan", "on"])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();
@@ -4557,6 +5142,72 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         });
     }
 
+    fn set_osd_slider_value(&self, pct: i32) {
+        let (kind, timeout_ms, use_popup, need_unmute) = {
+            let mut st = self.state.lock().unwrap();
+            let icon = st.slider_icon.clone();
+            let timeout = st.cfg.slider_timeout_ms.max(600);
+            let popup = st.osd_popup_active;
+            if icon == "brightness" {
+                let p = pct.clamp(5, 100);
+                st.slider_pct = p;
+                st.slider_text = format!("{}%", p);
+                ("brightness", timeout, popup, false)
+            } else if matches!(icon.as_str(), "volume" | "volume-low" | "mute") {
+                let p = pct.clamp(0, 100);
+                let unmute = st.vol_muted && p > 0;
+                if unmute {
+                    st.vol_muted = false;
+                }
+                st.slider_pct = p;
+                st.slider_text = format!("{}%", p);
+                st.slider_icon = if p == 0 {
+                    "mute".into()
+                } else if p < 40 {
+                    "volume-low".into()
+                } else {
+                    "volume".into()
+                };
+                ("volume", timeout, popup, unmute)
+            } else {
+                ("", 0, false, false)
+            }
+        };
+
+        if kind.is_empty() {
+            return;
+        }
+        if use_popup {
+            arm_qt_timer(TIMER_OSD_HIDE, timeout_ms, true);
+        } else {
+            arm_qt_timer(TIMER_COLLAPSE, timeout_ms, true);
+        }
+        self.emit_groups(SIG_STATE, 0);
+
+        if kind == "brightness" {
+            self.set_system_brightness(pct.clamp(5, 100));
+        } else if kind == "volume" {
+            if need_unmute {
+                queue_control_write(ControlWrite::Toggle, move || {
+                    if let Some(wpctl) = which_bin("wpctl") {
+                        let _ = Command::new(wpctl)
+                            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    } else if let Some(pactl) = which_bin("pactl") {
+                        let _ = Command::new(pactl)
+                            .args(["set-sink-mute", "@DEFAULT_SINK@", "0"])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                });
+            }
+            self.set_system_volume(pct.clamp(0, 100));
+        }
+    }
+
     pub fn show_vol_osd(&self, pct: i32, muted: bool, force_even_if_ignoring: bool) {
         let game_cursor_hidden = self.is_fullscreen_cursor_hidden();
         let mut timeout_ms = 0i32;
@@ -4591,6 +5242,46 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                     format!("{}%", pct)
                 };
                 timeout_ms = st.cfg.slider_timeout_ms.max(600);
+                if matches!(st.mode.as_str(), "notification" | "media_expanded") {
+                    st.osd_popup_active = true;
+                    use_popup = true;
+                } else {
+                    st.osd_popup_active = false;
+                    st.mode = "slider".to_string();
+                    st.collapse_timer_running = true;
+                }
+                mask |= SIG_STATE;
+            }
+        }
+        if timeout_ms > 0 {
+            if use_popup {
+                arm_qt_timer(TIMER_OSD_HIDE, timeout_ms, true);
+            } else {
+                arm_qt_timer(TIMER_COLLAPSE, timeout_ms, true);
+            }
+        }
+        self.emit_groups(mask, 0);
+    }
+
+    pub fn show_battery_osd(&self, pct: i32, charging: bool) {
+        let game_cursor_hidden = self.is_fullscreen_cursor_hidden();
+        let p = pct.clamp(0, 100);
+        let mut timeout_ms = 0i32;
+        let mut use_popup = false;
+        let mut mask = SIG_SYSTEM;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.bat_pct = p;
+            st.bat_charging = charging;
+            if !game_cursor_hidden && st.mode != "control_center" && st.cfg.show_osd {
+                st.slider_icon = if charging { "charging".into() } else { "battery".into() };
+                st.slider_pct = p;
+                st.slider_text = format!("{}%", p);
+                timeout_ms = if charging {
+                    st.cfg.slider_timeout_ms.max(2400)
+                } else {
+                    st.cfg.slider_timeout_ms.max(1800)
+                };
                 if matches!(st.mode.as_str(), "notification" | "media_expanded") {
                     st.osd_popup_active = true;
                     use_popup = true;
@@ -4659,7 +5350,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         self.emit_groups(mask, 0);
     }
 
-    pub fn handle_ipc_command(&self, kind: &str, arg1: &str, arg2: &str) {
+    pub fn handle_ipc_command(self: &Arc<Self>, kind: &str, arg1: &str, arg2: &str) {
         match kind {
             "toggle" => {
                 stop_qt_timer(TIMER_COLLAPSE);
@@ -4739,7 +5430,11 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                     st.slider_icon = if charging { "charging".into() } else { "battery".into() };
                     st.slider_pct = pct;
                     st.slider_text = format!("{}%", pct);
-                    let to = st.cfg.slider_timeout_ms.max(600);
+                    let to = if charging {
+                        st.cfg.slider_timeout_ms.max(2400)
+                    } else {
+                        st.cfg.slider_timeout_ms.max(1600)
+                    };
                     if matches!(st.mode.as_str(), "notification" | "media_expanded") {
                         st.osd_popup_active = true;
                         (to, true)
@@ -4779,32 +5474,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 self.open_search_popup(arg1);
             }
             "open_tab" => {
-                let valid_tab = match arg1 {
-                    "controls" | "calendar" | "tasks" | "apps" | "notifications" => arg1,
-                    _ => "controls",
-                };
-                stop_qt_timer(TIMER_COLLAPSE);
-                stop_qt_timer(TIMER_CC_LEAVE);
-                let need_x11_poll = {
-                    let mut st = self.state.lock().unwrap();
-                    st.collapse_timer_running = false;
-                    st.search_forced = false;
-                    st.search_query.clear();
-                    st.search_results.clear();
-                    st.cc_sub_menu.clear();
-                    st.wifi_password_ssid.clear();
-                    st.mode = "control_center".to_string();
-                    st.cc_opened_ts = Instant::now();
-                    st.prev_outside_btn_mask = 0x700;
-                    st.requested_cc_tab = valid_tab.to_string();
-                    st.cfg.cc_close_on_outside_click
-                        && !st.kwin_cursor_active
-                        && env::var_os("WAYLAND_DISPLAY").is_none()
-                };
-                if need_x11_poll {
-                    arm_qt_timer(TIMER_X11_OUTSIDE, 60, false);
-                }
-                self.emit_groups(SIG_STATE | SIG_SEARCH | SIG_OPEN_TAB, 0);
+                self.open_cc_tab(arg1);
             }
             "notify" => {
                 let (timeout_ms, emit_glow) = {
@@ -4815,7 +5485,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                         st.dnd_glow_color1 = st.cfg.accent_color.clone();
                         st.dnd_glow_color2 = "#cba6f7".to_string();
                     }
-                    if st.dnd_on {
+                    if !st.can_show_notification_popup() {
                         (0, glow)
                     } else {
                         st.notif_title = arg1.to_string();
@@ -4884,6 +5554,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
     fn toggle_bluetooth(self: &Arc<Self>) {
         let (on, sub) = {
             let mut st = self.state.lock().unwrap();
+            if !st.bt_present { return; }
             st.bt_on = !st.bt_on;
             if !st.bt_on {
                 st.bt_connected_count = 0;
@@ -4911,7 +5582,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(1200));
                 if sub == "bluetooth" {
-                    eng.scan_bluetooth(false);
+                    eng.scan_bluetooth(true);
                 } else {
                     eng.refresh_system_controls();
                 }
@@ -4946,29 +5617,190 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         }
     }
 
-    fn toggle_hotspot(&self) {
+    fn toggle_hotspot(self: &Arc<Self>) {
         let on = {
-            let mut st = self.state.lock().unwrap();
-            st.hotspot_on = !st.hotspot_on;
-            st.hotspot_on
+            let st = self.state.lock().unwrap();
+            !st.hotspot_on
         };
-        self.emit_groups(SIG_SYSTEM, 0);
+        if on {
+            let (ssid, pass) = {
+                let st = self.state.lock().unwrap();
+                (st.hotspot_ssid.clone(), st.hotspot_password.clone())
+            };
+            self.start_hotspot_with_config(&ssid, &pass);
+        } else {
+            self.stop_hotspot();
+        }
+    }
+
+    fn refresh_hotspot_config(self: &Arc<Self>) {
+        let eng = Arc::clone(self);
         thread::spawn(move || {
-            if let Some(nmcli) = which_bin("nmcli") {
-                if on {
-                    let _ = Command::new(nmcli)
-                        .args(["device", "wifi", "hotspot"])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                } else {
-                    let _ = Command::new(nmcli)
-                        .args(["connection", "down", "Hotspot"])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+            let Some(nmcli) = which_bin("nmcli") else {
+                return;
+            };
+            let mut active = false;
+            if let Ok(out) = cmd_c(&nmcli)
+                .args(["-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
+                .stderr(Stdio::null())
+                .output()
+            {
+                active = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .any(|l| l.starts_with("Hotspot:"));
+            }
+            let mut ssid = String::new();
+            let mut psk = String::new();
+            if let Ok(out) = cmd_c(&nmcli)
+                .args([
+                    "-s",
+                    "-g",
+                    "802-11-wireless.ssid,802-11-wireless-security.psk",
+                    "connection",
+                    "show",
+                    "Hotspot",
+                ])
+                .stderr(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .map(|l| l.trim().to_string())
+                        .collect();
+                    if let Some(s) = lines.first() {
+                        if !s.is_empty() {
+                            ssid = s.clone();
+                        }
+                    }
+                    if let Some(p) = lines.get(1) {
+                        if !p.is_empty() {
+                            psk = p.clone();
+                        }
+                    }
                 }
             }
+            {
+                let mut st = eng.state.lock().unwrap();
+                st.hotspot_on = active;
+                if !ssid.is_empty() {
+                    st.hotspot_ssid = ssid;
+                } else if st.hotspot_ssid.trim().is_empty() {
+                    st.hotspot_ssid = "DynaIS-Hotspot".to_string();
+                }
+                if !psk.is_empty() {
+                    st.hotspot_password = psk;
+                }
+            }
+            eng.emit_groups(SIG_SYSTEM, 0);
+        });
+    }
+
+    fn start_hotspot_with_config(self: &Arc<Self>, raw_ssid: &str, raw_password: &str) {
+        let clean_ssid = {
+            let t = raw_ssid.trim();
+            if t.is_empty() { "DynaIS-Hotspot".to_string() } else { t.to_string() }
+        };
+        let clean_pass = raw_password.trim().to_string();
+        if !clean_pass.is_empty() && clean_pass.chars().count() < 8 {
+            {
+                let mut st = self.state.lock().unwrap();
+                st.hotspot_ssid = clean_ssid;
+                st.hotspot_password = clean_pass;
+                st.hotspot_error = "hotspot_pass_short";
+            }
+            self.emit_groups(SIG_SYSTEM, 0);
+            return;
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            st.hotspot_ssid = clean_ssid.clone();
+            st.hotspot_password = clean_pass.clone();
+            st.hotspot_error = "";
+            st.hotspot_busy = true;
+        }
+        self.emit_groups(SIG_SYSTEM, 0);
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            let Some(nmcli) = which_bin("nmcli") else {
+                {
+                    let mut st = eng.state.lock().unwrap();
+                    st.hotspot_busy = false;
+                    st.hotspot_on = false;
+                    st.hotspot_error = "hotspot_err_no_nmcli";
+                }
+                eng.emit_groups(SIG_SYSTEM, 0);
+                return;
+            };
+            let _ = cmd_c(&nmcli)
+                .args(["connection", "down", "Hotspot"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let mut args = vec![
+                "device".to_string(),
+                "wifi".to_string(),
+                "hotspot".to_string(),
+                "ssid".to_string(),
+                clean_ssid.clone(),
+            ];
+            if !clean_pass.is_empty() {
+                args.push("password".to_string());
+                args.push(clean_pass.clone());
+            }
+            let ok = cmd_c(&nmcli)
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            let mut resolved_pass = clean_pass;
+            if ok && resolved_pass.is_empty() {
+                if let Ok(out) = cmd_c(&nmcli)
+                    .args(["-s", "-g", "802-11-wireless-security.psk", "connection", "show", "Hotspot"])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !p.is_empty() {
+                        resolved_pass = p;
+                    }
+                }
+            }
+            {
+                let mut st = eng.state.lock().unwrap();
+                st.hotspot_busy = false;
+                st.hotspot_on = ok;
+                st.hotspot_password = resolved_pass;
+                st.hotspot_error = if ok { "" } else { "hotspot_err_failed" };
+            }
+            eng.emit_groups(SIG_SYSTEM, 0);
+        });
+    }
+
+    fn stop_hotspot(self: &Arc<Self>) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.hotspot_busy = true;
+            st.hotspot_error = "";
+        }
+        self.emit_groups(SIG_SYSTEM, 0);
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            if let Some(nmcli) = which_bin("nmcli") {
+                let _ = cmd_c(&nmcli)
+                    .args(["connection", "down", "Hotspot"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            {
+                let mut st = eng.state.lock().unwrap();
+                st.hotspot_on = false;
+                st.hotspot_busy = false;
+            }
+            eng.emit_groups(SIG_SYSTEM, 0);
         });
     }
 
@@ -5056,8 +5888,8 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         let on = {
             let mut st = self.state.lock().unwrap();
             st.airplane_on = !st.airplane_on;
-            st.wifi_on = !st.airplane_on;
-            st.bt_on = !st.airplane_on;
+            st.wifi_on = st.adapters.wifi && !st.airplane_on;
+            st.bt_on = st.bt_present && !st.airplane_on;
             st.airplane_on
         };
         self.emit_groups(SIG_SYSTEM, 0);
@@ -5081,10 +5913,74 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
     }
 
     fn toggle_dnd(self: &Arc<Self>) {
-        let (on, prev_cookie) = {
+        let target = {
             let mut st = self.state.lock().unwrap();
-            st.dnd_on = !st.dnd_on;
-            (st.dnd_on, st.dnd_cookie)
+            st.dnd_until = None;
+            st.dnd_remaining_min = 0;
+            !st.dnd_on
+        };
+        self.set_dnd_enabled(target);
+    }
+
+    fn set_dnd_timer(self: &Arc<Self>, minutes: i32) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if minutes > 0 {
+                st.dnd_until = Some(Instant::now() + Duration::from_secs(minutes as u64 * 60));
+                st.dnd_remaining_min = minutes;
+            } else {
+                st.dnd_until = None;
+                st.dnd_remaining_min = 0;
+            }
+        }
+        self.set_dnd_enabled(true);
+    }
+
+    fn set_dnd_glow_effect(self: &Arc<Self>, effect: &str) {
+        let valid = matches!(
+            effect,
+            "breathe_inner" | "breathe_edge" | "orbit" | "wave_inner" | "shimmer_inner" | "shimmer_edge" | "none"
+        );
+        if !valid {
+            return;
+        }
+        let preview = {
+            let mut st = self.state.lock().unwrap();
+            st.cfg.dnd_glow_effect = effect.to_string();
+            let _ = save_config(&st.cfg);
+            if effect != "none" {
+                st.dnd_glow_color1 = st.cfg.accent_color.clone();
+                st.dnd_glow_color2 = "#f38ba8".to_string();
+                true
+            } else {
+                false
+            }
+        };
+        if preview {
+            self.emit_groups(SIG_CONFIG | SIG_STATE | SIG_DND_GLOW, 0);
+        } else {
+            self.emit_groups(SIG_CONFIG, 0);
+        }
+    }
+
+    fn preview_dnd_glow(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.dnd_glow_color1 = st.cfg.accent_color.clone();
+            st.dnd_glow_color2 = "#f38ba8".to_string();
+        }
+        self.emit_groups(SIG_STATE | SIG_DND_GLOW, 0);
+    }
+
+    fn set_dnd_enabled(self: &Arc<Self>, on: bool) {
+        let prev_cookie = {
+            let mut st = self.state.lock().unwrap();
+            st.dnd_on = on;
+            if !on {
+                st.dnd_until = None;
+                st.dnd_remaining_min = 0;
+            }
+            st.dnd_cookie
         };
         self.emit_groups(SIG_SYSTEM, 0);
         let de = self.current_desktop.clone();
@@ -5338,18 +6234,12 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
 
             let (wifi_on, wifi_ssid, wifi_sig) = query_wifi_status();
 
-            let bt_on = fs::read_dir("/sys/class/rfkill").ok().and_then(|entries| {
-                let mut enabled = None;
-                for entry in entries.flatten() {
-                    let dir = entry.path();
-                    if fs::read_to_string(dir.join("type")).unwrap_or_default().trim() == "bluetooth" {
-                        if let Ok(soft) = fs::read_to_string(dir.join("soft")) {
-                            enabled = Some(enabled.unwrap_or(false) || soft.trim() == "0");
-                        }
-                    }
-                }
-                enabled
-            }).unwrap_or(true);
+            let adapters = crate::network::Adapters::read();
+            let bt_radio = crate::network::radio_state("bluetooth");
+            let bt_present = bt_radio.is_some() || fs::read_dir("/sys/class/bluetooth")
+                .is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("hci"))));
+            let bt_on = bt_present && bt_radio.unwrap_or(true);
+            let wifi_on = wifi_on && adapters.wifi;
             let (bt_cnt, bt_name, bt_bat) = if bt_on {
                 let devs = Self::collect_bluez_devices();
                 summarize_bt_connected(&devs)
@@ -5380,6 +6270,9 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                     st.bri_pct = bp;
                     st.bri_max = bm;
                 }
+                st.airplane_on = (adapters.wifi || bt_present) && !wifi_on && !bt_on;
+                st.adapters = adapters;
+                st.bt_present = bt_present;
                 st.wifi_on = wifi_on;
                 st.wifi_ssid = wifi_ssid;
                 st.wifi_signal_pct = wifi_sig;
@@ -5387,7 +6280,6 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 st.bt_connected_count = bt_cnt;
                 st.bt_connected_name = bt_name;
                 st.bt_battery_pct = bt_bat;
-                st.airplane_on = !wifi_on && !bt_on;
                 st.hotspot_on = hotspot_on;
                 st.power_profile = pwr_prof;
                 let (b, bc, c, r) = read_sys_metrics(&mut st.prev_cpu);
@@ -5401,17 +6293,96 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         });
     }
 
-    fn toggle_caffeine(self: &Arc<Self>) {
-        let (on, prev_cookie) = {
+    fn check_timed_toggles(self: &Arc<Self>) {
+        let now = Instant::now();
+        let (disable_dnd, disable_caf, changed) = {
             let mut st = self.state.lock().unwrap();
-            st.caffeine_on = !st.caffeine_on;
-            if !st.caffeine_on {
+            let mut dnd_off = false;
+            let mut caf_off = false;
+            let mut dirty = false;
+
+            if st.dnd_on {
+                if let Some(end) = st.dnd_until {
+                    if now >= end {
+                        st.dnd_until = None;
+                        st.dnd_remaining_min = 0;
+                        dnd_off = true;
+                        dirty = true;
+                    } else {
+                        let rem = (((end - now).as_secs() + 59) / 60).max(1) as i32;
+                        if rem != st.dnd_remaining_min {
+                            st.dnd_remaining_min = rem;
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            if st.caffeine_on {
+                if let Some(end) = st.caffeine_until {
+                    if now >= end {
+                        st.caffeine_until = None;
+                        st.caffeine_remaining_min = 0;
+                        caf_off = true;
+                        dirty = true;
+                    } else {
+                        let rem = (((end - now).as_secs() + 59) / 60).max(1) as i32;
+                        if rem != st.caffeine_remaining_min {
+                            st.caffeine_remaining_min = rem;
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            (dnd_off, caf_off, dirty)
+        };
+        if disable_dnd {
+            self.set_dnd_enabled(false);
+        }
+        if disable_caf {
+            self.set_caffeine_enabled(false);
+        }
+        if changed && !disable_dnd && !disable_caf {
+            self.emit_groups(SIG_SYSTEM, 0);
+        }
+    }
+
+    fn toggle_caffeine(self: &Arc<Self>) {
+        let target = {
+            let mut st = self.state.lock().unwrap();
+            st.caffeine_until = None;
+            st.caffeine_remaining_min = 0;
+            !st.caffeine_on
+        };
+        self.set_caffeine_enabled(target);
+    }
+
+    fn set_caffeine_timer(self: &Arc<Self>, minutes: i32) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if minutes > 0 {
+                st.caffeine_until = Some(Instant::now() + Duration::from_secs(minutes as u64 * 60));
+                st.caffeine_remaining_min = minutes;
+            } else {
+                st.caffeine_until = None;
+                st.caffeine_remaining_min = 0;
+            }
+        }
+        self.set_caffeine_enabled(true);
+    }
+
+    fn set_caffeine_enabled(self: &Arc<Self>, on: bool) {
+        let prev_cookie = {
+            let mut st = self.state.lock().unwrap();
+            st.caffeine_on = on;
+            if !on {
+                st.caffeine_until = None;
+                st.caffeine_remaining_min = 0;
                 if let Some(mut child) = st.caffeine_proc.take() {
                     let _ = child.kill();
                     let _ = child.wait();
                 }
             }
-            (st.caffeine_on, st.caffeine_cookie)
+            st.caffeine_cookie
         };
         self.emit_groups(SIG_SYSTEM, 0);
         let eng = Arc::clone(self);
@@ -5473,21 +6444,30 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
 
     fn cycle_power_profile(self: &Arc<Self>) {
         let next = {
-            let mut st = self.state.lock().unwrap();
-            let n = match st.power_profile.as_str() {
+            let st = self.state.lock().unwrap();
+            match st.power_profile.as_str() {
                 "power-saver" => "balanced",
                 "balanced" => "performance",
                 "performance" => "power-saver",
                 _ => "balanced",
             }
-            .to_string();
-            st.power_profile = n.clone();
-            n
         };
+        self.set_power_profile(next);
+    }
+
+    fn set_power_profile(self: &Arc<Self>, profile: &str) {
+        if !matches!(profile, "power-saver" | "balanced" | "performance") {
+            return;
+        }
+        let target = profile.to_string();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.power_profile = target.clone();
+        }
         self.emit_groups(SIG_SYSTEM, 0);
         let eng = Arc::clone(self);
         thread::spawn(move || {
-            apply_power_profile(&next);
+            apply_power_profile(&target);
             let actual = query_power_profile();
             let changed = {
                 let mut st = eng.state.lock().unwrap();
@@ -5507,7 +6487,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
     pub fn refresh_displays(self: &Arc<Self>) {
         {
             let mut st = self.state.lock().unwrap();
-            if st.display_scanning {
+            if st.display_scanning || st.display_revert_snap.is_some() {
                 return;
             }
             st.display_scanning = true;
@@ -5534,72 +6514,54 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         mode_id: &str,
         rotation: &str,
     ) {
-        let should_apply = {
-            let mut st = self.state.lock().unwrap();
-            let cur_out = st
-                .display_outputs
-                .iter()
-                .find(|o| o.get("name").and_then(|v| v.as_str()) == Some(output_name))
-                .cloned();
-
-            if let Some(co) = &cur_out {
-                let c_res = co.get("curRes").and_then(|v| v.as_str()).unwrap_or("");
-                let c_rot = co.get("curRot").and_then(|v| v.as_str()).unwrap_or("normal");
-                let c_hz = co.get("curHzNum").and_then(|v| v.as_f64()).unwrap_or(60.0);
-                let c_mid = co.get("curModeId").and_then(|v| v.as_str()).unwrap_or("");
-
-                if st.display_confirm_sec == 0
-                    && c_res == res_wh
-                    && c_rot == rotation
-                    && (c_hz - hz).abs() < 0.6
-                {
-                    false
-                } else {
-                    if st.display_revert_snap.is_none() {
-                        st.display_revert_snap = Some(DisplayRevertSnapshot {
-                            backend: backend.to_string(),
-                            output_name: output_name.to_string(),
-                            res_wh: c_res.to_string(),
-                            hz: c_hz,
-                            mode_id: c_mid.to_string(),
-                            rotation: c_rot.to_string(),
-                        });
-                    }
-                    st.display_confirm_sec = 10;
-                    true
-                }
-            } else {
-                st.display_confirm_sec = 10;
-                true
+        let previous = {
+            let st = self.state.lock().unwrap();
+            let Some(out) = st.display_outputs.iter().find(|o| o["name"] == output_name && o["backend"] == backend) else { return };
+            if out["enabled"] == false { return; }
+            if out["curModeId"] == mode_id && out["curRot"] == rotation { return; }
+            DisplayChange::Mode {
+                backend: backend.into(), name: output_name.into(),
+                resolution: out["curRes"].as_str().unwrap_or_default().into(),
+                hz: out["curHzNum"].as_f64().unwrap_or(60.0),
+                mode_id: out["curModeId"].as_str().unwrap_or_default().into(),
+                rotation: out["curRot"].as_str().unwrap_or("normal").into(),
             }
         };
+        let requested = DisplayChange::Mode {
+            backend: backend.into(), name: output_name.into(), resolution: res_wh.into(),
+            hz, mode_id: mode_id.into(), rotation: rotation.into(),
+        };
+        self.preview_display_change(move || Some((requested, previous)));
+    }
 
-        if !should_apply {
-            return;
+    fn preview_display_change(
+        self: &Arc<Self>,
+        plan: impl FnOnce() -> Option<(DisplayChange, DisplayChange)> + Send + 'static,
+    ) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.display_scanning || st.display_revert_snap.is_some() { return; }
+            st.display_scanning = true;
+            st.display_change_failed = false;
         }
-
-        arm_qt_timer(TIMER_DISPLAY_REVERT, 1000, false);
         self.emit_groups(SIG_DISPLAY_LIST, 0);
-
-        let b = backend.to_string();
-        let o = output_name.to_string();
-        let r = res_wh.to_string();
-        let m = mode_id.to_string();
-        let rot = rotation.to_string();
         let eng = Arc::clone(self);
         thread::spawn(move || {
-            let ok = crate::display::apply_display_config(&b, &o, &r, hz, &m, &rot);
-            if !ok {
-                stop_qt_timer(TIMER_DISPLAY_REVERT);
-                {
-                    let mut st = eng.state.lock().unwrap();
-                    st.display_confirm_sec = 0;
-                    st.display_revert_snap = None;
+            let revert = plan().and_then(|(apply, undo)| apply.apply().then_some(undo));
+            let applied = revert.is_some();
+            let outputs = crate::display::collect_displays_json();
+            {
+                let mut st = eng.state.lock().unwrap();
+                st.display_scanning = false;
+                st.display_change_failed = !applied;
+                st.display_revert_snap = revert;
+                st.display_outputs = outputs;
+                if applied {
+                    st.display_confirm_sec = 10;
+                    arm_qt_timer(TIMER_DISPLAY_REVERT, 1000, false);
                 }
-                eng.emit_groups(SIG_DISPLAY_LIST, 0);
             }
-            thread::sleep(Duration::from_millis(260));
-            eng.refresh_displays();
+            eng.emit_groups(SIG_DISPLAY_LIST, 0);
         });
     }
 
@@ -5618,6 +6580,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         let snap = {
             let mut st = self.state.lock().unwrap();
             st.display_confirm_sec = 0;
+            if st.display_revert_snap.is_some() { st.display_scanning = true; }
             st.display_revert_snap.take()
         };
         self.emit_groups(SIG_DISPLAY_LIST, 0);
@@ -5626,19 +6589,18 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         }
     }
 
-    fn revert_display_with_snapshot(self: &Arc<Self>, snap: DisplayRevertSnapshot) {
+    fn revert_display_with_snapshot(self: &Arc<Self>, snap: DisplayChange) {
         let eng = Arc::clone(self);
         thread::spawn(move || {
-            let _ = crate::display::apply_display_config(
-                &snap.backend,
-                &snap.output_name,
-                &snap.res_wh,
-                snap.hz,
-                &snap.mode_id,
-                &snap.rotation,
-            );
-            thread::sleep(Duration::from_millis(260));
-            eng.refresh_displays();
+            let ok = snap.apply();
+            let outs = crate::display::collect_displays_json();
+            {
+                let mut st = eng.state.lock().unwrap();
+                st.display_scanning = false;
+                st.display_change_failed = !ok;
+                st.display_outputs = outs;
+            }
+            eng.emit_groups(SIG_DISPLAY_LIST, 0);
         });
     }
 
@@ -5650,7 +6612,9 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
                 && !st.cc_edit_active
                 && st.wifi_password_ssid.is_empty()
                 && !st.cal_input_active
-                && st.display_confirm_sec == 0
+                && !st.hotspot_input_active
+                && !st.hotspot_busy
+                && !st.display_scanning && st.display_confirm_sec == 0
                 && st.cc_opened_ts.elapsed() >= Duration::from_millis(280)
         };
         if should_close {
@@ -5660,12 +6624,9 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
     }
 
     fn poll_x11_outside_click(&self) {
-        let (active, scale) = {
+        let active = {
             let st = self.state.lock().unwrap();
-            (
-                st.mode == "control_center" && st.cfg.cc_close_on_outside_click,
-                (st.cfg.scale_pct as f64) / 100.0,
-            )
+            st.mode == "control_center" && st.cfg.cc_close_on_outside_click
         };
         if !active {
             stop_qt_timer(TIMER_X11_OUTSIDE);
@@ -5677,7 +6638,7 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
         let Some(pointer) = pointer else {
             return;
         };
-        let (rx, ry, sw, mask) = (pointer.x, pointer.y, pointer.width, pointer.buttons);
+        let mask = pointer.buttons;
         let btn_pressed = (mask & 0x700) != 0;
         let was_pressed = {
             let mut st = self.state.lock().unwrap();
@@ -5686,11 +6647,10 @@ fn sync_gnome_custom_keybindings(items: &[(&str, String, String, &str)]) {
             prev
         };
         if btn_pressed && !was_pressed {
-            let half_w = (210.0 * scale).ceil() as i32;
-            let max_h = (470.0 * scale).ceil() as i32;
-            let cx = sw / 2;
-            let outside = rx < cx - half_w || rx > cx + half_w || ry > max_h;
-            if outside {
+            // XQueryPointer returns the immediate child of the root at press time.
+            // The unmanaged overlay is a root child. X already applies its current input mask.
+            let overlay = unsafe { qt_overlay_window_id() };
+            if overlay != 0 && pointer.child_window != overlay {
                 self.on_outside_window_clicked();
             }
         }
@@ -5892,8 +6852,22 @@ impl DynaisState {
         (visibility_changed || grab_changed || target_changed, peek_changed, peek, collapse)
     }
 
+    fn can_show_notification_popup(&self) -> bool {
+        !self.dnd_on && self.mode != "control_center" && !self.search_forced && self.search_query.is_empty()
+    }
+
+    fn front_progress(&self) -> Option<&crate::progress::Task> {
+        self.progress_tasks.iter().find(|t| t.key == self.primary_task_key)
+    }
+
+    fn background_progress(&self) -> Option<&crate::progress::Task> {
+        self.front_progress().or_else(|| self.progress_tasks.iter()
+            .find(|t| !matches!(t.phase.as_str(), "completed" | "failed" | "cancelled" | "ended")))
+            .or_else(|| self.progress_tasks.first())
+    }
+
     fn resting_mode(&self) -> String {
-        if self.all_players.len() >= 2 {
+        if !self.progress_tasks.is_empty() || self.all_players.len() >= 2 {
             "media_compact".to_string()
         } else if self.has_media || self.cfg.idle_mode == "pill" {
             "idle".to_string()
@@ -5928,6 +6902,7 @@ impl DynaisState {
             let actions = get_app_context_actions(&s.name, &s.cmd, &s.icon);
             out.push(json!({
                 "name": s.name,
+                "hidden": s.hidden,
                 "icon": s.icon,
                 "iconUrl": icon_url,
                 "cmd": s.cmd,
@@ -5996,7 +6971,7 @@ impl DynaisState {
     }
 
     fn update_secondary_bubble_info(&mut self) {
-        if !self.has_media || self.all_players.len() <= 1 {
+        if self.progress_tasks.is_empty() && (!self.has_media || self.all_players.len() <= 1) {
             self.task_queue = vec!["clock".to_string()];
             if let Some(p) = self.all_players.first() {
                 self.task_queue.push(p.service.clone());
@@ -6013,6 +6988,8 @@ impl DynaisState {
         for p in &self.all_players {
             valid_keys.push(p.service.clone());
         }
+
+        valid_keys.extend(self.progress_tasks.iter().map(|task| task.key.clone()));
 
         let mut cleaned_q: Vec<String> = self
             .task_queue
@@ -6047,6 +7024,9 @@ impl DynaisState {
                     "label": clock_label,
                 }))
             } else {
+                if let Some(task) = self.progress_tasks.iter().find(|t| t.key == k) {
+                    return Some(json!({"key": k, "kind":task.kind, "iconUrl":"", "isClock":false, "label":task.name}));
+                }
                 self.all_players.iter().find(|p| p.service == k).map(|p| {
                     json!({
                         "key": k,
@@ -6085,7 +7065,9 @@ impl DynaisState {
             .unwrap_or(false);
         self.secondary_tasks = tasks;
 
-        let front_exp_key = if self.expanded_show_clock {
+        let front_exp_key = if self.front_progress().is_some() {
+            self.primary_task_key.clone()
+        } else if self.expanded_show_clock {
             "clock".to_string()
         } else if !self.selected_service.is_empty() {
             self.selected_service.clone()
@@ -6201,6 +7183,11 @@ impl DynaisState {
             m.insert("notifIconUrl".into(), json!(self.notif_icon_url));
             m.insert("notifDbusId".into(), json!(self.notif_dbus_id));
             m.insert("notifActions".into(), json!(self.notif_actions));
+            m.insert("sudoPromptTitle".into(), json!(self.sudo_prompt_title));
+            m.insert("sudoPromptSubtitle".into(), json!(self.sudo_prompt_subtitle));
+            m.insert("sudoPromptError".into(), json!(self.sudo_prompt_error));
+            m.insert("sudoPromptBusy".into(), json!(self.sudo_prompt_busy));
+            m.insert("distroUpdateRunning".into(), json!(self.distro_update_running));
         }
 
         if mask & SIG_LANGUAGE != 0 {
@@ -6250,7 +7237,11 @@ impl DynaisState {
             m.insert("scaleFactor".into(), json!((self.cfg.scale_pct as f64) / 100.0));
             m.insert("animDuration".into(), json!(self.cfg.anim_duration_ms.max(60)));
             m.insert("mediaEffect".into(), json!(self.cfg.media_effect));
+            m.insert("progressEdgeEffect".into(), json!(self.cfg.progress_edge_effect));
+            m.insert("progressEffect".into(), json!(self.cfg.progress_effect));
+            m.insert("progressColor".into(), json!(if self.cfg.progress_color_mode == "custom" { &self.cfg.progress_custom_color } else { &self.cfg.accent_color }));
             m.insert("dndGlowEffect".into(), json!(self.cfg.dnd_glow_effect));
+            m.insert("osdStyle".into(), json!(self.cfg.osd_style));
             m.insert("dndGlowThickness".into(), json!(self.cfg.dnd_glow_thickness));
             m.insert("dndGlowSpeedMs".into(), json!(self.cfg.dnd_glow_speed_ms));
             m.insert("hoverExpand".into(), json!(self.cfg.hover_expand));
@@ -6291,8 +7282,9 @@ impl DynaisState {
             m.insert("trackProgressRatio".into(), json!(ratio));
             m.insert(
                 "primaryTaskKind".into(),
-                json!(if self.primary_task_key == "clock" { "clock" } else { "media" }),
+                json!(self.front_progress().map(|t| t.kind.as_str()).unwrap_or(if self.primary_task_key == "clock" { "clock" } else { "media" })),
             );
+            m.insert("progressTask".into(), self.background_progress().map(|t| json!(t)).unwrap_or_else(|| json!({})));
             m.insert("secondaryTasks".into(), json!(self.secondary_tasks));
             m.insert("expandedShowClock".into(), json!(self.expanded_show_clock));
             m.insert("expandedBackTasks".into(), json!(self.expanded_back_tasks));
@@ -6308,6 +7300,10 @@ impl DynaisState {
             m.insert("volMuted".into(), json!(self.vol_muted));
             m.insert("briPct".into(), json!(self.bri_pct));
             m.insert("wifiOn".into(), json!(self.wifi_on));
+            m.insert("wifiPresent".into(), json!(self.adapters.wifi));
+            m.insert("wiredAvailable".into(), json!(!self.adapters.ethernet.is_empty()));
+            m.insert("wiredConnected".into(), json!(self.adapters.wired));
+            m.insert("btPresent".into(), json!(self.bt_present));
             m.insert("wifiSsid".into(), json!(self.wifi_ssid));
             m.insert("wifiSignalPct".into(), json!(self.wifi_signal_pct));
             m.insert("btOn".into(), json!(self.bt_on));
@@ -6316,10 +7312,16 @@ impl DynaisState {
             m.insert("btBatteryPct".into(), json!(self.bt_battery_pct));
             m.insert("darkTheme".into(), json!(self.dark_theme));
             m.insert("hotspotOn".into(), json!(self.hotspot_on));
+            m.insert("hotspotSsid".into(), json!(self.hotspot_ssid));
+            m.insert("hotspotPassword".into(), json!(self.hotspot_password));
+            m.insert("hotspotError".into(), json!(self.hotspot_error));
+            m.insert("hotspotBusy".into(), json!(self.hotspot_busy));
             m.insert("nightLightOn".into(), json!(self.nightlight_on));
             m.insert("airplaneOn".into(), json!(self.airplane_on));
             m.insert("dndOn".into(), json!(self.dnd_on));
+            m.insert("dndRemainingMin".into(), json!(self.dnd_remaining_min));
             m.insert("caffeineOn".into(), json!(self.caffeine_on));
+            m.insert("caffeineRemainingMin".into(), json!(self.caffeine_remaining_min));
             m.insert("powerProfile".into(), json!(self.power_profile));
             m.insert("batPct".into(), json!(self.bat_pct));
             m.insert("batCharging".into(), json!(self.bat_charging));
@@ -6334,6 +7336,8 @@ impl DynaisState {
         }
 
         if mask & SIG_WIFI_LIST != 0 {
+            m.insert("wifiConnecting".into(), json!(self.wifi_connecting));
+            m.insert("wifiError".into(), json!(self.wifi_error));
             m.insert("wifiPasswordSsid".into(), json!(self.wifi_password_ssid));
             m.insert("wifiNetworks".into(), json!(self.wifi_networks));
             m.insert("wifiScanning".into(), json!(self.wifi_scanning));
@@ -6348,6 +7352,7 @@ impl DynaisState {
                     .filter(|d| {
                         !d.get("unnamed").and_then(|v| v.as_bool()).unwrap_or(false)
                             || d.get("connected").and_then(|v| v.as_bool()).unwrap_or(false)
+                            || d.get("paired").and_then(|v| v.as_bool()).unwrap_or(false)
                     })
                     .cloned()
                     .collect()
@@ -6383,6 +7388,7 @@ impl DynaisState {
 
         if mask & SIG_DISPLAY_LIST != 0 {
             m.insert("displayOutputs".into(), json!(self.display_outputs));
+            m.insert("displayChangeFailed".into(), json!(self.display_change_failed));
             m.insert("displayScanning".into(), json!(self.display_scanning));
             m.insert("displayConfirmSec".into(), json!(self.display_confirm_sec));
         }
@@ -6481,6 +7487,7 @@ impl DynaisState {
                 })
                 .collect();
             m.insert("ccTabOrder".into(), json!(self.cc_layout.tab_order));
+            m.insert("ccHiddenTiles".into(), json!(self.cc_layout.hidden_tiles));
             m.insert("ccControlsTiles".into(), json!(self.cc_layout.controls_tiles));
             m.insert("ccAppsTiles".into(), json!(self.cc_layout.apps_tiles));
             m.insert("ccControlsTileStyle".into(), json!(self.cc_layout.controls_tile_style));
@@ -6700,6 +7707,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn progress_coexists_with_clock_and_restores_hidden_mode() {
+        let eng = DynaisEngine::new();
+        {
+            let mut st = eng.state.lock().unwrap();
+            st.cfg.hover_expand = true;
+            st.cfg.idle_mode = "hidden".into();
+            st.mode = "hidden".into();
+        }
+        let task = |key: &str, kind: &str| crate::progress::Task { key:key.into(), kind:kind.into(), ..Default::default() };
+        eng.set_progress(vec![task("first","transfer"),task("second","update")]);
+        eng.set_hovered(true);
+        {
+            let st = eng.state.lock().unwrap();
+            assert_eq!(st.mode,"media_expanded");
+            assert_eq!(st.front_progress().unwrap().kind,"transfer");
+            assert_eq!(st.expanded_back_tasks.len(),2);
+        }
+        eng.select_task("second");
+        assert_eq!(eng.state.lock().unwrap().front_progress().unwrap().kind,"update");
+        eng.select_task("clock");
+        {
+            let st = eng.state.lock().unwrap();
+            assert!(st.expanded_show_clock);
+            assert!(st.front_progress().is_none());
+            assert_eq!(st.background_progress().unwrap().kind, "transfer");
+        }
+        eng.select_task("first");
+        eng.on_collapse_timeout();
+        assert_eq!(eng.state.lock().unwrap().mode,"media_compact");
+        eng.set_progress(Vec::new());
+        assert_eq!(eng.state.lock().unwrap().mode,"hidden");
+    }
+
+    #[test]
+    fn clock_and_media_keep_their_foreground_with_transfer_in_background() {
+        let eng = DynaisEngine::new();
+        let player = "org.mpris.MediaPlayer2.test";
+        {
+            let mut st = eng.state.lock().unwrap();
+            st.mode = "idle".into();
+            st.has_media = true;
+            st.all_players.push(MprisPlayer {
+                service: player.into(), playing: true, title: "Track".into(), artist: String::new(),
+                art_url: String::new(), icon_url: String::new(), track_id: String::new(),
+                len_sec: 120, pos_sec: 1, pos_fetched: true, has_de: false,
+            });
+        }
+        let mut transfer = crate::progress::Task {
+            key: "copy".into(), kind: "transfer".into(), percent: Some(25.0), ..Default::default()
+        };
+        eng.set_progress(vec![transfer.clone()]);
+        let props = || eng.state.lock().unwrap().build_patch(SIG_MEDIA);
+        assert_eq!(props()["primaryTaskKind"], "clock");
+        assert_eq!(props()["progressTask"]["percent"], 25.0);
+        eng.select_task(player);
+        transfer.percent = Some(60.0);
+        eng.set_progress(vec![transfer]);
+        assert_eq!(props()["primaryTaskKind"], "media");
+        assert_eq!(props()["progressTask"]["percent"], 60.0);
+        eng.set_progress(Vec::new());
+        assert_eq!(props()["progressTask"], json!({}));
+    }
+
+    #[test]
     fn reaping_finished_commands_leaves_running_children_alone() {
         let mut running = Command::new("cat")
             .stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
@@ -6789,6 +7860,7 @@ mod tests {
                 width: 1600,
                 height: 1200,
                 buttons: 0,
+                child_window: 0,
             }),
         };
         let screen_size = (1920.0, 1200.0);
