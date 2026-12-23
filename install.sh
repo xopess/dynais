@@ -29,7 +29,7 @@ elif [[ "${DISTRO_ID}" == "alpine" ]]; then
     exec bash "${ROOT_DIR}/scripts/install-alpine.sh"
 elif [[ "${DISTRO_ID}" == "nixos" ]]; then
     echo "[DynaIS] NixOS detected. Building/installing inside current Nix environment..."
-    echo "[DynaIS] Tip: nix-shell -p rustc cargo gcc pkg-config qt6.qtbase qt6.qtdeclarative qt6.qtwayland kdePackages.layer-shell-qt xorg.libX11 xorg.libXfixes"
+    echo "[DynaIS] Tip: nix-shell -p rustc cargo gcc pkg-config qt6.qtbase qt6.qtdeclarative qt6.qtwayland kdePackages.layer-shell-qt xorg.libX11 xorg.libXfixes xorg.libxcb glib"
     exec bash "${ROOT_DIR}/scripts/install-files.sh"
 else
     echo "[DynaIS] Generic Linux '${DISTRO_ID}'. Running Rust build & binary installer..."

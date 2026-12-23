@@ -3,11 +3,24 @@ use crate::progress::{location, Location};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+struct Part {
+    target: PathBuf,
+    bytes: u64,
+    done: u64,
+    original: Option<(u64, i64, i64)>,
+}
+
+fn stamp(m: &fs::Metadata) -> (u64, i64, i64) {
+    (m.ino(), m.ctime(), m.ctime_nsec())
+}
+
 pub(super) struct Transfer {
+    parts: Vec<Part>,
+    completed: usize,
     command: String,
     sources: Vec<PathBuf>,
     destination: Option<PathBuf>,
@@ -65,7 +78,7 @@ fn display_remote(path: &str) -> String {
 
 impl Transfer {
     pub(super) fn new(pid: i32, command: &str, args: &[String], task: &mut Task) -> Self {
-        let mut result = Self { command: command.into(), sources: Vec::new(), destination: None, target_dir: false, single: false, previous: None };
+        let mut result = Self { parts: Vec::new(), completed: 0, command: command.into(), sources: Vec::new(), destination: None, target_dir: false, single: false, previous: None };
         let Some((mut operands, target, target_file)) = operands(args, command == "rsync") else { return result };
         let Some(dest) = target.or_else(|| operands.pop()) else { return result };
         if operands.is_empty() { return result; }
@@ -104,13 +117,32 @@ impl Transfer {
                     task.total_items = Some(1);
                 }
             }
-        } else if command != "rsync" {
-            let sum = result.sources.iter().try_fold(0_u64, |acc, p| {
-                let m = fs::metadata(p).ok()?;
-                if m.is_file() { acc.checked_add(m.len()) } else { None }
-            });
-            if sum.is_some() { task.total_items = Some(result.sources.len() as u64); }
-            task.total_bytes = sum;
+        } else if command != "rsync" && result.target_dir {
+            // Only flat, unambiguous sets have a byte denominator. A cross-device
+            // mv may have removed the first source before process discovery.
+            let mut seen = HashSet::new();
+            let mut total = 0u64;
+            let mut parts = Vec::new();
+            for source in &result.sources {
+                let Some(target) = result.target_path(source) else {return result};
+                if !seen.insert(target.clone()) {return result;}
+                let before = fs::symlink_metadata(&target).ok().filter(|m|m.is_file());
+                let (bytes,done) = match fs::metadata(source) {
+                    Ok(m) if m.is_file() => (m.len(),0),
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound && matches!(command,"mv"|"gio-move") => {
+                        let Some(m) = &before else {return result};
+                        (m.len(),m.len())
+                    }
+                    _ => return result,
+                };
+                let Some(sum) = total.checked_add(bytes) else {return result};
+                total = sum;
+                parts.push(Part { target, bytes, done, original: before.as_ref().map(stamp) });
+            }
+            result.parts = parts;
+            task.total_items = Some(result.parts.len() as u64);
+            task.total_bytes = Some(total);
+            result.report_parts(task);
         }
         result
     }
@@ -118,6 +150,35 @@ impl Transfer {
     fn target_path(&self, source: &Path) -> Option<PathBuf> {
         let dest = self.destination.as_ref()?;
         if self.target_dir { Some(dest.join(source.file_name()?)) } else { Some(dest.clone()) }
+    }
+
+    fn report_parts(&self, task: &mut Task) {
+        let Some(total) = task.total_bytes.filter(|&n|n > 0) else {return};
+        let done: u64 = self.parts.iter().map(|part| part.done).sum();
+        task.done_bytes = Some(done);
+        task.done_items = Some(self.parts.iter().filter(|p| p.done == p.bytes).count() as u64);
+        // No observed bytes yet means indeterminate (short copies may never
+        // expose an open descriptor to the sampler).
+        task.percent = (done > 0).then_some(100.0 * done as f64 / total as f64);
+        task.eta = task.rate.filter(|r| *r > 0.0).map(|r| ((total - done) as f64 / r).ceil() as u64);
+    }
+
+    fn advance(&mut self, path: &Path, pos: u64, task: &mut Task) {
+        let Some(index) = self.parts.iter().position(|p|p.target == path) else {return};
+        // Inspect skipped files once on a transition, never walk a tree per sample.
+        if index > self.completed {
+            for part in &mut self.parts[self.completed..index] {
+                if let Ok(m) = fs::symlink_metadata(&part.target) {
+                    if m.is_file() && m.len() == part.bytes && Some(stamp(&m)) != part.original {
+                        part.done = part.bytes;
+                    }
+                }
+            }
+            self.completed = index;
+        }
+        let active = &mut self.parts[index];
+        active.done = active.done.max(pos.min(active.bytes));
+        self.report_parts(task);
     }
 
     fn matches_destination(&self, path: &Path) -> bool {
@@ -165,7 +226,9 @@ impl Transfer {
                     task.rate = Some((pos - old_pos) as f64 / elapsed);
                 }
             }
-            if self.single && task.total_bytes.is_some_and(|n| pos <= n) {
+            if !self.parts.is_empty() {
+                self.advance(&path,pos,task);
+            } else if self.single && task.total_bytes.is_some_and(|n| pos <= n) {
                 task.done_bytes = Some(pos);
                 let total = task.total_bytes.unwrap_or(0);
                 if total > 0 { task.percent = Some(100.0 * pos as f64 / total as f64); }
@@ -223,6 +286,39 @@ mod tests {
             let mut task = Task { phase: phase.into(), ..Task::default() };
             Transfer::new(std::process::id() as i32, command, &[src.into(), dest.into()], &mut task);
             assert_eq!(task.phase, expected);
+        }
+    }
+    #[test]
+    fn multi_transfer_tracks_fd_transitions_and_completed_moves() {
+        let pid = std::process::id() as i32;
+        for command in ["cp","mv"] {
+            let root = std::env::temp_dir().join(format!("dynais-transfer-{pid}-{command}"));
+            fs::create_dir(&root).unwrap();
+            let dest = root.join("dest");
+            fs::create_dir(&dest).unwrap();
+            let files = ["a","b","c"].map(|name|root.join(name));
+            for file in &files {fs::write(file,[1u8; 100]).unwrap();}
+            if command == "mv" {fs::rename(&files[0],dest.join("a")).unwrap();}
+            fs::write(dest.join("b"),[2u8;100]).unwrap();
+            let args = files.iter().chain([&dest]).map(|p|p.display().to_string()).collect::<Vec<_>>();
+            let mut task = Task::default();
+            let mut t = Transfer::new(pid,command,&args,&mut task);
+            if command == "cp" {
+                assert!(task.percent.is_none());
+                {
+                    use std::io::Write;
+                    let mut fd = fs::File::create(dest.join("a")).unwrap();
+                    fd.write_all(&[0u8; 60]).unwrap();
+                    t.sample(pid,&mut task,Instant::now());
+                    assert_eq!(task.done_bytes,Some(60));
+                }
+                fs::copy(&files[0], dest.join("a")).unwrap();
+            } else {assert_eq!(task.done_bytes,Some(100));}
+            t.advance(&dest.join("c"),50,&mut task);
+            assert_eq!(task.percent,Some(50.0)); // b was pre-existing and untouched
+            t.advance(&dest.join("c"),10,&mut task);
+            assert_eq!(task.done_bytes,Some(150));
+            fs::remove_dir_all(root).unwrap();
         }
     }
     #[test]

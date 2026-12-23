@@ -10,12 +10,17 @@ use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod pacman;
 mod transfer;
 mod update;
 use transfer::Transfer;
-use update::Update;
+pub(crate) use update::{show_package, Update};
 
-const COMMANDS: &[&str] = &["cp","mv","rm","rsync","gio","pacman","yay","paru","apt","apt-get","dnf","dnf5","dnf-3","yum","zypper","xbps-install","apk","flatpak"];
+const COMMANDS: &[&str] = &[
+    "cp", "mv", "rm", "rsync", "gio", "pacman", "yay", "paru", "apt", "apt-get", "aptitude", "nala",
+    "dnf", "dnf5", "dnf4", "dnf-3", "microdnf", "yum", "zypper", "xbps-install", "apk", "eopkg",
+    "nixos-rebuild", "rpm-ostree", "emerge", "flatpak", "snap",
+];
 const GRACE: Duration = Duration::from_millis(2500);
 const SAMPLE: Duration = Duration::from_millis(700);
 const TERMINAL: Duration = Duration::from_secs(3);
@@ -67,6 +72,7 @@ fn terminal(status: Option<i32>, command: &str) -> &'static str {
         if libc::WIFEXITED(s) {
             return match libc::WEXITSTATUS(s) {
                 0 => "completed",
+                102 if command == "zypper" => "completed",
                 130 => "cancelled",
                 20 if command == "rsync" => "cancelled",
                 _ => "failed",
@@ -125,6 +131,27 @@ enum Source { Transfer(Transfer), Removal, Update(Update) }
 struct Activity {
     command: String, task: Task, source: Source, fd: Option<OwnedFd>,
     first: Instant, visible: bool, ended: Option<Instant>, flushing: Option<Instant>,
+    restart_pending: bool,
+}
+
+fn update_result(phase: &'static str, committed: bool, changed: bool) -> (&'static str, bool) {
+    // A root-owned process may not expose its exit code. Never override a known failure.
+    let phase = if phase == "ended" && committed { "completed" } else { phase };
+    (phase, (committed || changed) && phase == "completed")
+}
+
+#[test]
+fn updates_require_commit_or_success_with_package_changes() {
+    assert_eq!(terminal(Some(102 << 8), "zypper"), "completed");
+    assert_eq!(terminal(Some(102 << 8), "apt-get"), "failed");
+    assert_eq!(update_result("ended", true, false), ("completed", true));
+    assert!(update_result("completed", true, false).1);
+    assert!(update_result("completed", false, true).1);
+    assert!(!update_result("ended", false, true).1);
+    assert!(!update_result("completed", false, false).1);
+    for phase in ["cancelled", "failed"] {
+        assert_eq!(update_result(phase, true, false), (phase, false));
+    }
 }
 
 impl Activity {
@@ -133,13 +160,21 @@ impl Activity {
         let source = match c.phase {
             "delete" | "trash" => Source::Removal,
             _ if c.kind == "transfer" => Source::Transfer(Transfer::new(pid, &c.command, &c.args, &mut task)),
-            _ => Source::Update(Update::new(pid)),
+            _ => {
+                task.manager = Some(std::mem::take(&mut task.name));
+                Source::Update(Update::external(pid, &c.command, &c.args))
+            }
         };
-        Self { command:c.command, task, source, fd:pid_fd(pid), first:now, visible:false, ended:None, flushing:None }
+        Self { command:c.command, task, source, fd:pid_fd(pid), first:now, visible:false, ended:None, flushing:None, restart_pending: false }
     }
 
     fn tick(&mut self, pid: i32, start: u64, now: Instant) -> bool {
-        if let Some(done) = self.ended { return now.duration_since(done) < TERMINAL; }
+        if let Some(done) = self.ended {
+            let elapsed = now.duration_since(done);
+            // Let the last package names remain visible before the notification takes the island.
+            self.task.restart_notice = self.restart_pending && elapsed >= SAMPLE;
+            return elapsed < TERMINAL;
+        }
         let current = entry(pid).filter(|s| s.start == start);
         if self.flushing.is_none() && current.as_ref().is_some_and(|s| !s.zombie) {
             match &mut self.source {
@@ -150,9 +185,16 @@ impl Activity {
             self.visible |= now.duration_since(self.first) >= GRACE;
             return true;
         }
-        if !self.visible { return false; }
         let status = self.fd.as_ref().and_then(exit_code).or_else(|| current.and_then(|s| s.exit_status));
         let mut phase = if self.flushing.is_some() { "completed" } else { terminal(status, &self.command) };
+        if let Source::Update(update) = &mut self.source {
+            let (committed, changed) = update.finish(&mut self.task);
+            let reboot_required = self.command == "zypper"
+                && status.is_some_and(|s| libc::WIFEXITED(s) && libc::WEXITSTATUS(s) == 102);
+            (phase, self.restart_pending) = update_result(phase, committed || reboot_required, changed);
+            self.visible |= self.restart_pending;
+        }
+        if !self.visible { return false; }
         self.task.rate = None;
         self.task.eta = None;
         if phase == "completed" {
@@ -199,12 +241,17 @@ fn discover(active: &mut Active, now: Instant) {
             if parent <= 1 {break;}
             parent = i.ppid;
         }
-        if !nested { active.insert((pid,info.start), Activity::new(pid,info.start,c,now)); }
+        // Package-manager runs from a terminal use the normal observer.
+        if !nested {
+            active.insert((pid, info.start), Activity::new(pid, info.start, c, now));
+        }
     }
 }
 
 struct Watch {
-    fd: OwnedFd, directories: HashSet<i32>, paths: Vec<PathBuf>,
+    fd: OwnedFd,
+    directories: HashMap<i32, PathBuf>,
+    files: HashMap<i32, PathBuf>,
 }
 impl Watch {
     fn add(fd: &OwnedFd, path: &Path, mask: u32) -> Option<i32> {
@@ -213,60 +260,146 @@ impl Watch {
         (wd >= 0).then_some(wd)
     }
     fn new() -> Option<Self> {
+        let mut paths: Vec<_> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        paths.extend(
+            [
+                "/bin",
+                "/usr/bin",
+                "/sbin",
+                "/usr/sbin",
+                "/usr/local/bin",
+                "/usr/local/sbin",
+            ]
+            .map(PathBuf::from),
+        );
+        Self::from_paths(paths)
+    }
+    fn from_paths(paths: Vec<PathBuf>) -> Option<Self> {
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        if fd < 0 { return None; }
-        let fd = unsafe {OwnedFd::from_raw_fd(fd)};
-        let mut paths:Vec<_> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-        paths.extend(["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin"].map(PathBuf::from));
+        if fd < 0 {
+            return None;
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let mut unique = HashSet::new();
-        paths.retain(|p| p.is_absolute() && fs::canonicalize(p).ok().is_some_and(|p| unique.insert(p)));
-        let directories = paths.iter().filter_map(|p| Self::add(&fd,p,libc::IN_MOVED_TO | libc::IN_CREATE)).collect();
-        let watch = Self {fd,directories, paths};
-        watch.refresh();
+        let mut watch = Self {
+            fd,
+            directories: HashMap::new(),
+            files: HashMap::new(),
+        };
+        for path in paths {
+            if !path.is_absolute() {
+                continue;
+            }
+            let Ok(real) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if real == Path::new("/nix/store") || !unique.insert(real.clone()) {
+                continue;
+            }
+            // Immutable store outputs need no directory watch. Still watch
+            // individual executables reached via Nix profile symlinks.
+            if !real.starts_with("/nix/store") {
+                if let Some(wd) = Self::add(&watch.fd, &path, libc::IN_MOVED_TO | libc::IN_CREATE) {
+                    watch.directories.insert(wd, path.clone());
+                }
+            }
+            for cmd in COMMANDS {
+                watch.track(path.join(cmd));
+            }
+        }
         Some(watch)
     }
-    fn refresh(&self) {
-        for p in &self.paths { for cmd in COMMANDS {
-            let _ = Self::add(&self.fd, &p.join(cmd), libc::IN_OPEN | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF);
-        } }
+    fn track(&mut self, path: PathBuf) {
+        if !path.is_file() {
+            return;
+        }
+        if let Some(wd) = Self::add(
+            &self.fd,
+            &path,
+            libc::IN_OPEN | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF,
+        ) {
+            self.files.insert(wd, path);
+        }
     }
-    fn events(&self) -> io::Result<bool> {
+    fn events(&mut self) -> io::Result<bool> {
         let mut bytes = [0_u8; 16384];
         let mut discover = false;
-        let mut refresh = false;
+        let mut refresh = HashSet::new();
+        let mut overflow = false;
         loop {
-            let n = unsafe {libc::read(self.fd.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len())};
+            let n =
+                unsafe { libc::read(self.fd.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) };
             if n < 0 {
                 let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted {continue;}
-                if e.kind() == io::ErrorKind::WouldBlock {break;}
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
                 return Err(e);
             }
-            if n == 0 {break;}
+            if n == 0 {
+                break;
+            }
             let mut pos = 0;
             while pos + std::mem::size_of::<libc::inotify_event>() <= n as usize {
-                let event = unsafe {std::ptr::read_unaligned(bytes.as_ptr().add(pos).cast::<libc::inotify_event>())};
+                let event = unsafe {
+                    std::ptr::read_unaligned(bytes.as_ptr().add(pos).cast::<libc::inotify_event>())
+                };
                 pos += std::mem::size_of::<libc::inotify_event>();
                 let end = pos + event.len as usize;
-                if end > n as usize {break;}
-                if self.directories.contains(&event.wd) {
-                    let raw = bytes[pos..end].split(|&b| b == 0).next().unwrap_or_default();
-                    refresh |= COMMANDS.iter().any(|s| s.as_bytes() == raw);
+                if end > n as usize {
+                    break;
+                }
+                if event.mask & libc::IN_Q_OVERFLOW != 0 {
+                    overflow = true;
+                } else if let Some(dir) = self.directories.get(&event.wd) {
+                    let raw = bytes[pos..end]
+                        .split(|&b| b == 0)
+                        .next()
+                        .unwrap_or_default();
+                    if let Some(cmd) = COMMANDS.iter().find(|s| s.as_bytes() == raw) {
+                        refresh.insert(dir.join(cmd));
+                    }
+                    if event.mask & libc::IN_IGNORED != 0 {
+                        self.directories.remove(&event.wd);
+                    }
                 } else {
-                    discover |= event.mask & (libc::IN_OPEN | libc::IN_Q_OVERFLOW) != 0;
-                    refresh |= event.mask & (libc::IN_IGNORED | libc::IN_MOVE_SELF | libc::IN_Q_OVERFLOW) != 0;
+                    discover |= event.mask & libc::IN_OPEN != 0;
+                    if event.mask & (libc::IN_IGNORED | libc::IN_MOVE_SELF) != 0 {
+                        if let Some(path) = self.files.remove(&event.wd) {
+                            if event.mask & libc::IN_IGNORED == 0 {
+                                unsafe {
+                                    libc::inotify_rm_watch(self.fd.as_raw_fd(), event.wd);
+                                }
+                            }
+                            refresh.insert(path);
+                        }
+                    }
                 }
                 pos = end;
             }
         }
-        if refresh { self.refresh(); }
-        Ok(discover || refresh)
+        if overflow {
+            // The only case where the affected paths are unknown.
+            if let Some(new) = Self::new() {
+                *self = new;
+            }
+            return Ok(true);
+        }
+        for path in refresh {
+            self.track(path);
+        }
+        Ok(discover)
     }
 }
 
 pub fn start(emit: impl Fn(Vec<Task>) + Send + 'static) {
-    let _ = std::thread::Builder::new().name("dynais-activity".into()).spawn(move || {
-        let Some(watch) = Watch::new() else {return};
+    crate::session_worker(move || {
+        let Some(mut watch) = Watch::new() else {return};
         let mut active = Active::new();
         let mut next_search = Some(Instant::now());
         let mut next_sample = Instant::now();
@@ -285,8 +418,11 @@ pub fn start(emit: impl Fn(Vec<Task>) + Send + 'static) {
             }
             let deadline = next_search.into_iter().chain((!active.is_empty()).then_some(next_sample)).min();
             let timeout = deadline.map(|t| t.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32 + 1).unwrap_or(-1);
-            let mut pfd = libc::pollfd { fd:watch.fd.as_raw_fd(), events:libc::POLLIN, revents:0 };
-            let rc = unsafe {libc::poll(&mut pfd,1,timeout)};
+            let mut fds = [watch.fd.as_raw_fd(),dynais_core::boundary::stop_fd()]
+                .map(|fd|libc::pollfd { fd, events:libc::POLLIN, revents:0 });
+            let rc = unsafe {libc::poll(fds.as_mut_ptr(),2,timeout)};
+            if fds[1].revents!=0 {break;}
+            let pfd=fds[0];
             if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {continue;}
             if rc < 0 || pfd.revents & (libc::POLLHUP | libc::POLLNVAL | libc::POLLERR) != 0 {break;}
             if rc > 0 {
@@ -298,4 +434,27 @@ pub fn start(emit: impl Fn(Vec<Task>) + Send + 'static) {
             }
         }
     });
+}
+
+#[test]
+fn command_replacement_repairs_only_its_watch() {
+    let dir = std::env::temp_dir().join(format!("dynais-watch-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let cp = dir.join("cp");
+    fs::write(&cp, []).unwrap();
+    let mut watch = Watch::from_paths(vec![dir.clone(), dir.clone()]).unwrap();
+    assert_eq!(watch.directories.len(), 1);
+    assert_eq!(watch.files.len(), 1);
+    for i in 0..20 {
+        fs::write(dir.join(format!("unrelated-{i}")), []).unwrap();
+    }
+    assert!(!watch.events().unwrap());
+    let tmp = dir.join("new");
+    fs::write(&tmp, []).unwrap();
+    fs::rename(tmp, &cp).unwrap();
+    watch.events().unwrap();
+    drop(fs::File::open(&cp).unwrap());
+    assert!(watch.events().unwrap());
+    assert_eq!(watch.files.len(), 1);
+    fs::remove_dir_all(dir).unwrap();
 }

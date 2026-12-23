@@ -508,7 +508,27 @@ mod tests {
     #[test]
     #[ignore = "requires a running Mutter session; uses ApplyMonitorsConfig VERIFY only"]
     fn verify_connected_displays() {
+        // Cargo's test runner has no Qt application. Exercise the normal
+        // bridge gate and make sure no assertion unwinds across the ABI.
+        extern "C" {
+            fn qt_display_test_session(check: extern "C" fn() -> bool) -> bool;
+        }
+        extern "C" fn check() -> bool {
+            std::panic::catch_unwind(verify_layouts).is_ok()
+        }
+        assert!(unsafe { qt_display_test_session(check) });
+    }
+
+    fn verify_layouts() {
         let state = State::read().expect("Mutter GetCurrentState");
+        assert!(!state.groups.is_empty());
+        let current = Change {
+            layout: state.snapshot().expect("active layout"),
+            serial: Some(state.serial),
+            expected_preview: None,
+            identities: state.monitors.iter().map(|m| m.identity.clone()).collect(),
+        };
+        assert!(current.submit(true), "Mutter refused current layout");
         for row in state.menu() {
             let name = row["name"].as_str().unwrap();
             for action in ["primary", "mirror", "extend", "hdr-on", "hdr-off"] {

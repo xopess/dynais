@@ -74,6 +74,7 @@ public:
 
     Q_INVOKABLE void restartService();
     Q_INVOKABLE void checkUpdate();
+    Q_INVOKABLE void systemUpdate() { callRust("systemUpdate"); }
     Q_INVOKABLE void installUpdate();
     Q_INVOKABLE void sendPreviewCmd(const QString &cmd, const QString &a1 = QString(), const QString &a2 = QString());
 

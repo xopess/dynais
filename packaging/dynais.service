@@ -1,6 +1,9 @@
 [Unit]
 Description=DynaIS Dynamic Island / Floating Media HUD for Wayland
-After=graphical-session.target
+ConditionEnvironment=|WAYLAND_DISPLAY
+ConditionEnvironment=|DISPLAY
+StartLimitIntervalSec=60
+StartLimitBurst=5
 PartOf=graphical-session.target
 
 [Service]
@@ -8,6 +11,9 @@ Type=simple
 ExecStart=%h/.local/bin/dynais
 Restart=on-failure
 RestartSec=2
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=10
 
 [Install]
 WantedBy=graphical-session.target

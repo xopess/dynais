@@ -1,3 +1,4 @@
+use dynais_core::boundary::{self,StateLock};
 use std::{
     collections::BTreeMap, ffi::{c_char, CStr}, path::Path,
     sync::{mpsc, Arc, OnceLock}, thread, time::{Duration, Instant},
@@ -10,6 +11,10 @@ pub struct Task {
     pub key: String,
     pub kind: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
+    #[serde(skip)]
+    pub restart_notice: bool,
     pub destination: Option<String>,
     pub phase: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -25,31 +30,60 @@ pub struct Task {
 
 const DISPLAY_DELAY: Duration = Duration::from_millis(2500);
 const RESULT_TIME: Duration = Duration::from_secs(3);
-enum Event { Bus(Value), Processes(Vec<Task>), Preview }
-static INPUT: OnceLock<mpsc::Sender<Event>> = OnceLock::new();
-extern "C" { fn qt_progress_observe(kde: bool); }
+enum Event { Stop, Bus(Value), Processes(Vec<Task>), Preview }
+static INPUT: OnceLock<mpsc::SyncSender<Event>> = OnceLock::new();
+extern "C" {
+    fn qt_progress_observe(kde: bool);
+    fn qt_progress_stop();
+}
+static WORKERS: std::sync::Mutex<Vec<thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+pub fn stop() {
+    unsafe {
+        qt_progress_stop();
+    }
+    if let Some(tx) = INPUT.get() {
+        let _ = tx.send(Event::Stop);
+    }
+    let workers = std::mem::take(&mut *WORKERS.state_guard());
+    for worker in workers {
+        let _ = worker.join();
+    }
+}
 
 pub fn start(engine: Arc<crate::engine::DynaisEngine>) {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(64);
     if INPUT.set(tx.clone()).is_err() { return; }
     let kde = engine.current_desktop.contains("kde") || engine.current_desktop.contains("plasma");
-    thread::spawn(move || unsafe { qt_progress_observe(kde) });
-    thread::spawn(move || run(engine, rx));
-    crate::progress_proc::start(move |tasks| { let _ = tx.send(Event::Processes(tasks)); });
+    WORKERS.state_guard().extend([
+        thread::spawn(move || unsafe { qt_progress_observe(kde) }),
+        thread::spawn(move || run(engine, rx)),
+    ]);
+    crate::progress_proc::start(move |tasks| {
+        let _ = tx.try_send(Event::Processes(tasks));
+    });
 }
 
 pub fn preview() {
-    if let Some(tx) = INPUT.get() { let _ = tx.send(Event::Preview); }
+    if let Some(tx) = INPUT.get() {
+        let _ = tx.try_send(Event::Preview);
+    }
 }
 
 #[no_mangle]
+/// # Safety
+/// Non-null pointers must be live for this call. Text arguments are NUL-terminated.
+/// The context, if present, is borrowed from the matching boxed Arc in main.
 pub unsafe extern "C" fn rust_progress_event(data: *const c_char) {
-    if data.is_null() { return; }
-    if let Some(tx) = INPUT.get() {
-        if let Ok(event) = serde_json::from_slice(CStr::from_ptr(data).to_bytes()) {
-            let _ = tx.send(Event::Bus(event));
+    boundary::callback(|| {
+        if data.is_null() {
+            return;
         }
-    }
+        if let Some(tx) = INPUT.get() {
+            if let Ok(event) = serde_json::from_slice(unsafe { CStr::from_ptr(data) }.to_bytes()) {
+                let _ = tx.try_send(Event::Bus(event));
+            }
+        }
+    });
 }
 
 struct Entry {
@@ -60,11 +94,13 @@ struct Entry {
     confirmed: bool,
     source_location: Location,
     job_verb: Option<String>,
+    pk_restart: bool,
+    pk_flags: u64,
 }
 impl Entry {
     fn new(key: String, kind: &str, phase: &str, now: Instant) -> Self {
         Self { task: Task {key, kind: kind.into(), phase: phase.into(), ..Task::default()},
-            visible: now + DISPLAY_DELAY, expires: None, local_file: None, confirmed:false, source_location: Location::Unknown, job_verb: None }
+            visible: now + DISPLAY_DELAY, expires: None, local_file: None, confirmed:false, source_location: Location::Unknown, job_verb: None, pk_restart: false, pk_flags: 0 }
     }
     fn finish(&mut self, phase: &str, now: Instant) {
         self.task.phase = phase.into();
@@ -152,6 +188,7 @@ fn run(engine: Arc<crate::engine::DynaisEngine>, rx: mpsc::Receiver<Event>) {
         };
         let now = Instant::now();
         match event {
+            Event::Stop => break,
             Event::Processes(new) => processes = new,
             Event::Bus(v) => bus_event(&mut jobs, &v, now),
             Event::Preview => {
@@ -159,7 +196,13 @@ fn run(engine: Arc<crate::engine::DynaisEngine>, rx: mpsc::Receiver<Event>) {
                 let mut e = Entry::new(key.into(), "transfer", "preview", now);
                 e.visible = now;
                 e.confirmed = true;
-                e.task.name = engine.state.lock().unwrap().tr.get("progress_preview").cloned().unwrap_or_default();
+                e.task.name = engine
+                    .state
+                    .state_guard()
+                    .tr
+                    .get("progress_preview")
+                    .cloned()
+                    .unwrap_or_default();
                 e.task.percent = Some(60.);
                 e.expires = Some(now + Duration::from_secs(6));
                 jobs.insert(key.into(), e);
@@ -168,13 +211,34 @@ fn run(engine: Arc<crate::engine::DynaisEngine>, rx: mpsc::Receiver<Event>) {
     }
 }
 
+fn packagekit_item(task: &mut Task, id: &Value, phase: Option<&str>) {
+    let Some(name) = id.as_str().and_then(|id| id.split(';').next()) else { return };
+    let phase = phase.unwrap_or(&task.phase).to_owned();
+    crate::progress_proc::show_package(task, &phase, name);
+}
+
+fn packagekit_row(task: &mut Task, row: &Value) {
+    let phase = match row[0].as_u64().map(|info| info & 0xffff) {
+        Some(10) => Some("download"),
+        Some(11 | 12 | 19 | 20) => Some("install"),
+        _ => None,
+    };
+    packagekit_item(task, &row[1], phase);
+}
+
 fn bus_event(jobs: &mut Entries, event: &Value, now: Instant) {
     let source = event["source"].as_str().unwrap_or("");
     let member = event["member"].as_str().unwrap_or("");
     let a = &event["args"];
     if member == "NameOwnerChanged" {
-        if a[1].as_str().is_some_and(|s| !s.is_empty()) {
-            jobs.retain(|k, _| !k.starts_with(&format!("{source}:")));
+        if let Some(old) = a[1].as_str().filter(|s| !s.is_empty()) {
+            let prefix = if source == "launcher" {
+                if a[0] != old || a[2] != "" { return; }
+                format!("launcher:{old}:")
+            } else {
+                format!("{source}:")
+            };
+            jobs.retain(|k, _| !k.starts_with(&prefix));
         }
         return;
     }
@@ -183,11 +247,18 @@ fn bus_event(jobs: &mut Entries, event: &Value, now: Instant) {
         "pk" => {
             if member == "PropertiesChanged" {
                 let p = &a[1];
-                if p["Role"].as_u64().is_some_and(|r| !matches!(r, 22 | 32)) { jobs.remove(&key); return; }
-                if matches!(p["Role"].as_u64(), Some(22 | 32)) {
-                    jobs.entry(key.clone()).or_insert_with(|| Entry::new(key.clone(),"update","update",now)).confirmed = true;
+                // PkRoleEnum: UpdatePackages and UpgradeSystem. Role 32 is RepoRemove.
+                if p["Role"].as_u64().is_some_and(|r| !matches!(r, 22 | 33)) {
+                    jobs.remove(&key);
+                    return;
                 }
-                if let Some(e) = jobs.get_mut(&key) {
+                if p["Role"].is_u64() || p["TransactionFlags"].is_u64() {
+                    let e = jobs.entry(key.clone()).or_insert_with(|| Entry::new(key.clone(), "update", "update", now));
+                    if let Some(flags) = p["TransactionFlags"].as_u64() { e.pk_flags = flags; }
+                    if p["Role"].is_u64() { e.task.manager = Some("PackageKit".into()); }
+                    e.confirmed = e.task.manager.is_some() && e.pk_flags & (1 << 2) == 0;
+                }
+                if let Some(e) = jobs.get_mut(&key).filter(|e| e.expires.is_none()) {
                     let t = &mut e.task;
                     if let Some(n) = p["Status"].as_u64() {
                         t.phase = match n { 8 | 20..=24 => "download", 9 | 10 | 16 => "install", _ => "update" }.into();
@@ -195,21 +266,46 @@ fn bus_event(jobs: &mut Entries, event: &Value, now: Instant) {
                     if let Some(n) = p["Percentage"].as_u64() { t.percent = (n <= 100).then_some(n as f64); }
                     if let Some(n) = p["RemainingTime"].as_u64() { t.eta = (n > 0).then_some(n); }
                     if let Some(n) = p["Speed"].as_u64() { t.rate = (n > 0).then_some(n as f64); }
-                    if let Some(pkg) = p["LastPackage"].as_str() { t.name = pkg.split(';').next().unwrap_or("").into(); }
+                    packagekit_item(t, &p["LastPackage"], None);
                 }
-            } else if let Some(e) = jobs.get_mut(&key) {
+            } else if let Some(e) = jobs.get_mut(&key).filter(|e| e.expires.is_none()) {
                 match member {
-                    "Package" | "ItemProgress" => {
-                        let index = usize::from(member == "Package");
-                        if let Some(pkg) = a[index].as_str() { e.task.name = pkg.split(';').next().unwrap_or("").into(); }
+                    "Package" => packagekit_row(&mut e.task, a),
+                    "Packages" => {
+                        if let Some(rows) = a[0].as_array() {
+                            for row in rows { packagekit_row(&mut e.task, row); }
+                        }
                     }
-                    "Finished" => e.finish(match a[0].as_u64() { Some(1) => "completed", Some(3 | 8) => "cancelled", Some(2) => "failed", _ => "ended" }, now),
-                    "Destroy" if e.expires.is_none() => e.finish("ended",now),
+                    "ItemProgress" => {
+                        let phase = match a[1].as_u64() {
+                            Some(8) => Some("download"),
+                            Some(9 | 10) => Some("install"),
+                            _ => None,
+                        };
+                        packagekit_item(&mut e.task, &a[0], phase);
+                    }
+                    "RequireRestart" => {
+                        // PkRestartEnum: system and security-system, excluding application/session restarts.
+                        e.pk_restart |= matches!(a[0].as_u64(), Some(4 | 6));
+                    }
+                    "Finished" => {
+                        let phase = match a[0].as_u64() {
+                            Some(1) => "completed", Some(3 | 9) => "cancelled",
+                            Some(2 | 6) => "failed", _ => "ended",
+                        };
+                        if e.confirmed && phase == "completed" && e.pk_restart && e.pk_flags & (1 << 3) == 0 {
+                            e.task.restart_notice = true;
+                            e.visible = now;
+                        }
+                        e.finish(phase, now);
+                    }
+                    "Destroy" => e.finish("ended", now),
                     _ => {}
                 }
             }
         }
         "launcher" => {
+            let key = format!("{key}:{}", a[0].as_str().unwrap_or_default());
             let p = &a[1];
             if p["progress-visible"] == false {
                 if let Some(e) = jobs.get_mut(&key) { e.finish("ended",now); }
@@ -325,6 +421,32 @@ mod tests {
         assert_eq!(jobs.values().next().unwrap().task.phase,"cancelled");
     }
     #[test]
+    fn packagekit_system_upgrades_respect_restart_type_and_result() {
+        for (restart, exit, flags, expected) in [
+            (4, 1, 0, true), (6, 1, 0, true), (3, 1, 0, false), (4, 2, 0, false),
+            (4, 3, 0, false), (4, 1, 4, false), (4, 1, 8, false),
+        ] {
+            let mut jobs = Entries::new();
+            let now = Instant::now();
+            let event = |m: &str, a: Value| json!({"source":"pk","path":"/tx","sender":":1.3","member":m,"args":a});
+            bus_event(&mut jobs, &event("PropertiesChanged", json!(["",{"Role":32},[]])), now);
+            assert!(jobs.is_empty());
+            bus_event(&mut jobs, &event("PropertiesChanged", json!(["",{"TransactionFlags":flags},[]])), now);
+            bus_event(&mut jobs, &event("PropertiesChanged", json!(["",{"Role":33},[]])), now);
+            bus_event(&mut jobs, &event("Packages", json!([[[10,"mesa;1;x;repo",""],[10,"kernel;2;x;repo",""]]])), now);
+            let entry = jobs.values().next().unwrap();
+            assert_eq!(entry.task.name, "kernel, mesa");
+            assert_eq!(entry.task.phase, "download");
+            bus_event(&mut jobs, &event("RequireRestart", json!([restart,"kernel;2;x;repo"])), now);
+            assert!(!jobs.values().next().unwrap().task.restart_notice);
+            bus_event(&mut jobs, &event("Finished", json!([exit,100])), now);
+            let entry = jobs.values().next().unwrap();
+            assert_eq!(entry.task.restart_notice, expected);
+            if expected { assert!(entry.visible <= now && entry.expires.unwrap() > now); }
+        }
+    }
+
+    #[test]
     fn job_updates_keep_the_operation_across_incremental_reports() {
         for (title, source, dest, phase) in [
             ("Copying", "https://example.invalid/file", "/tmp/file", "download"),
@@ -349,6 +471,22 @@ mod tests {
             assert_eq!(job.task.reported_title.as_deref(), Some(title));
             assert_eq!(job.task.percent, Some(52.0));
         }
+    }
+
+    #[test]
+    fn launcher_crash_removes_only_its_own_entries() {
+        let mut jobs = Entries::new();
+        for sender in [":1.2",":1.20"] {
+            for uri in ["files","other"] {
+                bus_event(&mut jobs,&json!({"source":"launcher","sender":sender,"member":"Update",
+                    "args":[uri,{"progress-visible":true}]}),Instant::now());
+            }
+        }
+        assert_eq!(jobs.len(),4);
+        bus_event(&mut jobs,&json!({"source":"launcher","member":"NameOwnerChanged",
+            "args":[":1.2",":1.2",""]}),Instant::now());
+        assert_eq!(jobs.len(),2);
+        assert!(jobs.keys().all(|k| k.starts_with("launcher::1.20:")));
     }
 
     #[test]

@@ -1,0 +1,82 @@
+name: Linux CI
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: 3
+    steps:
+      - name: Install build and headless test dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git rustup clang compiler-rt python dbus openssl \
+            glib2 qt6-base qt6-declarative qt6-shadertools qt6-svg wayland \
+            libx11 libxcb libxfixes desktop-file-utils procps-ng
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test and lint all crates
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked --workspace --release
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Compile both QML entry points, the X11 fallback and all components
+        run: |
+          cargo build --locked --workspace --release
+          bash scripts/check-qml.sh target/release/dynais
+          dbus-run-session -- python3 scripts/p3-install-smoke.py
+      - name: Verify an ephemeral signed release offline
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          openssl genpkey -algorithm Ed25519 -out "$tmp/key"
+          export DYNAIS_TEST_RELEASE_DIR="$tmp/artifacts"
+          pub=$(python3 scripts/sign-release.py --key "$tmp/key" --public-key)
+          python3 scripts/sign-release.py --key "$tmp/key" --target x86_64-unknown-linux-gnu \
+            --tag v99.0.0 --out "$DYNAIS_TEST_RELEASE_DIR"
+          DYNAIS_TEST_RELEASE_PUB="$pub" cargo test --locked -p dynais-core signed_artifacts_match_openssl
+      - name: Build without X11, XCB or GIO and exercise the bundled shader
+        env:
+          DYNAIS_NO_X11: "1"
+          DYNAIS_NO_GIO: "1"
+          QT_QSB: /missing/qsb
+          CARGO_TARGET_DIR: target/wayland
+        run: |
+          mkdir -p target/exclude/{X11/extensions,xcb}
+          for header in X11/Xlib.h X11/Xatom.h X11/extensions/Xfixes.h xcb/xcb.h; do
+            echo '#error unexpected X11 dependency' > "target/exclude/$header"
+          done
+          CXXFLAGS="-I$PWD/target/exclude" cargo build --locked --workspace
+          staged=$(find target/wayland/debug/build -name progress.frag.qsb -print -quit)
+          cmp crates/dynais-daemon/qml/progress.frag.qsb "$staged"
+          readelf -d target/wayland/debug/{dynais,dynais-settings} > target/needed
+          if grep -Ei 'NEEDED.*lib(X11|xcb|Xfixes)' target/needed; then exit 1; fi
+          dbus-run-session -- python3 scripts/p0-smoke.py target/wayland/debug
+      - name: Exercise the C++ bridges under ASan and UBSan
+        env:
+          CARGO_TARGET_DIR: target/san
+          CC: clang
+          CXX: clang++
+          CXXFLAGS: -fsanitize=address,undefined -fno-omit-frame-pointer -g
+          RUSTFLAGS: -C linker=clang++ -C link-arg=-fsanitize=address,undefined -C link-arg=-Wl,--no-as-needed -C link-arg=-lstdc++
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          cargo build --locked --workspace
+          clang++ -std=c++17 $CXXFLAGS -fPIC tests/bridge_safety.cpp \
+            $(pkg-config --cflags --libs Qt6Core) -o target/bridge_safety
+          target/bridge_safety
+          dbus-run-session -- python3 scripts/p0-smoke.py target/san/debug
+          dbus-run-session -- python3 scripts/p1-smoke.py target/san/debug/dynais

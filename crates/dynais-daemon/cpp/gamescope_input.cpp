@@ -1,3 +1,5 @@
+#include <cstdint>
+#ifdef DYNAIS_HAVE_XLIB
 #include <QBuffer>
 #include <QByteArray>
 #include <QElapsedTimer>
@@ -30,7 +32,7 @@ void send(const QJsonArray &message) {
 }
 
 // Kept in a separate process because an X11 connection or reply can hang.
-extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) {
+extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) noexcept try {
     QLibrary x11(QStringLiteral("libX11.so.6"));
     if (!x11.load()) return 1;
 #define LOAD_X11(fn) const auto fn = reinterpret_cast<decltype(&::fn)>(x11.resolve(#fn)); if (!fn) return 1
@@ -46,6 +48,7 @@ extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) {
     LOAD_X11(XCreateSimpleWindow);
     LOAD_X11(XStoreName);
     LOAD_X11(XSelectInput);
+    LOAD_X11(XResizeWindow);
     LOAD_X11(XChangeProperty);
     LOAD_X11(XMapWindow);
     LOAD_X11(XUnmapWindow);
@@ -85,8 +88,23 @@ extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) {
     int fixesEvent = 0, fixesError = 0;
     const bool hasCursorImage = getCursor && queryFixes && queryFixes(display, &fixesEvent, &fixesError);
     const int screen = DefaultScreen(display);
-    const int width = DisplayWidth(display, screen);
-    const int height = DisplayHeight(display, screen);
+    XSelectInput(display, root, StructureNotifyMask);
+    int width = DisplayWidth(display, screen);
+    int height = DisplayHeight(display, screen);
+    XWindowAttributes initial{};
+    if (XGetWindowAttributes(display, root, &initial)) {
+        width = initial.width;
+        height = initial.height;
+    }
+    QSizeF host;
+    // All input, including hit testing, is expressed in the same normalized
+    // host coordinates. Keep the root size live when the game changes modes.
+    const auto project = [&](int x, int y) -> QPointF {
+        if (host.isEmpty()) return {double(x) / width, double(y) / height};
+        const double fit = std::min(host.width() / width, host.height() / height);
+        return {0.5 + (x - width / 2.0) * fit / host.width(),
+                0.5 + (y - height / 2.0) * fit / host.height()};
+    };
     const auto window = XCreateSimpleWindow(display, root, 0, 0, width, height, 0, 0, 0);
     XStoreName(display, window, "DynaIS Gamescope input");
     XSelectInput(display, window, ButtonPressMask | ButtonReleaseMask | PointerMotionMask | LeaveWindowMask);
@@ -171,7 +189,8 @@ extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) {
         XFlush(display);
         lastVisible = clock.elapsed();
         if (enabled) {
-            send(QJsonArray{QStringLiteral("capture"), double(x) / width, double(y) / height, hotX, hotY, image});
+            const auto pos = project(x, y);
+            send(QJsonArray{QStringLiteral("capture"), pos.x(), pos.y(), hotX, hotY, image});
         } else {
             send(QJsonArray{QStringLiteral("captureEnded")});
         }
@@ -184,8 +203,8 @@ extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) {
     const auto flushMove = [&] {
         if (!pendingMove) return;
         const auto &event = *pendingMove;
-        send(QJsonArray{QStringLiteral("move"), double(event.x_root) / width,
-                        double(event.y_root) / height, int(event.state)});
+        const auto pos = project(event.x_root, event.y_root);
+        send(QJsonArray{QStringLiteral("move"), pos.x(), pos.y(), int(event.state)});
         pendingMove.reset();
         lastMove = clock.elapsed();
     };
@@ -204,9 +223,16 @@ extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) {
                 const auto values = QJsonDocument::fromJson(commands.left(newline)).array();
                 commands.remove(0, newline + 1);
                 region = QRectF();
-                if (values.size() == 4) {
-                    region = QRectF(values[0].toDouble() * width, values[1].toDouble() * height,
-                        values[2].toDouble() * width, values[3].toDouble() * height);
+                if (values.size() == 4 || values.size() == 6) {
+                    const QSizeF next = values.size() == 6
+                        ? QSizeF(values[4].toDouble(), values[5].toDouble()) : QSizeF();
+                    if (next != host) {
+                        pendingMove.reset();
+                        if (active) capture(false);
+                        host = next;
+                    }
+                    region = QRectF(values[0].toDouble(), values[1].toDouble(),
+                                    values[2].toDouble(), values[3].toDouble());
                 }
             }
             if (commands.size() > 1024) break;
@@ -214,13 +240,27 @@ extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) {
         while (XPending(display)) {
             XEvent event;
             XNextEvent(display, &event);
+            if (event.type == ConfigureNotify && event.xconfigure.window == root) {
+                const auto &cfg = event.xconfigure;
+                if (cfg.width > 0 && cfg.height > 0 && (cfg.width != width || cfg.height != height)) {
+                    pendingMove.reset();
+                    if (active) capture(false);
+                    width = cfg.width;
+                    height = cfg.height;
+                    XResizeWindow(display, window, width, height);
+                    XFlush(display);
+                    nextProbe = 0;
+                }
+                continue;
+            }
             if (!active) continue;
             if (event.type == MotionNotify) {
                 pendingMove = event.xmotion;
             } else if (event.type == ButtonPress || event.type == ButtonRelease) {
                 flushMove();
+                const auto pos = project(event.xbutton.x_root, event.xbutton.y_root);
                 send(QJsonArray{event.type == ButtonPress ? QStringLiteral("press") : QStringLiteral("release"),
-                    double(event.xbutton.x_root) / width, double(event.xbutton.y_root) / height,
+                    pos.x(), pos.y(),
                     int(event.xbutton.state), int(event.xbutton.button)});
             }
         }
@@ -243,7 +283,7 @@ extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) {
             if (active) { flushMove(); capture(false); }
             continue;
         }
-        const bool inside = region.contains(x, y);
+        const bool inside = region.contains(project(x, y));
         const bool buttonsHeld = mask & (Button1Mask | Button2Mask | Button3Mask);
         const bool cursorVisible = property(root, visible) == 1;
         if (cursorVisible) lastVisible = now;
@@ -262,3 +302,8 @@ extern "C" int qt_run_gamescope_input(const char *name, uint32_t gamescopePid) {
     XCloseDisplay(display);
     return 0;
 }
+
+catch (...) { return 1; }
+#else
+extern "C" int qt_run_gamescope_input(const char *, uint32_t) noexcept { return 1; }
+#endif

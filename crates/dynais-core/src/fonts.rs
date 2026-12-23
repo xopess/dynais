@@ -1,11 +1,8 @@
 use std::fs;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::config::share_dir;
-use crate::APP_VERSION;
 
 pub const CLOCK_FONTS: &[(&str, &str, &str)] = &[
     ("original", "", ""),
@@ -82,33 +79,11 @@ pub fn ensure_clock_font_cached(font_id: &str, download_if_missing: bool) -> (St
     }
 
     let url = format!("https://raw.githubusercontent.com/google/fonts/main/{}", rel_path);
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(8))
-        .build();
-    if let Ok(resp) = agent
-        .get(&url)
-        .set("User-Agent", &format!("DynaIS/{}", APP_VERSION))
-        .call()
-    {
-        let mut buf = Vec::new();
-        if resp
-            .into_reader()
-            .take(5 * 1024 * 1024)
-            .read_to_end(&mut buf)
-            .is_ok()
-            && buf.len() > 1024
-            && (&buf[..4] == b"\x00\x01\x00\x00" || &buf[..4] == b"OTTO" || &buf[..4] == b"true")
-        {
-            let tmp_path = dir.join(format!(".{}_{}.ttf", fid, std::process::id()));
-            if fs::write(&tmp_path, &buf).is_ok() {
-                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644));
-                if fs::rename(&tmp_path, &ttf_path).is_ok() {
-                    return (format!("file://{}", ttf_path.display()), family.to_string());
-                }
-                let _ = fs::remove_file(&tmp_path);
-            }
+    if let Ok(buf)=crate::security::fetch(&url,crate::security::Purpose::Font,Duration::from_secs(8),5*1024*1024) {
+        if buf.len()>1024 && matches!(&buf[..4], b"\x00\x01\x00\x00"|b"OTTO"|b"true")
+            && crate::config::replace_config_file(&ttf_path,&buf).is_ok() {
+            return (format!("file://{}",ttf_path.display()),family.into());
         }
     }
-
-    (String::new(), family.to_string())
+    (String::new(), family.into())
 }

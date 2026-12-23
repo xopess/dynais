@@ -1,5 +1,12 @@
+use dynais_core::{ipc,boundary::{self,StateLock}};
+mod update_schedule;
+mod desktop_actions;
+mod compositor_events;
+mod niri;
 mod distro_update;
 mod network;
+mod notifications;
+mod session;
 mod display;
 mod engine;
 mod ffi;
@@ -11,8 +18,7 @@ use serde_json::{json, Value};
 use std::env;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -21,7 +27,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use dynais_core::config::{cache_dir, config_dir, runtime_dir, socket_path};
+use dynais_core::config::{config_dir, runtime_dir, socket_path};
 use dynais_core::desktop::which_bin;
 use dynais_core::updater::{check_github_update, install_github_update};
 use dynais_core::{APP_VERSION, DEFAULT_GITHUB_REPO};
@@ -32,455 +38,139 @@ extern "C" { fn qt_restart_daemon(); }
 use crate::proc_monitor::{sample_cursor, CURSOR_PROBE_ARG};
 
 #[no_mangle]
-pub extern "C" fn rust_dynais_on_slot(
+/// # Safety
+/// Non-null pointers must be live for this call. Text arguments are NUL-terminated.
+/// The context, if present, is borrowed from the matching boxed Arc in main.
+pub unsafe extern "C" fn rust_dynais_on_slot(
     rust_ctx: *mut c_void,
     method_utf8: *const c_char,
     args_json_utf8: *const c_char,
 ) {
-    if rust_ctx.is_null() || method_utf8.is_null() {
-        return;
-    }
-    let eng = unsafe { &*(rust_ctx as *const Arc<DynaisEngine>) };
-    let method = unsafe { CStr::from_ptr(method_utf8) }.to_string_lossy();
-    let args: Vec<Value> = if !args_json_utf8.is_null() {
-        let s = unsafe { CStr::from_ptr(args_json_utf8) }.to_string_lossy();
-        serde_json::from_str(&s).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    eng.handle_slot(&method, &args);
+    boundary::callback(|| {
+        if rust_ctx.is_null() || method_utf8.is_null() {
+            return;
+        }
+        let eng = unsafe { &*(rust_ctx as *const Arc<DynaisEngine>) };
+        let method = unsafe { CStr::from_ptr(method_utf8) }.to_string_lossy();
+        let args: Vec<Value> = if !args_json_utf8.is_null() {
+            let s = unsafe { CStr::from_ptr(args_json_utf8) }.to_string_lossy();
+            match serde_json::from_str(&s) { Ok(v)=>v,Err(_)=>return }
+        } else {
+            Vec::new()
+        };
+        eng.handle_slot(&method, &args);
+    });
 }
 
 #[no_mangle]
-pub extern "C" fn rust_dynais_on_timer(rust_ctx: *mut c_void, timer_id: c_int) {
-    if rust_ctx.is_null() {
-        return;
-    }
-    let eng = unsafe { &*(rust_ctx as *const Arc<DynaisEngine>) };
-    eng.handle_timer(timer_id);
-}
-
-extern "C" fn on_qt_app_ready(rust_ctx: *mut c_void) {
-    if rust_ctx.is_null() {
-        return;
-    }
-    let eng = unsafe { &*(rust_ctx as *const Arc<DynaisEngine>) };
-    eng.on_qt_ready();
-    progress::start(eng.clone());
-
-    start_ipc_server(Arc::clone(eng));
-    start_inotify_config_watcher(Arc::clone(eng));
-    start_volume_watcher(Arc::clone(eng));
-    start_power_watcher(Arc::clone(eng));
-    start_notification_watcher(Arc::clone(eng));
-    start_auto_update_watcher(Arc::clone(eng));
-    let need_krunner_mon = {
-        let st = eng.state.lock().unwrap();
-        let de = eng.current_desktop.as_str();
-        (de.contains("kde") || de.contains("plasma")) && st.cfg.desktop_type_search && !st.cfg.suppress_de_search
-    };
-    if need_krunner_mon {
-        start_desktop_krunner_watcher(Arc::clone(eng));
-    }
-    if eng.current_desktop.contains("gnome") {
-        thread::spawn(install_and_enable_gnome_bridge);
-    }
-}
-
-fn install_and_enable_gnome_bridge() {
-    let data_dir = env::var_os("XDG_DATA_HOME")
-        .filter(|path| !path.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| dynais_core::config::home_dir().join(".local/share"));
-    let ext_dir = data_dir.join("gnome-shell/extensions/dynais-bridge@dynais.dev");
-    if fs::create_dir_all(&ext_dir).is_err() {
-        return;
-    }
-    let metadata = r#"{
-  "uuid": "dynais-bridge@dynais.dev",
-  "name": "DynaIS GNOME Bridge",
-  "description": "Desktop type-to-search, OSD and fullscreen bridge for DynaIS",
-  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
-  "version": 3
-}
-"#;
-    let ext_js = r#"import Clutter from 'gi://Clutter';
-import Gio from 'gi://Gio';
-import GLib from 'gi://GLib';
-import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
-import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-
-export default class DynaisBridgeExtension extends Extension {
-    enable() {
-        this._keyId = global.stage.connect('key-press-event', (_actor, event) => {
-            if (!this._desktopSearch || Main.overview.visible || Main.modalCount > 0)
-                return Clutter.EVENT_PROPAGATE;
-            if (global.display.focus_window !== null)
-                return Clutter.EVENT_PROPAGATE;
-            const state = event.get_state();
-            const mods = Clutter.ModifierType.CONTROL_MASK | Clutter.ModifierType.MOD1_MASK | Clutter.ModifierType.SUPER_MASK;
-            if ((state & mods) !== 0)
-                return Clutter.EVENT_PROPAGATE;
-            const ch = event.get_key_unicode();
-            if (!ch || ch.length === 0 || ch < ' ' || ch === '\x7f')
-                return Clutter.EVENT_PROPAGATE;
-            this._callDynais('onDesktopSearchTyped', new GLib.Variant('(s)', [ch]));
-            return Clutter.EVENT_STOP;
-        });
-
-        this._config = Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'dynais', 'config.toml']));
-        this._refreshConfig();
-        this._configMonitor = this._config.get_parent().monitor_directory(Gio.FileMonitorFlags.NONE, null);
-        this._configMonitor.connect('changed', (_monitor, file) => {
-            if (file.equal(this._config)) this._refreshConfig();
-        });
-        this._daemonActive = false;
-        this._lastBriEmit = 0;
-        this._lastBriPct = -1;
-        this._origShowOsdWindow = null;
-        if (Main.osdWindowManager && typeof Main.osdWindowManager._showOsdWindow === 'function') {
-            this._origShowOsdWindow = Main.osdWindowManager._showOsdWindow;
-            const self = this;
-            Main.osdWindowManager._showOsdWindow = function(monitorIndex, icon, label, level, maxLevel) {
-                if (self._shouldSuppressOsd(icon, label, level, maxLevel))
-                    return;
-                return self._origShowOsdWindow.call(this, monitorIndex, icon, label, level, maxLevel);
-            };
-        }
-        this._focusTimer = 0;
-        this._window = null;
-        this._windowSignals = [];
-        this._lastFullscreen = '';
-        this._lastDesktop = null;
-        this._inZone = false;
-        this._focusId = global.display.connect('notify::focus-window', () => this._watchFocus());
-        this._fullscreenId = global.display.connect('in-fullscreen-changed', () => this._syncFocusState());
-        this._busWatch = Gio.bus_watch_name(Gio.BusType.SESSION, 'org.dynais.Daemon',
-            Gio.BusNameWatcherFlags.NONE, () => {
-                this._daemonActive = true;
-                this._lastFullscreen = '';
-                this._lastDesktop = null;
-                this._syncFocusState();
-            }, () => {
-                this._daemonActive = false;
-            });
-        this._watchFocus();
-    }
-
-    _shouldSuppressOsd(icon, _label, level, maxLevel) {
-        if (!this._daemonActive || !this._showOsd)
-            return false;
-        let iconStr = '';
-        if (icon) {
-            try {
-                if (typeof icon.get_names === 'function')
-                    iconStr = icon.get_names().join(' ');
-                else if (typeof icon.to_string === 'function')
-                    iconStr = icon.to_string() ?? '';
-                else
-                    iconStr = String(icon);
-            } catch (_) {}
-        }
-        const low = iconStr.toLowerCase();
-        const isVol = low.includes('audio-volume')
-            || low.includes('audio-speakers')
-            || low.includes('audio-headphones');
-        if (isVol)
-            return true;
-        const isBri = low.includes('display-brightness')
-            || (low.includes('brightness') && !low.includes('keyboard'));
-        if (isBri) {
-            if (typeof level === 'number' && !Number.isNaN(level)) {
-                const max = (typeof maxLevel === 'number' && maxLevel > 0) ? maxLevel : 1;
-                const pct = Math.max(0, Math.min(100, Math.round((level / max) * 100)));
-                const now = GLib.get_monotonic_time();
-                if (pct !== this._lastBriPct || (now - this._lastBriEmit) > 50000) {
-                    this._lastBriPct = pct;
-                    this._lastBriEmit = now;
-                    this._callDynais('onGnomeBrightnessChanged', new GLib.Variant('(i)', [pct]));
-                }
-            }
-            return true;
-        }
-        return false;
-    }
-
-    _disconnectWindow() {
-        for (const id of this._windowSignals) this._window.disconnect(id);
-        this._windowSignals = [];
-        this._window = null;
-    }
-
-    _watchFocus() {
-        this._disconnectWindow();
-        this._window = global.display.focus_window;
-        if (this._window) {
-            for (const signal of ['notify::fullscreen', 'size-changed']) {
-                this._windowSignals.push(this._window.connect(signal, () => this._syncFocusState()));
-            }
-        }
-        this._syncFocusState();
-    }
-
-    _watchPointer(active) {
-        if (active && !this._focusTimer) {
-            this._focusTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-                this._syncFocusState();
-                return GLib.SOURCE_CONTINUE;
-            });
-        } else if (!active && this._focusTimer) {
-            GLib.Source.remove(this._focusTimer);
-            this._focusTimer = 0;
-        }
-    }
-
-    disable() {
-        if (this._origShowOsdWindow && Main.osdWindowManager) {
-            Main.osdWindowManager._showOsdWindow = this._origShowOsdWindow;
-            this._origShowOsdWindow = null;
-        }
-        this._daemonActive = false;
-        this._disconnectWindow();
-        global.display.disconnect(this._focusId);
-        global.display.disconnect(this._fullscreenId);
-        Gio.bus_unwatch_name(this._busWatch);
-        if (this._keyId) global.stage.disconnect(this._keyId);
-        this._watchPointer(false);
-        this._configMonitor?.cancel();
-        this._keyId = 0;
-        this._focusTimer = 0;
-        this._configMonitor = null;
-        this._callDynais('setGnomeBridgeDisabled', new GLib.Variant('()', []));
-    }
-
-    _refreshConfig() {
-        try {
-            const [, bytes] = this._config.load_contents(null);
-            const text = new TextDecoder().decode(bytes);
-            const searchSetting = text.match(/^desktop_type_search\s*=\s*(true|false)\b/m);
-            this._desktopSearch = searchSetting?.[1] !== 'false';
-            const osdSetting = text.match(/^show_osd\s*=\s*(true|false)\b/m);
-            this._showOsd = osdSetting?.[1] !== 'false';
-        } catch (_) {
-            this._desktopSearch = true;
-            this._showOsd = true;
-        }
-    }
-
-    _syncFocusState() {
-        const win = global.display.focus_window;
-        const wmClass = win ? `${win.get_wm_class() ?? ''} ${win.get_gtk_application_id() ?? ''}` : '';
-        if (wmClass.toLowerCase().includes('dynais')) {
-            this._watchPointer(false);
+/// # Safety
+/// Non-null pointers must be live for this call. Text arguments are NUL-terminated.
+/// The context, if present, is borrowed from the matching boxed Arc in main.
+pub unsafe extern "C" fn rust_dynais_on_timer(rust_ctx: *mut c_void, timer_id: c_int) {
+    boundary::callback(|| {
+        if rust_ctx.is_null() {
             return;
         }
-        const desktop = win === null;
-        if (desktop !== this._lastDesktop) {
-            this._lastDesktop = desktop;
-            this._callDynais('setDesktopFocused', new GLib.Variant('(b)', [desktop]));
-        }
-        const monitor = win && win.get_monitor() >= 0 ? global.display.get_monitor_geometry(win.get_monitor()) : null;
-        let isFs = win?.is_fullscreen() ?? false;
-        if (!isFs && monitor && wmClass.toLowerCase().includes('gamescope')) {
-            const frame = win.get_frame_rect();
-            isFs = ['x', 'y', 'width', 'height'].every(key => Math.abs(frame[key] - monitor[key]) <= 2);
-        }
-        this._watchPointer(isFs && monitor !== null);
-        let inZone = false;
-        if (isFs && monitor) {
-            const [x, y] = global.get_pointer();
-            inZone = y >= monitor.y && y <= monitor.y + (this._inZone ? 88 : 40)
-                && Math.abs(x - monitor.x - monitor.width / 2) <= (this._inZone ? 185 : 120);
-        }
-        this._inZone = inZone;
-        const state = [isFs, wmClass, isFs ? String(win.get_stable_sequence()) : '', isFs ? win.get_pid() : 0, inZone];
-        const key = JSON.stringify(state);
-        if (key !== this._lastFullscreen) {
-            this._lastFullscreen = key;
-            this._callDynais('setGnomeFullscreenInfo', new GLib.Variant('(bssib)', state));
-        }
-    }
-
-    _callDynais(method, params) {
-        try {
-            Gio.DBus.session.call(
-                'org.dynais.Daemon',
-                '/Dynais',
-                'local.dynais.KWinDBusAdapter',
-                method,
-                params,
-                null,
-                Gio.DBusCallFlags.NO_AUTO_START,
-                200,
-                null,
-                null
-            );
-        } catch (_e) {}
-    }
-}
-"#;
-    let meta_path = ext_dir.join("metadata.json");
-    let js_path = ext_dir.join("extension.js");
-    if fs::read_to_string(&meta_path).ok().as_deref() != Some(metadata) {
-        let _ = fs::write(&meta_path, metadata);
-    }
-    if fs::read_to_string(&js_path).ok().as_deref() != Some(ext_js) {
-        let _ = fs::write(&js_path, ext_js);
-    }
-    let mut enabled_ok = false;
-    if let Some(gext) = which_bin("gnome-extensions") {
-        enabled_ok = Command::new(gext)
-            .args(["enable", "dynais-bridge@dynais.dev"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-    }
-    if !enabled_ok {
-        if let Some(gs) = which_bin("gsettings") {
-            if let Ok(out) = Command::new(&gs)
-                .args(["get", "org.gnome.shell", "enabled-extensions"])
-                .output()
-            {
-                let cur = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !cur.contains("dynais-bridge@dynais.dev") {
-                    let next = if cur == "@as []" || cur == "[]" || cur.is_empty() {
-                        "['dynais-bridge@dynais.dev']".to_string()
-                    } else if let Some(stripped) = cur.strip_suffix(']') {
-                        format!("{stripped}, 'dynais-bridge@dynais.dev']")
-                    } else {
-                        String::new()
-                    };
-                    if !next.is_empty() {
-                        let _ = Command::new(&gs)
-                            .args(["set", "org.gnome.shell", "enabled-extensions", &next])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    }
-                }
-            }
-        }
-    }
+        let eng = unsafe { &*(rust_ctx as *const Arc<DynaisEngine>) };
+        eng.handle_timer(timer_id);
+    });
 }
 
-fn verify_peer_uid(fd: i32, expected_uid: u32) -> bool {
-    unsafe {
-        let mut cred: libc::ucred = std::mem::zeroed();
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        let rc = libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut cred as *mut _ as *mut c_void,
-            &mut len,
-        );
-        rc == 0 && cred.uid == expected_uid
-    }
-}
-
-fn start_ipc_server(eng: Arc<DynaisEngine>) {
-    thread::spawn(move || {
-        let sock = socket_path();
-        if let Some(parent) = sock.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::remove_file(&sock);
-        let Ok(listener) = UnixListener::bind(&sock) else {
+/// # Safety
+/// Non-null pointers must be live for this call. Text arguments are NUL-terminated.
+/// The context, if present, is borrowed from the matching boxed Arc in main.
+unsafe extern "C" fn on_qt_app_ready(rust_ctx: *mut c_void) {
+    boundary::callback(|| {
+        if rust_ctx.is_null() {
             return;
+        }
+        let eng = unsafe { &*(rust_ctx as *const Arc<DynaisEngine>) };
+        session::start(eng.current_desktop.clone());
+        eng.on_qt_ready();
+        progress::start(eng.clone());
+
+        start_ipc_server(Arc::clone(eng));
+        start_inotify_config_watcher(Arc::clone(eng));
+        start_volume_watcher(Arc::clone(eng));
+        start_power_watcher(Arc::clone(eng));
+        start_notification_watcher(Arc::clone(eng));
+        update_schedule::start(Arc::clone(eng));
+        let need_krunner_mon = {
+            let st = eng.state.state_guard();
+            let de = eng.current_desktop.as_str();
+            (de.contains("kde") || de.contains("plasma"))
+                && st.cfg.desktop_type_search
+                && !st.cfg.suppress_de_search
         };
-        let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
-        let my_uid = unsafe { libc::getuid() };
-
-        for conn_res in listener.incoming() {
-            let Ok(mut stream) = conn_res else { continue };
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
-            if !verify_peer_uid(stream.as_raw_fd(), my_uid) {
-                continue;
-            }
-            let mut buf = [0u8; 2048];
-            let Ok(n) = stream.read(&mut buf) else { continue };
-            let data = String::from_utf8_lossy(&buf[..n]);
-            for raw_line in data.lines() {
-                let line = raw_line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let tab_parts: Vec<&str> = line.split('\t').collect();
-                let cmd_up = tab_parts.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
-                match cmd_up.as_str() {
-                    "RESTART" => {
-                        let _ = stream.write_all(b"OK\n");
-                        unsafe { qt_restart_daemon(); }
-                        // Stop accepting commands. A subsequent PONG can only come from the new listener.
-                        return;
-                    }
-                    "PING" => {
-                        let _ = stream.write_all(b"PONG\n");
-                    }
-                    "TOGGLE" => {
-                        eng.handle_ipc_command("toggle", "", "");
-                        let _ = stream.write_all(b"OK\n");
-                    }
-                    "VOLUME" if tab_parts.len() >= 2 => {
-                        eng.handle_ipc_command("volume", tab_parts[1], "");
-                        let _ = stream.write_all(b"OK\n");
-                    }
-                    "BRIGHTNESS" if tab_parts.len() >= 2 => {
-                        eng.handle_ipc_command("brightness", tab_parts[1], "");
-                        let _ = stream.write_all(b"OK\n");
-                    }
-                    "BATTERY" if tab_parts.len() >= 3 => {
-                        eng.handle_ipc_command("battery", tab_parts[1], tab_parts[2]);
-                        let _ = stream.write_all(b"OK\n");
-                    }
-                    "NOTIFY" if tab_parts.len() >= 3 => {
-                        eng.handle_ipc_command("notify", tab_parts[1], tab_parts[2]);
-                        let _ = stream.write_all(b"OK\n");
-                    }
-                    "PROGRESS_PREVIEW" => {
-                        progress::preview();
-                        let _ = stream.write_all(b"OK\n");
-                    }
-                    "DND_GLOW" => {
-                        let c1 = tab_parts.get(1).copied().unwrap_or("");
-                        let c2 = tab_parts.get(2).copied().unwrap_or("");
-                        eng.handle_ipc_command("dnd_glow", c1, c2);
-                        let _ = stream.write_all(b"OK\n");
-                    }
-                    "SEARCH" => {
-                        let init_q = tab_parts.get(1).copied().unwrap_or("");
-                        eng.handle_ipc_command("search", init_q, "");
-                        let _ = stream.write_all(b"OK\n");
-                    }
-                    "OPEN_TAB" if tab_parts.len() >= 2 => {
-                        eng.handle_ipc_command("open_tab", tab_parts[1], "");
-                        let _ = stream.write_all(b"OK\n");
-                    }
-                    _ => {
-                        let sp: Vec<&str> = line.splitn(3, ' ').collect();
-                        let scmd = sp.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
-                        match scmd.as_str() {
-                            "VOLUME" if sp.len() >= 2 => eng.handle_ipc_command("volume", sp[1], ""),
-                            "BRIGHTNESS" if sp.len() >= 2 => {
-                                eng.handle_ipc_command("brightness", sp[1], "")
-                            }
-                            "BATTERY" if sp.len() >= 3 => {
-                                eng.handle_ipc_command("battery", sp[1], sp[2])
-                            }
-                            "NOTIFY" if sp.len() >= 3 => {
-                                eng.handle_ipc_command("notify", sp[1], sp[2])
-                            }
-                            _ => {}
-                        }
-                        let _ = stream.write_all(b"OK\n");
-                    }
-                }
-            }
+        if need_krunner_mon {
+            start_desktop_krunner_watcher(Arc::clone(eng));
+        }
+        if eng.current_desktop.contains("gnome") {
+            thread::spawn(install_gnome_bridge);
         }
     });
+}
+
+// Install resources only. GNOME Shell owns the user's enabled/disabled lists.
+fn install_gnome_bridge() {
+    let data = env::var_os("XDG_DATA_HOME").filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dynais_core::config::home_dir().join(".local/share"));
+    let dir = data.join("gnome-shell/extensions/dynais-bridge@dynais.dev");
+    if let Err(e) = sync_gnome_bridge(&dir) {
+        eprintln!("DynaIS GNOME bridge installation failed: {e}");
+    }
+}
+
+fn sync_gnome_bridge(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    for (name, contents) in [
+        ("extension.js", include_str!("../gnome/dynais-bridge@dynais.dev/extension.js")),
+        ("metadata.json", include_str!("../gnome/dynais-bridge@dynais.dev/metadata.json")),
+    ] {
+        let file = dir.join(name);
+        if fs::read(&file).ok().as_deref() != Some(contents.as_bytes()) {
+            dynais_core::config::replace_config_file(&file, contents.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+static LISTENER:std::sync::OnceLock<UnixListener>=std::sync::OnceLock::new();
+fn start_ipc_server(eng:Arc<DynaisEngine>){
+    let Some(listener)=LISTENER.get().and_then(|v|v.try_clone().ok()) else{return;};
+    let id=format!("{} {}",APP_VERSION,SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
+    let handle=thread::spawn(move||ipc::serve(listener,|line|{
+        let parts:Vec<&str>=if !line.contains('\t') && line.contains(' '){line.splitn(3,' ').collect()}else{line.split('\t').collect()};
+        let parts = if parts.first() == Some(&"PREVIEW") {
+            let id = *parts.get(1)?;
+            if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit())
+                || !matches!(*parts.get(2)?, "VOLUME" | "BRIGHTNESS" | "BATTERY" |
+                    "NOTIFY" | "DND_GLOW" | "PROGRESS_PREVIEW" | "TOGGLE")
+                || !eng.reload_revision(Some(id)) {
+                return None;
+            }
+            &parts[2..]
+        } else {
+            &parts[..]
+        };
+        let cmd=parts.first()?.to_ascii_uppercase();
+        let a=parts.get(1).copied().unwrap_or("");
+        let b=parts.get(2).copied().unwrap_or("");
+        match (cmd.as_str(),parts.len()){
+            ("PING",1)=>return Some("PONG".into()),
+            ("VERSION",1)=>return Some(id.clone()),
+            ("RESTART",1)=>{},
+            ("PROGRESS_PREVIEW",1)=>progress::preview(),
+            ("OPEN_SUDO_UPDATE",1)=>eng.open_sudo_update_prompt(),
+            ("VOLUME"|"BRIGHTNESS",2)|("BATTERY",3) if a.parse::<u16>().is_ok_and(|n|n<=150)=>eng.handle_ipc_command(&cmd.to_ascii_lowercase(),a,b),
+            ("TOGGLE",1)|("DND_GLOW",1..=3)|("SEARCH",1..=2)|("NOTIFY",3)=>eng.handle_ipc_command(&cmd.to_ascii_lowercase(),a,b),
+            ("OPEN_TAB",2) if matches!(a,"controls"|"calendar"|"tasks"|"apps"|"notifications")=>eng.handle_ipc_command("open_tab",a,b),
+            _=>return None
+        }
+        Some("OK".into())
+    },||unsafe{qt_restart_daemon()}));
+    SESSION_WORKERS.state_guard().push(handle);
 }
 
 fn watch_config_dir(dir: &Path) -> io::Result<fs::File> {
@@ -504,7 +194,7 @@ fn config_events_changed(mut bytes: &[u8]) -> bool {
         let event = unsafe { bytes.as_ptr().cast::<libc::inotify_event>().read_unaligned() };
         let Some(name) = bytes.get(header..header + event.len as usize) else { break };
         let name = name.split(|&b| b == 0).next().unwrap_or_default();
-        if event.mask & libc::IN_Q_OVERFLOW != 0 || name == b"config.toml" || name == b"shortcuts.json" {
+        if event.mask & libc::IN_Q_OVERFLOW != 0 || name == b"config.toml" || name == b"shortcuts.json" || name==b"cc_layout.json" {
             return true;
         }
         bytes = &bytes[header + event.len as usize..];
@@ -565,9 +255,14 @@ fn start_inotify_config_watcher(eng: Arc<DynaisEngine>) {
 }
 
 fn start_power_watcher(eng: Arc<DynaisEngine>) {
-    thread::spawn(move || {
-        let Some((mut last_pct, mut last_plugged)) = crate::proc_monitor::read_battery_power_state() else {
-            return;
+    session_worker(move || {
+        let mut last = crate::proc_monitor::read_battery_power_state();
+        let mut changed = || {
+            let next = crate::proc_monitor::read_battery_power_state();
+            if let (Some((_, old)), Some((pct, plugged))) = (last, next) {
+                if old != plugged {eng.show_battery_osd(pct, plugged);}
+            }
+            last = next;
         };
 
         // Listen directly to kernel power_supply uevents over AF_NETLINK (0 subprocesses, 0% idle CPU).
@@ -599,140 +294,50 @@ fn start_power_watcher(eng: Arc<DynaisEngine>) {
         };
 
         if nl_fd >= 0 {
+            let mut events = WatchInput(unsafe {fs::File::from_raw_fd(nl_fd)});
             let mut buf = [0u8; 4096];
             loop {
-                let n = unsafe {
-                    libc::recv(nl_fd, buf.as_mut_ptr() as *mut c_void, buf.len(), 0)
-                };
-                if n <= 0 {
-                    thread::sleep(Duration::from_secs(1));
-                    continue;
-                }
-                let msg = &buf[..(n as usize)];
-                if msg.windows(22).any(|w| w == b"SUBSYSTEM=power_supply") {
-                    // Brief settle so both AC/online and BAT/status reflect the new state.
-                    thread::sleep(Duration::from_millis(120));
-                    if let Some((pct, plugged)) = crate::proc_monitor::read_battery_power_state() {
-                        if plugged != last_plugged {
-                            last_plugged = plugged;
-                            last_pct = pct;
-                            eng.show_battery_osd(pct, plugged);
-                        } else if pct != last_pct {
-                            last_pct = pct;
-                        }
+                match events.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) if buf[..n].split(|&b| b == 0).any(|v|v==b"SUBSYSTEM=power_supply") => {
+                        // Let AC/online and BAT/status settle after this uevent.
+                        thread::sleep(Duration::from_millis(120));
+                        changed();
                     }
-                }
-            }
-        } else {
-            // Fallback polling if netlink uevent socket is unavailable.
-            loop {
-                thread::sleep(Duration::from_millis(1500));
-                if let Some((pct, plugged)) = crate::proc_monitor::read_battery_power_state() {
-                    if plugged != last_plugged {
-                        last_plugged = plugged;
-                        eng.show_battery_osd(pct, plugged);
-                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind()==io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.raw_os_error()==Some(libc::ENOBUFS) => changed(),
+                    Err(_) => break,
                 }
             }
         }
-    });
-}
-
-fn start_auto_update_watcher(eng: Arc<DynaisEngine>) {
-    thread::spawn(move || {
-        let marker_path = cache_dir().join("just_updated_version");
-        let last_check_path = cache_dir().join("last_update_check");
-
-        // Show completion notification if we just restarted after an automatic update.
-        thread::sleep(Duration::from_secs(5));
-        if let Ok(tag) = fs::read_to_string(&marker_path) {
-            let _ = fs::remove_file(&marker_path);
-            let clean = tag.trim();
-            if !clean.is_empty() {
-                let (title, body) = {
-                    let st = eng.state.lock().unwrap();
-                    let t = st
-                        .tr
-                        .get("upd_auto_notif_title")
-                        .cloned()
-                        .unwrap_or_else(|| "DynaIS Güncellendi".into());
-                    let b = st
-                        .tr
-                        .get("upd_auto_notif_body")
-                        .cloned()
-                        .unwrap_or_else(|| "Otomatik olarak güncellendi:".into());
-                    (t, format!("{} {}", b, clean))
-                };
-                eng.handle_ipc_command("notify", &title, &body);
+        // Sandboxes may deny netlink. Subscribe once to UPower changes and
+        // use the same aggregate as the control center, even after hotplug.
+        let Some(tool) = which_bin("upower") else {return};
+        let Ok(mut child) = Command::new(tool).arg("--monitor").stdout(Stdio::piped())
+            .stderr(Stdio::null()).spawn() else {return};
+        if let Some(stdout) = child.stdout.take() {
+            let mut reader = BufReader::new(WatchInput(stdout));
+            let mut line = Vec::new();
+            while reader.by_ref().take(4096).read_until(b'\n',&mut line).is_ok_and(|n|n!=0) {
+                changed();
+                line.clear();
             }
         }
-
-        // Wait a bit after login/startup so network is ready.
-        thread::sleep(Duration::from_secs(40));
-
-        loop {
-            let (enabled, interval_hours, repo, cfg, shortcuts) = {
-                let st = eng.state.lock().unwrap();
-                let r = if st.cfg.github_repo.trim().is_empty() {
-                    DEFAULT_GITHUB_REPO.to_string()
-                } else {
-                    st.cfg.github_repo.clone()
-                };
-                (
-                    st.cfg.auto_update,
-                    st.cfg.update_check_interval_hours.clamp(1, 720),
-                    r,
-                    st.cfg.clone(),
-                    st.shortcuts_raw.clone(),
-                )
-            };
-
-            if enabled {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let interval_secs = (interval_hours as u64) * 3600;
-                let last_check = fs::read_to_string(&last_check_path)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .unwrap_or(0);
-
-                if now.saturating_sub(last_check) >= interval_secs {
-                    if let Some(parent) = last_check_path.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    match check_github_update(&repo, APP_VERSION) {
-                        Ok(info) => {
-                            let _ = fs::write(&last_check_path, now.to_string());
-                            if info.has_update && eng.state.lock().unwrap().cfg.auto_update {
-                                let _ = fs::write(&marker_path, &info.tag_name);
-                                if install_github_update(&info, &cfg, &shortcuts).is_err() {
-                                    let _ = fs::remove_file(&marker_path);
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            // Retry in ~15 minutes on transient/offline error instead of hammering every 60s.
-                            let retry_base = now.saturating_sub(interval_secs.saturating_sub(900));
-                            let _ = fs::write(&last_check_path, retry_base.to_string());
-                        }
-                    }
-                }
-            }
-
-            thread::sleep(Duration::from_secs(60));
-        }
+        let _ = child.kill();
+        let _ = child.wait();
     });
 }
 
 fn start_volume_watcher(eng: Arc<DynaisEngine>) {
-    thread::spawn(move || {
+    session_worker(move || {
         let Some(pactl) = which_bin("pactl") else { return };
         let mut last_val = get_system_volume();
+        let mut retry_ms = 2000;
         // Re-spawn `pactl subscribe` whenever it exits (pipewire-pulse restart, suspend/resume,
         // audio server reconnect) so volume OSD never silently dies in long-running sessions.
         loop {
+            let started = Instant::now();
             let spawned = {
                 let mut c = Command::new(&pactl);
                 c.env("LC_ALL", "C")
@@ -755,7 +360,7 @@ fn start_volume_watcher(eng: Arc<DynaisEngine>) {
                     if cur != last_val {
                         last_val = cur;
                     }
-                    let mut reader = BufReader::new(stdout);
+                    let mut reader = BufReader::new(WatchInput(stdout));
                     let mut line = String::new();
                     let mut deadline: Option<Instant> = None;
                     loop {
@@ -767,7 +372,7 @@ fn start_volume_watcher(eng: Arc<DynaisEngine>) {
                             {
                                 deadline = None;
                                 let ignored = {
-                                    let st = eng.state.lock().unwrap();
+                                    let st = eng.state.state_guard();
                                     st.ignoring_vol_watch.then_some((st.vol_pct, st.vol_muted))
                                 };
                                 if let Some(own_value) = ignored {
@@ -792,7 +397,12 @@ fn start_volume_watcher(eng: Arc<DynaisEngine>) {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            thread::sleep(Duration::from_secs(2));
+            let mut wake=libc::pollfd{fd:boundary::stop_fd(),events:libc::POLLIN,revents:0};
+            // Avoid a permanent fork storm on ALSA-only hosts with pactl
+            // installed. A live subscription resets the reconnect delay.
+            if started.elapsed() >= Duration::from_secs(2) {retry_ms = 2000;}
+            if unsafe{libc::poll(&mut wake,1,retry_ms)}!=0{break;}
+            retry_ms=(retry_ms*2).min(30000);
         }
     });
 }
@@ -811,90 +421,55 @@ fn is_proc_running(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn set_native_notif_popups_suppressed(de: &str, suppress: bool) {
-    if let Some(gs) = which_bin("gsettings") {
-        if de.contains("gnome") || de.contains("unity") || de.contains("budgie") {
-            let val = if suppress { "false" } else { "true" };
-            let _ = Command::new(&gs)
-                .args(["set", "org.gnome.desktop.notifications", "show-banners", val])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        if de.contains("cinnamon") {
-            let val = if suppress { "false" } else { "true" };
-            let _ = Command::new(&gs)
-                .args(["set", "org.cinnamon.desktop.notifications", "display-notifications", val])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        if de.contains("mate") {
-            let val = if suppress { "true" } else { "false" };
-            let _ = Command::new(&gs)
-                .args(["set", "org.mate.NotificationDaemon", "do-not-disturb", val])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+static SESSION_WORKERS: std::sync::Mutex<Vec<thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn session_worker(f: impl FnOnce() + Send + 'static) {
+    SESSION_WORKERS.state_guard().push(thread::spawn(f));
+}
+
+// The stop event remains readable until exec or exit, waking every subscriber.
+struct WatchInput<R>(R);
+impl<R: AsRawFd> AsRawFd for WatchInput<R> {
+    fn as_raw_fd(&self) -> i32 {
+        self.0.as_raw_fd()
     }
-    if de.contains("xfce") {
-        if let Some(xf) = which_bin("xfconf-query") {
-            let val = if suppress { "true" } else { "false" };
-            let _ = Command::new(xf)
-                .args(["-c", "xfce4-notifyd", "-p", "/do-not-disturb", "-n", "-t", "bool", "-s", val])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+}
+impl<R: AsRawFd + Read> Read for WatchInput<R> {
+    fn read(&mut self,buf:&mut [u8])->io::Result<usize>{
+        let mut fds=[self.as_raw_fd(),boundary::stop_fd()].map(|fd|libc::pollfd{fd,events:libc::POLLIN,revents:0});
+        if unsafe{libc::poll(fds.as_mut_ptr(),2,-1)}<0{return Err(io::Error::last_os_error());}
+        if fds[1].revents!=0{return Ok(0);}
+        self.0.read(buf)
     }
-    if is_proc_running("dunst") {
-        if let Some(dc) = which_bin("dunstctl") {
-            let val = if suppress { "true" } else { "false" };
-            let _ = Command::new(dc)
-                .args(["set-paused", val])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+}
+#[no_mangle]
+extern "C" fn rust_shutdown() {
+    boundary::request_shutdown();
+    let workers = std::mem::take(&mut *SESSION_WORKERS.state_guard());
+    for worker in workers {
+        let _ = worker.join();
     }
-    if is_proc_running("mako") {
-        if let Some(mc) = which_bin("makoctl") {
-            let op = if suppress { "-a" } else { "-r" };
-            let _ = Command::new(mc)
-                .args(["mode", op, "do-not-disturb"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-    if is_proc_running("swaync") {
-        if let Some(sc) = which_bin("swaync-client") {
-            let flag = if suppress { "-dn" } else { "-df" };
-            let _ = Command::new(sc)
-                .arg(flag)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
+    let _ = std::panic::catch_unwind(session::stop);
+    let _ = std::panic::catch_unwind(progress::stop);
 }
 
 fn start_notification_watcher(eng: Arc<DynaisEngine>) {
-    let mut suppress_cookie = 0u32;
-    let has_kde_watcher = unsafe { qt_kde_register_notif_watcher(&mut suppress_cookie) };
-    if !has_kde_watcher {
-        let de = eng.current_desktop.clone();
-        thread::spawn(move || {
-            set_native_notif_popups_suppressed(&de, true);
-        });
-    }
-
-    thread::spawn(move || {
+    session_worker(move || {
+        let mut names = [0 as c_char; 512];
+        let registered = unsafe { qt_kde_register_notif_watcher(names.as_mut_ptr(), names.len()) };
+        let watch = if registered {
+            unsafe { CStr::from_ptr(names.as_ptr()) }
+                .to_str()
+                .ok()
+                .and_then(|s| s.split_once(' '))
+        } else {
+            None
+        };
         let Some(dbus_mon) = which_bin("dbus-monitor") else {
             return;
         };
-        let match_expr = if has_kde_watcher {
+        let match_expr = if watch.is_some() {
             "type='method_call',interface='org.kde.NotificationWatcher',member='Notify'"
         } else {
             "type='method_call',interface='org.freedesktop.Notifications',member='Notify'"
@@ -902,7 +477,7 @@ fn start_notification_watcher(eng: Arc<DynaisEngine>) {
         let Ok(mut child) = ({
             let mut c = Command::new(dbus_mon);
             c.env("LC_ALL", "C")
-                .args(["--session", match_expr])
+                .args(["--session", "--binary", match_expr])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
             unsafe {
@@ -921,151 +496,31 @@ fn start_notification_watcher(eng: Arc<DynaisEngine>) {
             let _ = child.wait();
             return;
         };
-        let reader = BufReader::new(stdout);
-
-        let mut in_notify = false;
-        let mut top_uints: Vec<u32> = Vec::new();
-        let mut str_args: Vec<String> = Vec::new();
-        let mut collecting_str = false;
-        let mut cur_str: Vec<String> = Vec::new();
-        let mut array_idx = 0usize;
-        let mut raw_actions: Vec<String> = Vec::new();
-        let mut desktop_entry = String::new();
-        let mut awaiting_de_val = false;
-        let mut has_x_shell_sender = false;
-
-        let flush_notify = |top_uints: &[u32],
-                            str_args: &[String],
-                            raw_actions: &[String],
-                            desktop_entry: &str,
-                            has_x_shell_sender: bool| {
-            if !has_kde_watcher && has_x_shell_sender {
-                return;
+        let mut reader = BufReader::new(WatchInput(stdout));
+        let mut frame = Vec::new();
+        let mut live = false;
+        while notifications::read_frame(&mut reader, &mut frame).is_ok() {
+            if !live {
+                session::watcher(true);
+                live = true;
             }
-            if str_args.len() >= 4 {
-                let app_name = &str_args[0];
-                let app_icon = &str_args[1];
-                let summary = &str_args[2];
-                let body = &str_args[3];
-                if !app_name.eq_ignore_ascii_case("dynais") {
-                    let dbus_id = if has_kde_watcher {
-                        top_uints.first().copied().unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let mut actions_list = Vec::new();
-                    let mut has_default = false;
-                    let mut i = 0usize;
-                    while i + 1 < raw_actions.len() {
-                        let k = &raw_actions[i];
-                        let lbl = raw_actions[i + 1].trim();
-                        if k == "default" {
-                            has_default = true;
-                        } else if !k.is_empty() && !lbl.is_empty() {
-                            actions_list.push(json!({"key": k, "label": lbl}));
-                        }
-                        i += 2;
-                    }
-                    eng.handle_external_notification(
-                        dbus_id,
-                        app_name.clone(),
-                        app_icon.clone(),
-                        summary.clone(),
-                        body.clone(),
-                        actions_list,
-                        desktop_entry.to_string(),
-                        has_default,
-                    );
+            if let Some(n) = notifications::decode(&frame, watch) {
+                if !n.app.eq_ignore_ascii_case("dynais") {
+                    let has_default = n.actions.iter().any(|(k,_)| *k=="default");
+                    let actions = n.actions.iter().filter(|(k,l)| *k!="default" && !l.is_empty())
+                        .map(|(k,l)|json!({"key":k,"label":l})).collect();
+                    eng.handle_external_notification(engine::Notification{
+                        dbus_id:n.id,app_name:n.app.into(),app_icon:n.icon.into(),
+                        title:n.title.into(),body:n.text.into(),actions,desktop_entry:n.desktop.into(),has_default
+                    });
                 }
             }
-        };
-
-        for line_res in reader.lines() {
-            let Ok(line) = line_res else { break };
-            if line.starts_with("method call ") && line.contains("member=Notify") {
-                if in_notify {
-                    flush_notify(&top_uints, &str_args, &raw_actions, &desktop_entry, has_x_shell_sender);
-                }
-                in_notify = true;
-                top_uints.clear();
-                str_args.clear();
-                collecting_str = false;
-                cur_str.clear();
-                array_idx = 0;
-                raw_actions.clear();
-                desktop_entry.clear();
-                awaiting_de_val = false;
-                has_x_shell_sender = false;
-                continue;
-            }
-            if !in_notify {
-                continue;
-            }
-            if !line.is_empty() && !line.starts_with(' ') {
-                flush_notify(&top_uints, &str_args, &raw_actions, &desktop_entry, has_x_shell_sender);
-                in_notify = false;
-                collecting_str = false;
-                continue;
-            }
-            if collecting_str {
-                if line.ends_with('"') && !line.ends_with("\\\"") {
-                    cur_str.push(line[..line.len() - 1].to_string());
-                    str_args.push(cur_str.join("\n"));
-                    collecting_str = false;
-                    cur_str.clear();
-                } else {
-                    cur_str.push(line);
-                }
-                continue;
-            }
-
-            if array_idx == 0 {
-                if let Some(rest) = line.strip_prefix("   uint32 ") {
-                    if let Ok(v) = rest.split_whitespace().next().unwrap_or("").parse::<u32>() {
-                        top_uints.push(v);
-                    }
-                } else if let Some(rest) = line.strip_prefix("   string \"") {
-                    if rest.ends_with('"') && !rest.ends_with("\\\"") {
-                        str_args.push(rest[..rest.len() - 1].replace("\\\"", "\""));
-                    } else {
-                        collecting_str = true;
-                        cur_str.clear();
-                        cur_str.push(rest.to_string());
-                    }
-                } else if line.starts_with("   array [") {
-                    array_idx = 1;
-                }
-            } else if array_idx == 1 {
-                if let Some(rest) = line.strip_prefix("      string \"") {
-                    if let Some(val) = rest.strip_suffix('"') {
-                        raw_actions.push(val.replace("\\\"", "\""));
-                    }
-                } else if line.starts_with("   array [") {
-                    array_idx = 2;
-                } else if line.starts_with("   int32 ") {
-                    flush_notify(&top_uints, &str_args, &raw_actions, &desktop_entry, has_x_shell_sender);
-                    in_notify = false;
-                }
-            } else if array_idx == 2 {
-                let tr = line.trim();
-                if tr == "string \"x-shell-sender\"" {
-                    has_x_shell_sender = true;
-                } else if tr == "string \"desktop-entry\"" {
-                    awaiting_de_val = true;
-                } else if awaiting_de_val && line.contains("string \"") {
-                    if let Some(idx) = line.find("string \"") {
-                        let after = &line[idx + 8..];
-                        if let Some(endq) = after.rfind('"') {
-                            desktop_entry = after[..endq].to_string();
-                        }
-                    }
-                    awaiting_de_val = false;
-                } else if line.starts_with("   int32 ") {
-                    flush_notify(&top_uints, &str_args, &raw_actions, &desktop_entry, has_x_shell_sender);
-                    in_notify = false;
-                }
+            if frame.capacity() > 131072 {
+                frame = Vec::new();
             }
         }
+        eng.state.state_guard().notif_dbus_id = 0;
+        session::watcher(false);
         let _ = child.kill();
         let _ = child.wait();
     });
@@ -1075,7 +530,7 @@ fn start_desktop_krunner_watcher(eng: Arc<DynaisEngine>) {
     let Some(dbus_mon) = which_bin("dbus-monitor") else {
         return;
     };
-    thread::spawn(move || {
+    session_worker(move || {
         use std::os::unix::process::CommandExt;
         let mut command = Command::new(dbus_mon);
         unsafe {
@@ -1103,13 +558,13 @@ fn start_desktop_krunner_watcher(eng: Arc<DynaisEngine>) {
             let _ = child.wait();
             return;
         };
-        let reader = BufReader::new(stdout);
+        let reader = BufReader::new(WatchInput(stdout));
         // 0 = idle, 1 = await ActivateAction name ("Query"), 2 = await variant string term, 3 = await /App query string
         let mut state: u8 = 0;
 
         let trigger = |eng: &Arc<DynaisEngine>, term: String| {
             let (enabled, suppress) = {
-                let st = eng.state.lock().unwrap();
+                let st = eng.state.state_guard();
                 (st.cfg.desktop_type_search, st.cfg.suppress_de_search)
             };
             // When suppress_de_search is true, DynaIS owns org.kde.krunner directly via
@@ -1184,24 +639,35 @@ fn configure_runtime() {
     }
 }
 
-fn acquire_single_instance_lock() -> Option<fs::File> {
-    let lock_path = runtime_dir().join("dynais.lock");
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(lock_path)
-        .ok()?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        Some(file)
-    } else {
-        None
-    }
-}
-
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<String> = env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if args.get(1).is_some_and(|a| a == "--apply-signed-update") {
+        let cfg = dynais_core::config::load_config();
+        if !cfg.auto_update || cfg.github_repo != DEFAULT_GITHUB_REPO {
+            return;
+        }
+        let result = check_github_update(&cfg.github_repo, APP_VERSION).and_then(|r| {
+            if !r.has_update {
+                return Ok(());
+            }
+            let sc = dynais_core::config::load_shortcuts_raw();
+            install_github_update(&r, &cfg, &sc, true).map(|_| ())
+        });
+        if let Err(e) = result {
+            let _ = ipc::request(&socket_path(), &format!("NOTIFY\tDynaIS\t{e}"));
+            eprintln!("{e}");
+        }
+        return;
+    }
+    if args.get(1).is_some_and(|arg| arg == "--system-update") {
+        if let Err(e) = distro_update::terminal_update() {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return;
+    }
     if args.get(1).is_some_and(|arg| arg == "--internal-gamescope-input") {
         let display = args.get(2).and_then(|arg| CString::new(arg.as_str()).ok());
         let pid = args.get(3).and_then(|arg| arg.parse::<u32>().ok());
@@ -1231,7 +697,9 @@ fn main() {
         return;
     }
 
-    let Some(instance_lock) = acquire_single_instance_lock() else {
+    // Capture before the updater can atomically replace the original executable.
+    let restart_exe = env::current_exe().ok();
+    let Ok(instance_lock) = ipc::lock(&runtime_dir().join("dynais.lock")) else {
         eprintln!("dynais zaten çalışıyor (tekil örnek kilidi aktif).");
         return;
     };
@@ -1242,7 +710,7 @@ fn main() {
 
     let session_type = env::var("XDG_SESSION_TYPE").unwrap_or_default().to_lowercase();
     let current_desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase();
-    let force_xcb = env::var("DYNAIS_FORCE_XDG").unwrap_or_default() == "1"
+    let standard_window = env::var("DYNAIS_FORCE_XDG").unwrap_or_default() == "1"
         || env::var("DYNAIS_FORCE_XCB").unwrap_or_default() == "1";
     let is_non_layershell_de = [
         "gnome", "ubuntu", "cinnamon", "pantheon", "budgie", "deepin", "ukui", "unity",
@@ -1250,7 +718,7 @@ fn main() {
     .iter()
     .any(|d| current_desktop.contains(d));
 
-    let use_layer_shell = session_type == "wayland" && !is_non_layershell_de && !force_xcb;
+    let use_layer_shell = session_type == "wayland" && !is_non_layershell_de && !standard_window;
     configure_runtime();
     if use_layer_shell {
         if env::var_os("QT_WAYLAND_SHELL_INTEGRATION").is_none() {
@@ -1258,83 +726,75 @@ fn main() {
         }
     } else {
         env::remove_var("QT_WAYLAND_SHELL_INTEGRATION");
-        if env::var_os("DISPLAY").is_none() {
-            if let Ok(rd) = fs::read_dir("/tmp/.X11-unix") {
-                let mut xs: Vec<String> = rd
-                    .flatten()
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .filter(|s| s.starts_with('X') && s.len() > 1)
-                    .collect();
-                xs.sort();
-                if let Some(first) = xs.first() {
-                    env::set_var("DISPLAY", format!(":{}", &first[1..]));
-                }
-            }
-        }
         let cur_qpa = env::var("QT_QPA_PLATFORM").unwrap_or_default();
-        if cur_qpa != "offscreen" && env::var_os("DISPLAY").is_some() {
-            env::set_var("QT_QPA_PLATFORM", "xcb");
+        if cur_qpa != "offscreen" && env::var_os("DISPLAY").is_some() && (session_type!="wayland" || env::var_os("DYNAIS_FORCE_XCB").is_some() || is_non_layershell_de && env::var_os("DYNAIS_FORCE_XDG").is_none()) {
+            env::set_var("QT_QPA_PLATFORM", if session_type=="wayland" {"xcb;wayland"} else {"xcb"});
         }
     }
 
+    let Ok(listener) = ipc::bind(&socket_path()) else {
+        eprintln!("Cannot bind private DynaIS socket");
+        return;
+    };
+    if LISTENER.set(listener).is_err() {
+        return;
+    }
+    let Ok(wake) = boundary::shutdown_fd() else {
+        return;
+    };
     let engine = DynaisEngine::new();
-    engine.state.lock().unwrap().use_layer_shell = use_layer_shell;
+    engine.state.state_guard().use_layer_shell = use_layer_shell;
     let initial_json = engine.build_full_json();
 
-    let c_args: Vec<CString> = args
-        .iter()
-        .filter_map(|a| CString::new(a.as_str()).ok())
-        .collect();
-    let mut c_argv: Vec<*mut c_char> = c_args.iter().map(|s| s.as_ptr() as *mut c_char).collect();
-    let argc = c_argv.len() as c_int;
+    let Ok(mut qt_args) = boundary::QtArgs::new() else {
+        return;
+    };
     let ver_c = CString::new(APP_VERSION).unwrap();
 
-    let boxed_eng = Box::new(engine);
-    let ctx_ptr = Box::into_raw(boxed_eng) as *mut c_void;
-
+    let mut boxed = Box::new(engine);
+    let ctx_ptr = std::ptr::from_mut(&mut *boxed).cast::<c_void>();
     let code = unsafe {
         qt_run_daemon_app(
-            argc,
-            c_argv.as_mut_ptr(),
+            qt_args.argc,
+            qt_args.argv.as_mut_ptr(),
             ver_c.as_ptr(),
             ctx_ptr,
             initial_json.as_ptr() as *const c_char,
             initial_json.len(),
             use_layer_shell,
+            wake,
             on_qt_app_ready,
         )
     };
 
+    engine::work::finish();
+    drop(boxed);
+    let _ = fs::remove_file(socket_path());
+    let code = if boundary::failed() { 1 } else { code };
     if code == 42 && use_layer_shell {
         drop(instance_lock);
         if let Ok(exe) = env::current_exe() {
             use std::os::unix::process::CommandExt;
-            let _ = Command::new(exe)
-                .args(&args[1..])
-                .env("DYNAIS_FORCE_XCB", "1")
-                .env("QT_QPA_PLATFORM", "xcb")
-                .exec();
+            let mut cmd = Command::new(exe);
+            cmd.args(&args[1..]).env("DYNAIS_FORCE_XDG", "1");
+            if env::var_os("DISPLAY").is_some() {
+                cmd.env("DYNAIS_FORCE_XCB", "1")
+                    .env("QT_QPA_PLATFORM", "xcb");
+            } else {
+                cmd.env("QT_QPA_PLATFORM", "wayland");
+            }
+            let _ = cmd.exec();
         }
     } else if code == 43 || code == 44 {
         drop(instance_lock);
-        // Clean up child watchers (dbus-monitor, pactl) before replacing image under same PID
-        if let Ok(tasks) = fs::read_dir("/proc/self/task") {
-            for ent in tasks.flatten() {
-                if let Ok(children) = fs::read_to_string(ent.path().join("children")) {
-                    for tok in children.split_whitespace() {
-                        if let Ok(pid) = tok.parse::<libc::pid_t>() {
-                            if pid > 0 {
-                                unsafe {
-                                    libc::kill(pid, libc::SIGTERM);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(exe) = env::current_exe() {
+        let launch = dynais_core::config::bin_dir().join("dynais");
+        if let Some(mut exe) = restart_exe {
             use std::os::unix::process::CommandExt;
+            if exe.starts_with(dynais_core::config::bin_dir().join(".dynais-releases"))
+                || exe == launch
+            {
+                exe = launch;
+            }
             let mut cmd = Command::new(exe);
             cmd.args(&args[1..]);
             if code == 44 {
@@ -1344,10 +804,6 @@ fn main() {
         }
     }
 
-    let de = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_lowercase();
-    if !(de.contains("kde") || de.contains("plasma")) {
-        set_native_notif_popups_suppressed(&de, false);
-    }
     std::process::exit(code);
 }
 
@@ -1392,29 +848,122 @@ mod tests {
             serde_json::from_str(&full_json).expect("valid state json");
 
         let required_props = [
-            "accentColor", "airplaneOn", "animDuration", "batCharging", "bgColor", "bgOpacity",
-            "briPct", "btDevices", "btHideUnnamed", "btOn", "btScanning", "calDays",
-            "calMonthTitle", "calSelectedDateText", "calSelectedEvents", "calWeekdayHeaders",
-            "ccAppsSections", "ccAppsTileStyle", "ccAppsTiles", "ccControlsSections",
-            "ccControlsTileStyle", "ccControlsTiles", "ccShortcutSize", "ccSubMenu", "ccTabOrder",
-            "clock24h", "clockFontFamily", "clockFontUrl", "compactStatusText", "coverColor1",
-            "coverColor2", "cursorPeek", "darkTheme", "defaultCcTab", "dndOn", "expandedBackTasks",
-            "expandedShowClock", "fontSize", "fsCursorVisible", "fsCursorX", "fsCursorY",
-            "fullscreenHidden", "hasMedia", "hasSystemStats", "hotspotOn", "hoverExpand",
-            "idleHeight", "idleWidth", "isPlaying", "marginTop", "mediaCcClickMode", "mediaEffect",
-            "mode", "mutedNotifApps", "netTotalText", "nightLightOn", "notifActions", "notifBody",
-            "notifHistory", "notifIconUrl", "notifTitle", "playerIconUrl", "powerButtons",
-            "powerCompact", "primaryTaskKind", "reduceMotion", "scaleFactor", "searchQuery",
-            "searchResults", "searchWidth", "secondaryTasks", "shortcuts", "showBattery",
-            "showShortcutLabels", "sliderIcon", "sliderPct", "sliderText", "taskList", "taskSort",
-            "textColor", "todayDateStr", "tr", "trackArt", "trackArtist", "trackLenSec",
-            "trackLenText", "trackPosText", "trackProgressRatio", "trackTitle", "volMuted",
-            "volPct", "wifiNetworks", "wifiOn", "wifiPasswordSsid", "wifiScanning",
-            "wifiSsid", "wifiSignalPct", "btConnectedCount", "btConnectedName", "btBatteryPct",
-            "caffeineOn", "powerProfile", "showCcTileLabels", "ccBtnAnim", "ccBtnAnimSpeedMs",
-            "displayOutputs", "displayScanning", "displayConfirmSec",
-            "sudoPromptTitle", "sudoPromptSubtitle", "sudoPromptError", "sudoPromptBusy", "distroUpdateRunning", "osdStyle",
-            "hotspotSsid", "hotspotPassword", "hotspotError", "hotspotBusy", "dndRemainingMin", "caffeineRemainingMin",
+            "accentColor",
+            "airplaneOn",
+            "animDuration",
+            "batCharging",
+            "bgColor",
+            "bgOpacity",
+            "briPct",
+            "btDevices",
+            "btHideUnnamed",
+            "btOn",
+            "btScanning",
+            "calDays",
+            "calMonthTitle",
+            "calSelectedDateText",
+            "calSelectedEvents",
+            "calWeekdayHeaders",
+            "ccAppsSections",
+            "ccAppsTileStyle",
+            "ccAppsTiles",
+            "ccControlsSections",
+            "ccControlsTileStyle",
+            "ccControlsTiles",
+            "ccIconNavigation",
+            "ccShortcutSize",
+            "ccSubMenu",
+            "ccTabOrder",
+            "clock24h",
+            "clockFontFamily",
+            "clockFontUrl",
+            "compactStatusText",
+            "coverColor1",
+            "coverColor2",
+            "cursorPeek",
+            "darkTheme",
+            "defaultCcTab",
+            "dndOn",
+            "expandedBackTasks",
+            "expandedShowClock",
+            "fontSize",
+            "fsCursorVisible",
+            "fsCursorX",
+            "fsCursorY",
+            "fullscreenHidden",
+            "hasMedia",
+            "hasSystemStats",
+            "hotspotOn",
+            "hoverExpand",
+            "idleHeight",
+            "idleWidth",
+            "isPlaying",
+            "marginTop",
+            "mediaCcClickMode",
+            "mediaEffect",
+            "mode",
+            "mutedNotifApps",
+            "netTotalText",
+            "nightLightOn",
+            "notifActions",
+            "notifBody",
+            "notifHistory",
+            "notifIconUrl",
+            "notifTitle",
+            "playerIconUrl",
+            "powerButtons",
+            "powerCompact",
+            "primaryTaskKind",
+            "reduceMotion",
+            "scaleFactor",
+            "searchQuery",
+            "searchFocusAllowed",
+            "searchResults",
+            "searchWidth",
+            "secondaryTasks",
+            "shortcuts",
+            "showBattery",
+            "showShortcutLabels",
+            "sliderIcon",
+            "sliderPct",
+            "sliderText",
+            "taskList",
+            "taskSort",
+            "textColor",
+            "todayDateStr",
+            "tr",
+            "trackArt",
+            "trackArtist",
+            "trackLenSec",
+            "trackLenText",
+            "trackPosText",
+            "trackProgressRatio",
+            "trackTitle",
+            "volMuted",
+            "volPct",
+            "wifiNetworks",
+            "wifiOn",
+            "wifiPasswordSsid",
+            "wifiScanning",
+            "wifiSsid",
+            "wifiSignalPct",
+            "btConnectedCount",
+            "btConnectedName",
+            "btBatteryPct",
+            "caffeineOn",
+            "powerProfile",
+            "showCcTileLabels",
+            "ccBtnAnim",
+            "ccBtnAnimSpeedMs",
+            "displayOutputs",
+            "displayScanning",
+            "displayConfirmSec",
+            "osdStyle",
+            "hotspotSsid",
+            "hotspotError",
+            "hotspotBusy",
+            "dndRemainingMin",
+            "caffeineRemainingMin",
         ];
         for p in required_props {
             assert!(obj.contains_key(p), "Missing QML Bridge property in Rust engine: {}", p);
@@ -1428,7 +977,7 @@ mod tests {
         // 1. Type-to-search math & app matching
         eng.handle_slot("setSearchQuery", &[json!("25 * 4 + 10")]);
         {
-            let st = eng.state.lock().unwrap();
+            let st = eng.state.state_guard();
             assert_eq!(st.search_query, "25 * 4 + 10");
             assert_eq!(
                 st.search_results[0].get("name").and_then(|v| v.as_str()),
@@ -1436,19 +985,19 @@ mod tests {
             );
         }
         eng.handle_slot("clearSearch", &[]);
-        assert!(eng.state.lock().unwrap().search_query.is_empty());
+        assert!(eng.state.state_guard().search_query.is_empty());
 
         // 2. Transactional Control Center Edit Mode (modify -> cancel -> restored!)
-        let orig_tiles = eng.state.lock().unwrap().cc_layout.controls_tiles.clone();
+        let orig_tiles = eng.state.state_guard().cc_layout.controls_tiles.clone();
         eng.handle_slot("beginCcEdit", &[]);
         eng.handle_slot("moveCcTile", &[json!("controls"), json!(0), json!(1)]);
-        assert_ne!(eng.state.lock().unwrap().cc_layout.controls_tiles, orig_tiles);
+        assert_ne!(eng.state.state_guard().cc_layout.controls_tiles, orig_tiles);
         eng.handle_slot("cancelCcEdit", &[]);
-        assert_eq!(eng.state.lock().unwrap().cc_layout.controls_tiles, orig_tiles);
+        assert_eq!(eng.state.state_guard().cc_layout.controls_tiles, orig_tiles);
 
         // 3. Multi-task Dynamic Island cycling (2 media players + clock)
         {
-            let mut st = eng.state.lock().unwrap();
+            let mut st = eng.state.state_guard();
             st.has_media = true;
             st.mode = "media_expanded".into();
             st.all_players = vec![
@@ -1463,7 +1012,7 @@ mod tests {
                     len_sec: 180,
                     pos_sec: 42,
                     pos_fetched: true,
-                    has_de: true,
+                    owner: String::new(),
                 },
                 crate::engine::MprisPlayer {
                     service: "org.mpris.MediaPlayer2.firefox".into(),
@@ -1476,7 +1025,7 @@ mod tests {
                     len_sec: 300,
                     pos_sec: 10,
                     pos_fetched: true,
-                    has_de: true,
+                    owner: String::new(),
                 },
             ];
             st.primary_task_key = "org.mpris.MediaPlayer2.spotify".into();
@@ -1489,19 +1038,19 @@ mod tests {
         }
         eng.handle_slot("cycleTask", &[json!(-1)]);
         assert_eq!(
-            eng.state.lock().unwrap().primary_task_key,
+            eng.state.state_guard().primary_task_key,
             "org.mpris.MediaPlayer2.firefox"
         );
         eng.handle_slot("cycleTask", &[json!(-1)]);
-        assert_eq!(eng.state.lock().unwrap().primary_task_key, "clock");
-        assert!(eng.state.lock().unwrap().expanded_show_clock);
+        assert_eq!(eng.state.state_guard().primary_task_key, "clock");
+        assert!(eng.state.state_guard().expanded_show_clock);
 
         // 4. Native Rust /proc Task Manager two-pass CPU% sampling
         let mut sampler = crate::proc_monitor::TaskManagerSampler::default();
-        let (rows1, _) = sampler.sample("cpu");
+        let (rows1, _) = sampler.sample("cpu", "en");
         assert!(!rows1.is_empty(), "Task Manager must find current user processes");
         std::thread::sleep(Duration::from_millis(60));
-        let (rows2, _) = sampler.sample("mem");
+        let (rows2, _) = sampler.sample("mem", "en");
         assert!(!rows2.is_empty());
 
         // 5. Verify display backend collects resolutions & refresh rates cleanly

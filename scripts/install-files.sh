@@ -36,8 +36,36 @@ for b in dynais dynais-settings dynais-ctl; do
     mv -f "${BIN_DIR}/${b}.new" "${BIN_DIR}/${b}"
 done
 
-install -m 644 "${ROOT_DIR}/packaging/dynais-settings.desktop" "${APP_DIR}/dynais-settings.desktop"
-install -m 644 "${ROOT_DIR}/packaging/dev.dynais.Overlay.desktop" "${APP_DIR}/dev.dynais.Overlay.desktop"
+# Desktop launchers inherit the session PATH, which may omit ~/.local/bin.
+# Escape Exec as one argument, then escape backslashes for the key file.
+install_launcher() {
+    local desktop="$1" exe="$BIN_DIR/$2" quoted literal line tmp
+    [[ "$exe" != *$'\n'* && "$exe" != *$'\r'* ]] || return 1
+    literal=${exe//\\/\\\\}
+    quoted=${exe//\\/\\\\}
+    quoted=${quoted//\"/\\\"}
+    quoted=${quoted//\$/\\\$}
+    quoted=${quoted//\`/\\\`}
+    quoted=${quoted//%/%%}
+    quoted=${quoted//\\/\\\\}
+    tmp=$(mktemp "$APP_DIR/.dynais.XXXXXXXX")
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            # GLib checks the executable before expanding %% field codes.
+            Exec=*) if [[ "$exe" == *%* ]]; then
+                        printf 'Exec="%s" "%s"\n' "$(type -P env)" "$quoted"
+                    else
+                        printf 'Exec="%s"\n' "$quoted"
+                    fi ;;
+            TryExec=*) printf 'TryExec=%s\n' "$literal" ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done < "$ROOT_DIR/packaging/$desktop" > "$tmp"
+    chmod 644 "$tmp"
+    mv -f "$tmp" "$APP_DIR/$desktop"
+}
+install_launcher dynais-settings.desktop dynais-settings
+install_launcher dev.dynais.Overlay.desktop dynais
 if [[ -f "${ROOT_DIR}/packaging/dynais-settings.png" ]]; then
     install -m 644 "${ROOT_DIR}/packaging/dynais-settings.png" "${ICON_DIR}/dynais-settings.png"
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
@@ -50,10 +78,10 @@ if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
 fi
 
-if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     echo "[DynaIS] Enabling and restarting systemd user service..."
     systemctl --user daemon-reload
-    systemctl --user enable --now dynais.service
+    systemctl --user enable dynais.service
     systemctl --user restart dynais.service
 else
     echo "[DynaIS] OpenRC / runit / dinit / non-systemd session detected."

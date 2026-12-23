@@ -3,6 +3,11 @@ use std::collections::BTreeMap;
 
 mod extra_packs;
 mod progress;
+mod actions;
+
+pub fn is_rtl(lang:&str)->bool {
+    matches!(lang.split(['_', '-']).next(), Some("ar" | "fa" | "he" | "ur"))
+}
 
 pub const LANGUAGES: &[(&str, &str)] = &[
     ("tr", "Türkçe"),
@@ -416,6 +421,7 @@ pub const BASE_EN: &[(&str, &str)] = &[
     ("display_revert", "Revert"),
     ("tgl_browser_fs_show", "Show Dynamic Island during fullscreen browser video"),
     ("sudo_prompt_title", "System Update"),
+    ("tgl_island_sudo_prompt", "Ask sudo password inside Dynamic Island for system updates"),
     ("sudo_password_placeholder", "Enter sudo password..."),
     ("sudo_wrong_password", "Incorrect password, try again"),
     ("sudo_not_found", "sudo not found"),
@@ -426,6 +432,10 @@ pub const BASE_EN: &[(&str, &str)] = &[
     ("distro_upd_running", "A system update is already running."),
     ("distro_upd_done_title", "System Updated"),
     ("distro_upd_done_body", "Packages updated."),
+    ("cc_navigation", "Control center navigation"),
+    ("cc_compact", "Default (compact)"),
+    ("cc_icons", "Icon buttons"),
+    ("update_restart", "Restart to finish applying updates."),
     ("distro_upd_fail_title", "Update Failed"),
     ("lbl_osd_style", "Volume & Brightness Bar Style"),
     ("osd_style_classic", "Classic"),
@@ -842,6 +852,7 @@ pub const BASE_TR: &[(&str, &str)] = &[
     ("upd_status_error", "Güncelleme denetimi başarısız:"),
     ("upd_install_error", "Güncelleme kurulamadı:"),
     ("sudo_prompt_title", "Sistem Güncellemesi"),
+    ("tgl_island_sudo_prompt", "Sistem güncellemelerinde sudo şifresini Dinamik Ada içinde sor"),
     ("sudo_password_placeholder", "Sudo şifrenizi girin..."),
     ("sudo_wrong_password", "Hatalı şifre, tekrar deneyin"),
     ("sudo_not_found", "sudo bulunamadı"),
@@ -852,6 +863,10 @@ pub const BASE_TR: &[(&str, &str)] = &[
     ("distro_upd_running", "Sistem güncellemesi zaten sürüyor."),
     ("distro_upd_done_title", "Sistem Güncellendi"),
     ("distro_upd_done_body", "Paketler güncellendi."),
+    ("cc_navigation", "Kontrol merkezi geçişleri"),
+    ("cc_compact", "Varsayılan (kompakt)"),
+    ("cc_icons", "Simgeli butonlar"),
+    ("update_restart", "Güncellemeleri uygulamak için yeniden başlatın."),
     ("distro_upd_fail_title", "Güncelleme Başarısız"),
     ("lbl_osd_style", "Ses ve Parlaklık Bar Şekli"),
     ("osd_style_classic", "Klasik"),
@@ -995,7 +1010,13 @@ pub fn shared_translations(code: &str) -> std::sync::Arc<BTreeMap<String, String
     use std::sync::{Arc, Mutex, OnceLock};
     type Dictionary = Arc<BTreeMap<String, String>>;
     static CURRENT: OnceLock<Mutex<Option<(String, Dictionary)>>> = OnceLock::new();
-    let mut current = CURRENT.get_or_init(Mutex::default).lock().unwrap();
+    let mut current = CURRENT
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|mut e| {
+            **e.get_mut() = Default::default();
+            e.into_inner()
+        });
     if let Some((language, dictionary)) = current.as_ref() {
         if language == code { return Arc::clone(dictionary); }
     }
@@ -1011,18 +1032,10 @@ pub fn get_translations(lang_code: &str) -> BTreeMap<String, String> {
     };
     let mut out = BTreeMap::new();
     progress::insert_translations(&mut out, code);
-    if code == "tr" {
-        for &(k, v) in BASE_TR {
-            out.insert(k.to_string(), v.to_string());
-        }
-        return out;
-    }
-    for &(k, v) in BASE_EN {
+    for &(k,v) in if code=="tr" { BASE_TR } else { BASE_EN } {
         out.insert(k.to_string(), v.to_string());
     }
-    if code == "en" {
-        return out;
-    }
+    actions::insert(&mut out,code);
     if let Some(&(_, pack)) = LANG_PACKS.iter().find(|&&(c, _)| c == code) {
         for (&k, &v) in PACK_KEYS.iter().zip(pack.iter()) {
             out.insert(k.to_string(), v.to_string());
@@ -1046,7 +1059,15 @@ mod tests {
         let tr_keys: HashSet<&str> = BASE_TR.iter().map(|&(k, _)| k).collect();
         assert_eq!(en_keys, tr_keys, "BASE_EN and BASE_TR key sets must match");
 
+        let reference=get_translations("en");
         for &(code, _) in LANGUAGES {
+            let values=get_translations(code);
+            assert!(values.keys().eq(reference.keys()),"keys differ for {code}");
+            for (k,v) in &values {
+                assert!(!v.trim().is_empty(),"{code}: empty {k}");
+                assert_eq!(v.matches("{app}").count(),reference[k].matches("{app}").count(),"{code}: {k}");
+            }
+            assert_eq!(is_rtl(code),["ar","fa","he","ur"].contains(&code));
             if code == "tr" || code == "en" {
                 continue;
             }

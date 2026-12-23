@@ -22,28 +22,43 @@ pub struct CalendarEvent {
     pub reminded: bool,
 }
 
+mod names;
+
+pub fn parse_date(date: &str) -> Option<(i32, u32, u32)> {
+    let mut parts = date.trim().split('-');
+    let y = parts.next()?.parse().ok()?;
+    let m = parts.next()?.parse().ok()?;
+    let d = parts.next()?.parse().ok()?;
+    (parts.next().is_none()
+        && (1..=9999).contains(&y)
+        && (1..=12).contains(&m)
+        && (1..=days_in_month(y, m)).contains(&d))
+    .then_some((y, m, d))
+}
+
 pub fn event_timestamp_local(date: &str, time: &str) -> Option<i64> {
-    let mut dp = date.trim().split('-');
-    let y: i32 = dp.next()?.parse().ok()?;
-    let m: i32 = dp.next()?.parse().ok()?;
-    let d: i32 = dp.next()?.parse().ok()?;
+    let (y, m, d) = parse_date(date)?;
     let mut tp = time.trim().split(':');
     let hh: i32 = tp.next()?.parse().ok()?;
     let mm: i32 = tp.next()?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(0..=23).contains(&hh) || !(0..=59).contains(&mm) {
+    if tp.next().is_some() || !(0..=23).contains(&hh) || !(0..=59).contains(&mm) {
         return None;
     }
     unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
         tm.tm_year = y - 1900;
-        tm.tm_mon = m - 1;
-        tm.tm_mday = d;
+        tm.tm_mon = m as i32 - 1;
+        tm.tm_mday = d as i32;
         tm.tm_hour = hh;
         tm.tm_min = mm;
         tm.tm_sec = 0;
         tm.tm_isdst = -1;
         let ts = libc::mktime(&mut tm);
-        if ts == -1 { None } else { Some(ts as i64) }
+        if ts == -1 {
+            None
+        } else {
+            Some(ts as i64)
+        }
     }
 }
 
@@ -95,7 +110,13 @@ pub fn days_in_month(year: i32, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => if is_leap_year(year) { 29 } else { 28 },
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
         _ => 30,
     }
 }
@@ -113,85 +134,45 @@ pub fn weekday_mon0(year: i32, month: u32, day: u32) -> u32 {
 }
 
 pub fn month_names(lang: &str) -> [&'static str; 12] {
-    if lang.eq_ignore_ascii_case("tr") {
-        [
-            "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül",
-            "Ekim", "Kasım", "Aralık",
-        ]
-    } else {
-        [
-            "January",
-            "February",
-            "March",
-            "April",
-            "May",
-            "June",
-            "July",
-            "August",
-            "September",
-            "October",
-            "November",
-            "December",
-        ]
-    }
+    names::get(lang).months
 }
-
 pub fn weekday_headers(lang: &str) -> Vec<&'static str> {
-    if lang.eq_ignore_ascii_case("tr") {
-        vec!["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"]
-    } else {
-        vec!["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-    }
+    names::get(lang).short.to_vec()
 }
 
 pub fn build_today_date_str(lang: &str) -> String {
-    let (_y, m, d, _, _, _, wday) = local_now_parts();
-    let m_name = month_names(lang)[(m.saturating_sub(1) as usize).min(11)];
-    if lang.eq_ignore_ascii_case("tr") {
-        let wdays = [
-            "Pazartesi",
-            "Salı",
-            "Çarşamba",
-            "Perşembe",
-            "Cuma",
-            "Cumartesi",
-            "Pazar",
-        ];
-        format!("{} {} {}", d, m_name, wdays[(wday as usize).min(6)])
-    } else {
-        let wdays_en = [
-            "Monday",
-            "Tuesday",
-            "Wednesday",
-            "Thursday",
-            "Friday",
-            "Saturday",
-            "Sunday",
-        ];
-        format!("{}, {} {}", wdays_en[(wday as usize).min(6)], m_name, d)
+    let (_, m, d, _, _, _, wday) = local_now_parts();
+    let names = names::get(lang);
+    let day = names.days[wday as usize];
+    let month = names.months[m as usize - 1];
+    match lang {
+        "en" => format!("{day}, {month} {d}"),
+        "zh_CN" | "zh_TW" | "ja" => format!("{month}{d}日 {day}"),
+        "ko" => format!("{month} {d}일 {day}"),
+        "ar" | "fa" | "ur" => format!("{day}، {d} {month}"),
+        _ => format!("{d} {month} {day}"),
     }
 }
 
 pub fn build_cal_month_title(year: i32, month: u32, lang: &str) -> String {
-    let names = month_names(lang);
-    let m_name = names[(month.saturating_sub(1) as usize).min(11)];
-    format!("{} {}", m_name, year)
+    let title = month_names(lang)[month.clamp(1, 12) as usize - 1];
+    match lang {
+        "zh_CN" | "zh_TW" | "ja" => format!("{year}年{title}"),
+        "ko" => format!("{year}년 {title}"),
+        _ => format!("{title} {year}"),
+    }
 }
 
-pub fn build_cal_selected_date_text(selected_date: &str, lang: &str) -> String {
-    let parts: Vec<&str> = selected_date.split('-').collect();
-    if parts.len() == 3 {
-        if let (Ok(_y), Ok(m), Ok(d)) = (
-            parts[0].parse::<i32>(),
-            parts[1].parse::<usize>(),
-            parts[2].parse::<u32>(),
-        ) {
-            let names = month_names(lang);
-            let m_name = names[m.saturating_sub(1).min(11)];
-            return format!("{} {} {}", d, m_name, parts[0]);
-        }
+pub fn build_cal_selected_date_text(date: &str, lang: &str) -> String {
+    let Some((y, m, d)) = parse_date(date) else {
+        return String::new();
+    };
+    let label = build_cal_month_title(y, m, lang);
+    match lang {
+        "zh_CN" | "zh_TW" | "ja" => format!("{label}{d}日"),
+        "ko" => format!("{label} {d}일"),
+        _ => format!("{d} {label}"),
     }
-    selected_date.to_string()
 }
 
 pub fn build_cal_days(
@@ -245,11 +226,7 @@ pub fn build_cal_days(
 }
 
 pub fn format_cal_time_input(raw: &str) -> String {
-    let digits: Vec<u8> = raw
-        .trim()
-        .bytes()
-        .filter(|b| b.is_ascii_digit())
-        .collect();
+    let digits: Vec<u8> = raw.trim().bytes().filter(|b| b.is_ascii_digit()).collect();
     match digits.len() {
         0 => String::new(),
         1 | 2 => {
@@ -288,14 +265,16 @@ pub fn load_cal_events() -> Vec<CalendarEvent> {
     let Ok(txt) = fs::read_to_string(cal_events_path()) else {
         return Vec::new();
     };
-    serde_json::from_str(&txt).unwrap_or_default()
+    let mut events = serde_json::from_str::<Vec<CalendarEvent>>(&txt).unwrap_or_default();
+    events.retain(|event| parse_date(&event.date).is_some());
+    events
 }
 
 pub fn save_cal_events(events: &[CalendarEvent]) {
     let dir = config_dir();
     let _ = fs::create_dir_all(&dir);
     if let Ok(txt) = serde_json::to_string_pretty(events) {
-        let _ = fs::write(cal_events_path(), txt);
+        let _ = crate::config::replace_config_file(&cal_events_path(), txt.as_bytes());
     }
 }
 
@@ -332,4 +311,38 @@ mod tests {
         off_ev.remind_before_min = -1;
         assert!(!is_reminder_due(&off_ev, ev_ts));
     }
+}
+
+#[test]
+fn gregorian_dates_and_locales() {
+    for date in [
+        "2026-02-31",
+        "2026-02-29",
+        "1900-02-29",
+        "2000-04-31",
+        "2026-00-12",
+        "2026-12-01-11",
+        "0-01-01",
+    ] {
+        assert_eq!(event_timestamp_local(date, "12:00"), None);
+        assert!(build_cal_selected_date_text(date, "de").is_empty());
+    }
+    assert!(event_timestamp_local("2000-02-29", "12:00").is_some());
+    assert!(event_timestamp_local("2024-02-29", "24:00").is_none());
+    for &(lang, _) in crate::i18n::LANGUAGES {
+        let n = names::get(lang);
+        assert!(n
+            .months
+            .iter()
+            .chain(&n.days)
+            .chain(&n.short)
+            .all(|x| !x.is_empty()));
+        if lang != "en" {
+            assert_ne!(n.days, names::get("en").days, "{lang}");
+        }
+    }
+    assert_eq!(
+        build_cal_selected_date_text("2026-12-23", "ja"),
+        "2026年12月23日"
+    );
 }

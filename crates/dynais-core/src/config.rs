@@ -5,8 +5,8 @@ use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use crate::calendar::local_now_parts;
 use crate::desktop::which_bin;
@@ -31,11 +31,19 @@ pub fn progress_edge_effect(value: &str) -> &str {
 }
 
 pub fn progress_color_mode(value: &str) -> &str {
-    if value == "custom" { "custom" } else { "theme" }
+    if value == "custom" {
+        "custom"
+    } else {
+        "theme"
+    }
 }
 
 pub fn progress_custom_color(value: &str) -> &str {
-    if is_valid_hex_color(value) { value.trim() } else { "#89b4fa" }
+    if is_valid_hex_color(value) {
+        value.trim()
+    } else {
+        "#89b4fa"
+    }
 }
 
 pub fn normalize_media_effect(value: &str) -> Option<&str> {
@@ -66,7 +74,8 @@ pub fn config_dir() -> PathBuf {
             }
         }
         home_dir().join(".config").join("dynais")
-    }).clone()
+    })
+    .clone()
 }
 
 pub fn share_dir() -> PathBuf {
@@ -89,7 +98,8 @@ pub fn cache_dir() -> PathBuf {
             }
         }
         home_dir().join(".cache").join("dynais")
-    }).clone()
+    })
+    .clone()
 }
 
 pub fn bin_dir() -> PathBuf {
@@ -98,21 +108,14 @@ pub fn bin_dir() -> PathBuf {
 
 pub fn runtime_dir() -> PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR") {
-            let p = PathBuf::from(xdg);
-            if !p.as_os_str().is_empty() {
-                return p;
-            }
-        }
-        let uid = unsafe { libc::getuid() };
-        PathBuf::from(format!("/run/user/{}", uid))
-    }).clone()
+    PATH.get_or_init(|| crate::ipc::runtime().unwrap_or_else(|_| PathBuf::from("/dev/null/dynais")))
+        .clone()
 }
 
 pub fn socket_path() -> PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| runtime_dir().join("dynais.sock")).clone()
+    PATH.get_or_init(|| runtime_dir().join("dynais.sock"))
+        .clone()
 }
 
 pub fn config_toml_path() -> PathBuf {
@@ -143,6 +146,7 @@ pub struct DynaisConfig {
     pub show_shortcut_labels: bool,
     pub show_cc_tile_labels: bool,
     pub cc_close_on_outside_click: bool,
+    pub cc_icon_navigation: bool,
     pub cc_btn_anim: String,
     pub cc_btn_anim_speed_ms: i32,
     pub bt_hide_unnamed: bool,
@@ -155,6 +159,7 @@ pub struct DynaisConfig {
     pub show_osd: bool,
     pub osd_style: String,
     pub notif_click_activate: bool,
+    pub island_sudo_prompt: bool,
     pub hide_in_fullscreen: bool,
     pub show_in_browser_fullscreen: bool,
     pub show_cpu: bool,
@@ -212,6 +217,7 @@ impl Default for DynaisConfig {
             show_shortcut_labels: true,
             show_cc_tile_labels: true,
             cc_close_on_outside_click: true,
+            cc_icon_navigation: false,
             cc_btn_anim: "bounce".to_string(),
             cc_btn_anim_speed_ms: 240,
             bt_hide_unnamed: false,
@@ -224,6 +230,7 @@ impl Default for DynaisConfig {
             show_osd: true,
             osd_style: "classic".to_string(),
             notif_click_activate: true,
+            island_sudo_prompt: false,
             hide_in_fullscreen: true,
             show_in_browser_fullscreen: false,
             show_cpu: true,
@@ -271,144 +278,94 @@ impl Default for DynaisConfig {
 }
 
 pub fn load_config() -> DynaisConfig {
-    let mut cfg = DynaisConfig::default();
-    let path = config_toml_path();
-    let Ok(text) = fs::read_to_string(&path) else {
-        return cfg;
+    if config_dir().join(".restore.pending").exists() {
+        let _ = finish_restore();
+    }
+
+    read_config_revision(None).unwrap_or_default()
+}
+
+fn revision(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+// Compare and parse the very same bytes, even across a concurrent atomic rename.
+pub fn read_config_revision(expected: Option<&str>) -> Option<DynaisConfig> {
+    let text = fs::read_to_string(config_toml_path()).ok()?;
+    if expected.is_some_and(|id| id != revision(&text)) {
+        return None;
+    }
+    Some(parse_config(&text))
+}
+
+// Flat TOML subset written by save_config_revision. A # inside a quoted
+// value (especially a colour) is data, not a comment.
+fn config_value(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    let Some(quote @ ('\'' | '"')) = s.chars().next() else {
+        return Some(s.split('#').next()?.trim_end());
     };
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    let mut escaped = false;
+    for (i, ch) in s.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
             continue;
         }
-        let Some((k_raw, v_raw)) = line.split_once('=') else {
+        if ch == '\\' && quote == '"' {
+            escaped = true;
             continue;
-        };
-        let k = k_raw.trim();
-        let v = v_raw.trim().trim_matches('"').trim_matches('\'');
-        match k {
-            "margin_top" => if let Ok(n) = v.parse() { cfg.margin_top = n; },
-            "idle_width" => if let Ok(n) = v.parse() { cfg.idle_width = n; },
-            "idle_height" => if let Ok(n) = v.parse() { cfg.idle_height = n; },
-            "search_width" => if let Ok(n) = v.parse() { cfg.search_width = n; },
-            "scale_pct" => if let Ok(n) = v.parse() { cfg.scale_pct = n; },
-            "anim_duration_ms" => if let Ok(n) = v.parse() { cfg.anim_duration_ms = n; },
-            "dnd_glow_thickness" => if let Ok(n) = v.parse::<i32>() { cfg.dnd_glow_thickness = n.clamp(1, 10); },
-            "dnd_glow_speed_ms" => if let Ok(n) = v.parse::<i32>() { cfg.dnd_glow_speed_ms = n.clamp(500, 6000); },
-            "media_collapse_ms" => if let Ok(n) = v.parse() { cfg.media_collapse_ms = n; },
-            "slider_timeout_ms" => if let Ok(n) = v.parse() { cfg.slider_timeout_ms = n; },
-            "notification_timeout_ms" => if let Ok(n) = v.parse() { cfg.notification_timeout_ms = n; },
-            "visualizer_bars" => if let Ok(n) = v.parse() { cfg.visualizer_bars = n; },
-            "font_size" => if let Ok(n) = v.parse() { cfg.font_size = n; },
-            "clock_24h" => cfg.clock_24h = v.eq_ignore_ascii_case("true"),
-            "show_shortcut_labels" => cfg.show_shortcut_labels = v.eq_ignore_ascii_case("true"),
-            "show_cc_tile_labels" => cfg.show_cc_tile_labels = v.eq_ignore_ascii_case("true"),
-            "cc_close_on_outside_click" => cfg.cc_close_on_outside_click = v.eq_ignore_ascii_case("true"),
-            "cc_btn_anim" => {
-                let raw = sanitize_toml_str(v, 20);
-                if matches!(raw.as_str(), "bounce" | "pulse" | "flip" | "glow" | "shake" | "press" | "none") {
-                    cfg.cc_btn_anim = raw;
-                }
-            }
-            "cc_btn_anim_speed_ms" => if let Ok(n) = v.parse::<i32>() { cfg.cc_btn_anim_speed_ms = n.clamp(80, 800); },
-            "bt_hide_unnamed" => cfg.bt_hide_unnamed = v.eq_ignore_ascii_case("true"),
-            "power_lock" => cfg.power_lock = v.eq_ignore_ascii_case("true"),
-            "power_suspend" => cfg.power_suspend = v.eq_ignore_ascii_case("true"),
-            "power_logout" => cfg.power_logout = v.eq_ignore_ascii_case("true"),
-            "power_reboot" => cfg.power_reboot = v.eq_ignore_ascii_case("true"),
-            "power_poweroff" => cfg.power_poweroff = v.eq_ignore_ascii_case("true"),
-            "power_compact" => cfg.power_compact = v.eq_ignore_ascii_case("true"),
-            "show_osd" => cfg.show_osd = v.eq_ignore_ascii_case("true"),
-            "osd_style" => {
-                let raw = v.trim_matches('"').to_lowercase();
-                cfg.osd_style = if raw == "fill" { "fill".into() } else { "classic".into() };
-            }
-            "notif_click_activate" => cfg.notif_click_activate = v.eq_ignore_ascii_case("true"),
-            "hide_in_fullscreen" => cfg.hide_in_fullscreen = v.eq_ignore_ascii_case("true"),
-            "show_in_browser_fullscreen" => cfg.show_in_browser_fullscreen = v.eq_ignore_ascii_case("true"),
-            "show_cpu" => cfg.show_cpu = v.eq_ignore_ascii_case("true"),
-            "show_ram" => cfg.show_ram = v.eq_ignore_ascii_case("true"),
-            "show_battery" => cfg.show_battery = v.eq_ignore_ascii_case("true"),
-            "hover_expand" => cfg.hover_expand = v.eq_ignore_ascii_case("true"),
-            "expand_on_track_change" => cfg.expand_on_track_change = v.eq_ignore_ascii_case("true"),
-            "desktop_type_search" => cfg.desktop_type_search = v.eq_ignore_ascii_case("true"),
-            "suppress_de_search" => cfg.suppress_de_search = v.eq_ignore_ascii_case("true"),
-            "hotkey_search" => cfg.hotkey_search = sanitize_toml_str(v, 48),
-            "hotkey_controls" => cfg.hotkey_controls = sanitize_toml_str(v, 48),
-            "hotkey_calendar" => cfg.hotkey_calendar = sanitize_toml_str(v, 48),
-            "hotkey_tasks" => cfg.hotkey_tasks = sanitize_toml_str(v, 48),
-            "hotkey_apps" => cfg.hotkey_apps = sanitize_toml_str(v, 48),
-            "hotkey_notifications" => cfg.hotkey_notifications = sanitize_toml_str(v, 48),
-            "reduce_motion" => cfg.reduce_motion = v.eq_ignore_ascii_case("true"),
-            "idle_mode" => cfg.idle_mode = sanitize_toml_str(v, 16),
-            "monitor_follow" => cfg.monitor_follow = sanitize_toml_str(v, 24),
-            "bg_color" => cfg.bg_color = sanitize_toml_str(v, 16),
-            "accent_color" => cfg.accent_color = sanitize_toml_str(v, 16),
-            "text_color" => cfg.text_color = sanitize_toml_str(v, 16),
-            "progress_effect" => cfg.progress_effect = progress_effect(v).to_owned(),
-            "progress_edge_effect" => cfg.progress_edge_effect = progress_edge_effect(v).to_owned(),
-            "progress_color_mode" => cfg.progress_color_mode = progress_color_mode(v).to_owned(),
-            "progress_custom_color" => cfg.progress_custom_color = progress_custom_color(v).to_owned(),
-            "media_effect" => {
-                if let Some(effect) = normalize_media_effect(v) {
-                    cfg.media_effect = effect.to_string();
-                }
-            }
-            "dnd_glow_effect" => {
-                let raw = sanitize_toml_str(v, 24);
-                cfg.dnd_glow_effect = match raw.as_str() {
-                    "pulse" => "breathe_edge".to_string(),
-                    "sides" | "wave" => "wave_inner".to_string(),
-                    "shimmer" => "shimmer_edge".to_string(),
-                    "breathe_inner" | "breathe_edge" | "orbit" | "wave_inner"
-                    | "shimmer_inner" | "shimmer_edge" | "none" => raw,
-                    _ => "breathe_inner".to_string(),
-                };
-            }
-            "media_cc_click_mode" => cfg.media_cc_click_mode = sanitize_toml_str(v, 16),
-            "default_cc_tab" => cfg.default_cc_tab = sanitize_toml_str(v, 24),
-            "clock_font" => cfg.clock_font = sanitize_toml_str(v, 40),
-            "language" => cfg.language = sanitize_toml_str(v, 12),
-            "github_repo" => cfg.github_repo = sanitize_toml_str(v, 128),
-            "auto_update" => cfg.auto_update = v.eq_ignore_ascii_case("true"),
-            "update_check_interval_hours" => {
-                if let Ok(n) = v.parse::<i32>() {
-                    cfg.update_check_interval_hours = n.clamp(1, 720);
-                }
-            }
-            "bg_opacity" => if let Ok(f) = v.parse::<f64>() { cfg.bg_opacity = f.clamp(0.20, 1.0); },
-            _ => {}
+        }
+        if ch == quote {
+            let suffix = s[i + 1..].trim_start();
+            return (suffix.is_empty() || suffix.starts_with('#')).then_some(&s[1..i]);
         }
     }
-    cfg
+    None
+}
+
+fn parse_config(text: &str) -> DynaisConfig {
+    let mut map = serde_json::Map::new();
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+    {
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        if let Some(v) = config_value(raw) {
+            map.insert(key.trim().to_string(), Value::String(v.to_owned()));
+        }
+    }
+    validate_and_sanitize_config(&Value::Object(map))
 }
 
 // Only the final rename matches the config watcher's exact basename filter.
-fn replace_config_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn replace_config_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if crate::boundary::failed() {
+        return Err(std::io::Error::other("Refusing to persist invalid state"));
+    }
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let (temp, mut file) = loop {
-        let name = format!(".dynais-write-{}-{}", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed));
-        let temp = target.with_file_name(name);
-        match fs::OpenOptions::new().create_new(true).write(true).open(&temp) {
-            Ok(file) => break (temp, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    };
-    let result = file.write_all(bytes).and_then(|_| fs::rename(&temp, target));
-    if result.is_err() { let _ = fs::remove_file(temp); }
-    result
+    let dir = target
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // Exclusive create_new in the destination directory. Persist only after fsync.
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(target).map_err(|e| e.error)?;
+    fs::File::open(dir)?.sync_all()
 }
 
 pub fn save_config(cfg: &DynaisConfig) -> std::io::Result<()> {
+    save_config_revision(cfg).map(drop)
+}
+
+pub fn save_config_revision(cfg: &DynaisConfig) -> std::io::Result<String> {
     let dir = config_dir();
     fs::create_dir_all(&dir)?;
-    let style_css = dir.join("style.css");
-    if style_css.exists() {
-        let _ = fs::remove_file(style_css);
-    }
     let content = format!(
         "# DynaIS Dynamic Island Configuration\n\
 margin_top = {}\n\
@@ -421,6 +378,7 @@ clock_24h = {}\n\
 show_shortcut_labels = {}\n\
 show_cc_tile_labels = {}\n\
 cc_close_on_outside_click = {}\n\
+cc_icon_navigation = {}\n\
 cc_btn_anim = \"{}\"\n\
 cc_btn_anim_speed_ms = {}\n\
 bt_hide_unnamed = {}\n\
@@ -433,6 +391,7 @@ power_compact = {}\n\
 show_osd = {}\n\
 osd_style = \"{}\"\n\
 notif_click_activate = {}\n\
+island_sudo_prompt = {}\n\
 hide_in_fullscreen = {}\n\
 show_in_browser_fullscreen = {}\n\
 show_cpu = {}\n\
@@ -485,6 +444,7 @@ update_check_interval_hours = {}\n",
         cfg.show_shortcut_labels,
         cfg.show_cc_tile_labels,
         cfg.cc_close_on_outside_click,
+        cfg.cc_icon_navigation,
         sanitize_toml_str(&cfg.cc_btn_anim, 20),
         cfg.cc_btn_anim_speed_ms,
         cfg.bt_hide_unnamed,
@@ -495,8 +455,13 @@ update_check_interval_hours = {}\n",
         cfg.power_poweroff,
         cfg.power_compact,
         cfg.show_osd,
-        if cfg.osd_style == "fill" { "fill" } else { "classic" },
+        if cfg.osd_style == "fill" {
+            "fill"
+        } else {
+            "classic"
+        },
         cfg.notif_click_activate,
+        cfg.island_sudo_prompt,
         cfg.hide_in_fullscreen,
         cfg.show_in_browser_fullscreen,
         cfg.show_cpu,
@@ -541,7 +506,8 @@ update_check_interval_hours = {}\n",
         cfg.update_check_interval_hours.clamp(1, 720),
     );
     let target = config_toml_path();
-    replace_config_file(&target, content.as_bytes())
+    replace_config_file(&target, content.as_bytes())?;
+    Ok(revision(&content))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -631,7 +597,9 @@ pub fn load_shortcuts_raw() -> Vec<Shortcut> {
         if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&txt) {
             let mut out = Vec::new();
             for item in arr {
-                let Some(obj) = item.as_object() else { continue };
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
                 let cmd = obj
                     .get("cmd")
                     .and_then(|v| v.as_str())
@@ -652,11 +620,14 @@ pub fn load_shortcuts_raw() -> Vec<Shortcut> {
                     .unwrap_or("application-x-executable")
                     .to_string();
                 let hidden = obj.get("hidden").and_then(Value::as_bool).unwrap_or(false);
-                out.push(Shortcut { name, icon, cmd, hidden });
+                out.push(Shortcut {
+                    name,
+                    icon,
+                    cmd,
+                    hidden,
+                });
             }
-            if !out.is_empty() {
-                return out;
-            }
+            return out;
         }
     }
     let defs = default_shortcuts();
@@ -706,7 +677,7 @@ pub fn save_custom_themes(themes: &[CustomTheme]) -> std::io::Result<()> {
     let dir = config_dir();
     fs::create_dir_all(&dir)?;
     let txt = serde_json::to_string_pretty(themes).unwrap_or_else(|_| "[]".to_string());
-    fs::write(custom_themes_json_path(), txt)
+    replace_config_file(&custom_themes_json_path(), txt.as_bytes())
 }
 
 // --- Control Center Layout Persistence ---
@@ -744,11 +715,7 @@ impl Default for CcLayout {
                 "dnd".into(),
                 "powerprofile".into(),
             ],
-            apps_tiles: vec![
-                "hotspot".into(),
-                "caffeine".into(),
-                "airplane".into(),
-            ],
+            apps_tiles: vec!["hotspot".into(), "caffeine".into(), "airplane".into()],
             controls_tile_style: "normal".into(),
             apps_tile_style: "normal".into(),
             controls_sections: vec![
@@ -766,6 +733,14 @@ impl Default for CcLayout {
 }
 
 pub fn load_cc_layout() -> CcLayout {
+    fs::read_to_string(config_dir().join("cc_layout.json"))
+        .ok()
+        .and_then(|txt| serde_json::from_str(&txt).ok())
+        .map(|raw| normalize_layout(&raw))
+        .unwrap_or_default()
+}
+
+fn normalize_layout(raw: &Value) -> CcLayout {
     let mut base = CcLayout::default();
     let all_tabs = ["calendar", "tasks", "controls", "apps", "notifications"];
     let all_tiles = [
@@ -786,13 +761,6 @@ pub fn load_cc_layout() -> CcLayout {
     let ctrl_secs = ["tiles", "volume", "brightness", "media"];
     let apps_secs = ["tiles", "shortcuts"];
 
-    let p = config_dir().join("cc_layout.json");
-    let Ok(txt) = fs::read_to_string(&p) else {
-        return base;
-    };
-    let Ok(raw) = serde_json::from_str::<Value>(&txt) else {
-        return base;
-    };
     let Some(obj) = raw.as_object() else {
         return base;
     };
@@ -848,8 +816,12 @@ pub fn load_cc_layout() -> CcLayout {
         }
     }
     if let Some(arr) = obj.get("hidden_tiles").and_then(Value::as_array) {
-        base.hidden_tiles = arr.iter().filter_map(Value::as_str).filter(|s| all_tiles.contains(s))
-            .map(str::to_owned).collect();
+        base.hidden_tiles = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| all_tiles.contains(s))
+            .map(str::to_owned)
+            .collect();
     }
     base.controls_tiles = c_tiles;
     base.apps_tiles = a_tiles;
@@ -912,16 +884,31 @@ pub fn load_cc_layout() -> CcLayout {
             .collect();
     }
 
+    for list in [
+        &mut base.tab_order,
+        &mut base.hidden_tiles,
+        &mut base.controls_sections,
+        &mut base.apps_sections,
+        &mut base.controls_hidden,
+        &mut base.apps_hidden,
+    ] {
+        let mut seen = std::collections::HashSet::new();
+        list.retain(|s| seen.insert(s.clone()));
+    }
     base
 }
 
 pub fn save_cc_layout(layout: &CcLayout) {
+    let _ = write_layout(layout);
+}
+
+fn write_layout(layout: &CcLayout) -> std::io::Result<()> {
     let dir = config_dir();
-    let _ = fs::create_dir_all(&dir);
-    if let Ok(mut txt) = serde_json::to_string_pretty(layout) {
-        txt.push('\n');
-        let _ = fs::write(dir.join("cc_layout.json"), txt);
-    }
+    fs::create_dir_all(&dir)?;
+    replace_config_file(
+        &dir.join("cc_layout.json"),
+        &serde_json::to_vec_pretty(layout)?,
+    )
 }
 
 // --- Backup & Restore Validation ---
@@ -935,7 +922,7 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
     let get_i32 = |k: &str, lo: i32, hi: i32, fallback: i32| -> i32 {
         obj.get(k)
             .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-            .map(|n| (n as i32).clamp(lo, hi))
+            .map(|n| n.clamp(i64::from(lo), i64::from(hi)) as i32)
             .unwrap_or(fallback)
     };
     let get_bool = |k: &str, fallback: bool| -> bool {
@@ -969,10 +956,16 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
     clean.clock_24h = get_bool("clock_24h", clean.clock_24h);
     clean.show_shortcut_labels = get_bool("show_shortcut_labels", clean.show_shortcut_labels);
     clean.show_cc_tile_labels = get_bool("show_cc_tile_labels", clean.show_cc_tile_labels);
-    clean.cc_close_on_outside_click = get_bool("cc_close_on_outside_click", clean.cc_close_on_outside_click);
-    clean.cc_btn_anim_speed_ms = get_i32("cc_btn_anim_speed_ms", 80, 800, clean.cc_btn_anim_speed_ms);
+    clean.cc_icon_navigation = get_bool("cc_icon_navigation", clean.cc_icon_navigation);
+    clean.cc_close_on_outside_click =
+        get_bool("cc_close_on_outside_click", clean.cc_close_on_outside_click);
+    clean.cc_btn_anim_speed_ms =
+        get_i32("cc_btn_anim_speed_ms", 80, 800, clean.cc_btn_anim_speed_ms);
     if let Some(s) = obj.get("cc_btn_anim").and_then(|v| v.as_str()) {
-        if matches!(s, "bounce" | "pulse" | "flip" | "glow" | "shake" | "press" | "none") {
+        if matches!(
+            s,
+            "bounce" | "pulse" | "flip" | "glow" | "shake" | "press" | "none"
+        ) {
             clean.cc_btn_anim = s.to_string();
         }
     }
@@ -985,11 +978,19 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
     clean.power_compact = get_bool("power_compact", clean.power_compact);
     clean.show_osd = get_bool("show_osd", clean.show_osd);
     if let Some(s) = obj.get("osd_style").and_then(|v| v.as_str()) {
-        clean.osd_style = if s == "fill" { "fill".into() } else { "classic".into() };
+        clean.osd_style = if s == "fill" {
+            "fill".into()
+        } else {
+            "classic".into()
+        };
     }
     clean.notif_click_activate = get_bool("notif_click_activate", clean.notif_click_activate);
+    clean.island_sudo_prompt = get_bool("island_sudo_prompt", clean.island_sudo_prompt);
     clean.hide_in_fullscreen = get_bool("hide_in_fullscreen", clean.hide_in_fullscreen);
-    clean.show_in_browser_fullscreen = get_bool("show_in_browser_fullscreen", clean.show_in_browser_fullscreen);
+    clean.show_in_browser_fullscreen = get_bool(
+        "show_in_browser_fullscreen",
+        clean.show_in_browser_fullscreen,
+    );
     clean.show_cpu = get_bool("show_cpu", clean.show_cpu);
     clean.show_ram = get_bool("show_ram", clean.show_ram);
     clean.show_battery = get_bool("show_battery", clean.show_battery);
@@ -1009,13 +1010,19 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
             *dst = sanitize_toml_str(s, 48);
         }
     }
+    if let Some(mode @ ("focused" | "primary")) = obj.get("monitor_follow").and_then(Value::as_str)
+    {
+        clean.monitor_follow = mode.into();
+    }
     clean.reduce_motion = get_bool("reduce_motion", clean.reduce_motion);
 
     if let Some(op) = obj
         .get("bg_opacity")
         .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
     {
-        clean.bg_opacity = op.clamp(0.20, 1.0);
+        if op.is_finite() {
+            clean.bg_opacity = op.clamp(0.20, 1.0);
+        }
     }
 
     for (k, dst) in [
@@ -1060,8 +1067,8 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
             "pulse" => "breathe_edge".to_string(),
             "sides" | "wave" => "wave_inner".to_string(),
             "shimmer" => "shimmer_edge".to_string(),
-            "breathe_inner" | "breathe_edge" | "orbit" | "wave_inner"
-            | "shimmer_inner" | "shimmer_edge" | "none" => s.to_string(),
+            "breathe_inner" | "breathe_edge" | "orbit" | "wave_inner" | "shimmer_inner"
+            | "shimmer_edge" | "none" => s.to_string(),
             _ => clean.dnd_glow_effect,
         };
     }
@@ -1071,7 +1078,10 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
         }
     }
     if let Some(s) = obj.get("default_cc_tab").and_then(|v| v.as_str()) {
-        if matches!(s, "controls" | "calendar" | "tasks" | "apps" | "notifications") {
+        if matches!(
+            s,
+            "controls" | "calendar" | "tasks" | "apps" | "notifications"
+        ) {
             clean.default_cc_tab = s.to_string();
         }
     }
@@ -1082,7 +1092,8 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
     }
     if let Some(s) = obj.get("language").and_then(|v| v.as_str()) {
         let lang = sanitize_toml_str(s, 12);
-        if (2..=8).contains(&lang.len()) && lang.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+        if (2..=8).contains(&lang.len())
+            && lang.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
         {
             clean.language = lang;
         }
@@ -1093,12 +1104,13 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
             clean.github_repo = repo;
         }
     }
-    if let Some(b) = obj.get("auto_update").and_then(|v| v.as_bool()) {
-        clean.auto_update = b;
-    }
-    if let Some(n) = obj.get("update_check_interval_hours").and_then(|v| v.as_i64()) {
-        clean.update_check_interval_hours = (n as i32).clamp(1, 720);
-    }
+    clean.auto_update = get_bool("auto_update", clean.auto_update);
+    clean.update_check_interval_hours = get_i32(
+        "update_check_interval_hours",
+        1,
+        720,
+        clean.update_check_interval_hours,
+    );
 
     clean
 }
@@ -1109,9 +1121,13 @@ pub fn validate_and_sanitize_shortcuts(raw: &Value) -> Vec<Shortcut> {
     };
     let mut out = Vec::new();
     for item in arr.iter().take(24) {
-        let Some(obj) = item.as_object() else { continue };
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
         let name_s = sanitize_toml_str(
-            obj.get("name").and_then(|v| v.as_str()).unwrap_or("Uygulama"),
+            obj.get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Uygulama"),
             40,
         );
         let icon_s = sanitize_toml_str(
@@ -1134,7 +1150,11 @@ pub fn validate_and_sanitize_shortcuts(raw: &Value) -> Vec<Shortcut> {
         if !cmd_s.is_empty() {
             out.push(Shortcut {
                 hidden: obj.get("hidden").and_then(Value::as_bool).unwrap_or(false),
-                name: if name_s.is_empty() { "Uygulama".into() } else { name_s },
+                name: if name_s.is_empty() {
+                    "Uygulama".into()
+                } else {
+                    name_s
+                },
                 icon: if icon_s.is_empty() {
                     "application-x-executable".into()
                 } else {
@@ -1147,6 +1167,27 @@ pub fn validate_and_sanitize_shortcuts(raw: &Value) -> Vec<Shortcut> {
     out
 }
 
+fn backup_payload(cfg: &DynaisConfig, shortcuts: &[Shortcut]) -> Result<Vec<u8>, String> {
+    let (y, mo, d, h, mi, s, _) = local_now_parts();
+    let created_at = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", y, mo, d, h, mi, s);
+    let payload = serde_json::json!({
+        "app": "dynais",
+        "format_version": 2,
+        "app_version": APP_VERSION,
+        "created_at": created_at,
+        "config": cfg,
+        "shortcuts": shortcuts,
+        "custom_themes":load_custom_themes(),
+        "cc_layout":load_cc_layout(),
+    });
+    let mut txt = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    txt.push('\n');
+    if txt.len() > 1024 * 1024 {
+        return Err("Backup exceeds 1 MiB".into());
+    }
+    Ok(txt.into_bytes())
+}
+
 pub fn export_backup_to_file(
     dest_path: &Path,
     cfg: &DynaisConfig,
@@ -1155,45 +1196,108 @@ pub fn export_backup_to_file(
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let (y, mo, d, h, mi, s, _) = local_now_parts();
-    let created_at = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", y, mo, d, h, mi, s);
-    let payload = serde_json::json!({
-        "app": "dynais",
-        "format_version": 1,
-        "app_version": APP_VERSION,
-        "created_at": created_at,
-        "config": cfg,
-        "shortcuts": shortcuts,
-    });
-    let mut txt = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-    txt.push('\n');
-    let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(".dynais_bkp_{}.json", std::process::id()));
-    fs::write(&tmp, txt.as_bytes()).map_err(|e| e.to_string())?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    fs::rename(&tmp, dest_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        e.to_string()
-    })?;
+    replace_config_file(dest_path, &backup_payload(cfg, shortcuts)?).map_err(|e| e.to_string())?;
     Ok(dest_path.to_path_buf())
 }
 
-pub fn import_backup_from_file(src_path: &Path) -> Result<(DynaisConfig, Vec<Shortcut>), String> {
-    let meta = fs::metadata(src_path).map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err(format!("Dosya bulunamadı: {}", src_path.display()));
+/// Legacy API only imports preferences. Commands require a separate preview and consent.
+pub fn import_backup_from_file(path: &Path) -> Result<(DynaisConfig, Vec<Shortcut>), String> {
+    Ok((preview_backup(path, &load_config())?.cfg, Vec::new()))
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ImportPreview {
+    pub custom_themes: Option<Vec<CustomTheme>>,
+    pub cc_layout: Option<CcLayout>,
+    pub cfg: DynaisConfig,
+    pub shortcuts: Option<Vec<Shortcut>>,
+}
+
+pub fn preview_backup(src_path: &Path, current: &DynaisConfig) -> Result<ImportPreview, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(src_path)
+        .map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("Not a regular backup".into());
     }
-    if meta.len() > 1024 * 1024 {
-        return Err("Backup file exceeds 1 MB limit".to_string());
+    let data: Value = serde_json::from_slice(&crate::security::read_limited(file, 1024 * 1024)?)
+        .map_err(|e| e.to_string())?;
+    if data["app"] != "dynais"
+        || data.get("format_version").is_some_and(|v| v != 1 && v != 2)
+        || !data["config"].is_object()
+    {
+        return Err("Invalid DynaIS backup file format".into());
     }
-    let txt = fs::read_to_string(src_path).map_err(|e| e.to_string())?;
-    let data: Value = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
-    if data.get("app").and_then(|v| v.as_str()) != Some("dynais") {
-        return Err("Invalid DynaIS backup file format".to_string());
+    let mut cfg = validate_and_sanitize_config(&data["config"]);
+    cfg.github_repo = current.github_repo.clone();
+    cfg.auto_update = current.auto_update;
+    cfg.update_check_interval_hours = current.update_check_interval_hours;
+    cfg.island_sudo_prompt = current.island_sudo_prompt;
+    if !matches!(
+        data["config"]["monitor_follow"].as_str(),
+        Some("primary" | "focused")
+    ) {
+        cfg.monitor_follow = current.monitor_follow.clone();
     }
-    let cfg = validate_and_sanitize_config(data.get("config").unwrap_or(&Value::Null));
-    let sc = validate_and_sanitize_shortcuts(data.get("shortcuts").unwrap_or(&Value::Null));
-    Ok((cfg, sc))
+    let custom_themes = data
+        .get("custom_themes")
+        .map(|raw| {
+            let themes: Vec<CustomTheme> =
+                serde_json::from_value(raw.clone()).map_err(|_| "Invalid themes")?;
+            for theme in &themes {
+                if theme.name.trim().is_empty()
+                    || theme.name.chars().any(char::is_control)
+                    || [&theme.bg, &theme.accent, &theme.text]
+                        .iter()
+                        .any(|s| !is_valid_hex_color(s))
+                    || !(20..=100).contains(&theme.opacity)
+                {
+                    return Err("Invalid theme");
+                }
+            }
+            Ok(themes)
+        })
+        .transpose()?;
+    let cc_layout = data
+        .get("cc_layout")
+        .map(|raw| {
+            let layout =
+                serde_json::from_value::<CcLayout>(raw.clone()).map_err(|_| "Invalid layout")?;
+            if normalize_layout(raw) != layout {
+                return Err("Invalid layout entries");
+            }
+            Ok(layout)
+        })
+        .transpose()?;
+    let shortcuts = if let Some(raw) = data.get("shortcuts") {
+        let a = raw.as_array().ok_or("Invalid shortcuts")?;
+        if a.len() > 24
+            || a.iter().any(|x| {
+                x["cmd"].as_str().is_none_or(|c| {
+                    c.trim().is_empty()
+                        || c.chars().count() > 256
+                        || c.chars().any(|ch| {
+                            ch.is_control()
+                                || matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                        })
+                })
+            })
+        {
+            return Err("Invalid shortcut command".into());
+        }
+        Some(validate_and_sanitize_shortcuts(raw))
+    } else {
+        None
+    };
+    Ok(ImportPreview {
+        cfg,
+        shortcuts,
+        custom_themes,
+        cc_layout,
+    })
 }
 
 pub fn create_quick_backup(
@@ -1209,15 +1313,32 @@ pub fn create_quick_backup(
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .take(20)
         .collect();
-    let tag_final = if safe_tag.is_empty() { "snapshot" } else { &safe_tag };
+    let tag_final = if safe_tag.is_empty() {
+        "snapshot"
+    } else {
+        &safe_tag
+    };
     let (y, mo, d, h, mi, s, _) = local_now_parts();
-    let dest = dir.join(format!(
-        "dynais_{}_{:04}{:02}{:02}_{:02}{:02}{:02}.json",
-        tag_final, y, mo, d, h, mi, s
-    ));
-    export_backup_to_file(&dest, cfg, shortcuts)?;
+    // A random, exclusively created name also works across concurrent writers.
+    let prefix = format!("dynais_{tag_final}_{y:04}{mo:02}{d:02}_{h:02}{mi:02}{s:02}_");
+    let payload = backup_payload(cfg, shortcuts)?;
+    let dest = (|| -> std::io::Result<PathBuf> {
+        use std::io::Write;
+        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+        temp.write_all(&payload)?;
+        temp.as_file().sync_all()?;
+        let name = temp.path().file_name().unwrap().to_string_lossy();
+        let dest = dir.join(format!("{prefix}{name}.json"));
+        if crate::boundary::failed() {
+            return Err(std::io::Error::other("Invalid state"));
+        }
+        temp.persist_noclobber(&dest).map_err(|e| e.error)?;
+        fs::File::open(&dir)?.sync_all()?;
+        Ok(dest)
+    })()
+    .map_err(|e| e.to_string())?;
 
-    // Prune beyond 15 snapshots
+    // Keep the just-created file even on filesystems with coarse timestamp precision.
     if let Ok(rd) = fs::read_dir(&dir) {
         let mut files: Vec<(SystemTime, PathBuf)> = rd
             .filter_map(|e| e.ok())
@@ -1233,7 +1354,7 @@ pub fn create_quick_backup(
                 Some((m, p))
             })
             .collect();
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|(mtime, path)| (path != &dest, std::cmp::Reverse(*mtime)));
         for (_, old) in files.into_iter().skip(15) {
             let _ = fs::remove_file(old);
         }
@@ -1259,7 +1380,7 @@ pub fn get_latest_quick_backup_path() -> Option<PathBuf> {
             Some((m, p))
         })
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
     files.into_iter().next().map(|(_, p)| p)
 }
 
@@ -1269,4 +1390,130 @@ pub fn translations_to_json(tr: &BTreeMap<String, String>) -> Value {
         map.insert(k.clone(), Value::String(v.clone()));
     }
     Value::Object(map)
+}
+
+#[test]
+fn icon_navigation_is_opt_in_and_survives_backup_import() {
+    assert!(!DynaisConfig::default().cc_icon_navigation);
+    assert!(!validate_and_sanitize_config(&serde_json::json!({})).cc_icon_navigation);
+    assert!(
+        validate_and_sanitize_config(&serde_json::json!({"cc_icon_navigation": true}))
+            .cc_icon_navigation
+    );
+}
+
+// The journal is written only after local confirmation. A crash between
+// renames is recoverable by replaying the approved snapshot on startup.
+fn finish_restore() -> std::io::Result<()> {
+    let dir = config_dir();
+    let _lock = crate::ipc::lock(&dir.join(".restore.lock"))?;
+    let journal = dir.join(".restore.pending");
+    let bytes = fs::read(&journal)?;
+    let preview = if bytes.first() == Some(&b'[') {
+        // Recovery of a P0/P1 journal created before an upgrade.
+        let (cfg, shortcuts) = serde_json::from_slice(&bytes)?;
+        ImportPreview {
+            cfg,
+            shortcuts,
+            custom_themes: None,
+            cc_layout: None,
+        }
+    } else {
+        serde_json::from_slice(&bytes)?
+    };
+    if let Some(themes) = preview.custom_themes {
+        save_custom_themes(&themes)?;
+    }
+    if let Some(layout) = preview.cc_layout {
+        write_layout(&layout)?;
+    }
+    if let Some(shortcuts) = preview.shortcuts {
+        save_shortcuts_raw(&shortcuts)?;
+    }
+    save_config(&preview.cfg)?;
+    fs::remove_file(journal)?;
+    fs::File::open(dir)?.sync_all()
+}
+pub fn commit_restore(cfg: &DynaisConfig, sc: Option<&[Shortcut]>) -> std::io::Result<()> {
+    commit_approved(&ImportPreview {
+        cfg: cfg.clone(),
+        shortcuts: sc.map(<[_]>::to_vec),
+        custom_themes: None,
+        cc_layout: None,
+    })
+}
+
+/// The caller must remove every unapproved command before committing.
+pub fn commit_approved(preview: &ImportPreview) -> std::io::Result<()> {
+    let dir = config_dir();
+    fs::create_dir_all(&dir)?;
+    let _lock = crate::ipc::lock(&dir.join(".restore.writer"))?;
+    replace_config_file(&dir.join(".restore.pending"), &serde_json::to_vec(preview)?)?;
+    finish_restore()
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    #[test]
+    fn backup_cannot_opt_in_to_updates_or_replace_the_repo() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("backup.json");
+        let current = DynaisConfig {
+            auto_update: false,
+            github_repo: "trusted/local".into(),
+            ..Default::default()
+        };
+        let mut value = serde_json::json!({"app":"dynais","format_version":1,"config":{"auto_update":true,"github_repo":"other/project"},"shortcuts":[]});
+        fs::write(&f, value.to_string()).unwrap();
+        let preview = preview_backup(&f, &current).unwrap();
+        assert!(!preview.cfg.auto_update);
+        assert_eq!(preview.cfg.github_repo, "trusted/local");
+        assert_eq!(preview.shortcuts, Some(Vec::new()));
+        value["shortcuts"] = serde_json::json!([{"cmd":"one\ntwo"}]);
+        fs::write(&f, value.to_string()).unwrap();
+        assert!(preview_backup(&f, &current).is_err());
+        value["shortcuts"] = serde_json::json!([{"cmd":"one"}]);
+        fs::write(&f, value.to_string()).unwrap();
+        assert!(import_backup_from_file(&f).unwrap().1.is_empty());
+    }
+}
+
+#[test]
+fn atomic_replace_keeps_open_readers_and_does_not_follow_target_symlinks() {
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notifications.json");
+    let other = dir.path().join("other");
+    fs::write(&other, b"preserved").unwrap();
+    symlink(&other, &file).unwrap();
+    replace_config_file(&file, b"[1]").unwrap();
+    let mut old = fs::File::open(&file).unwrap();
+    replace_config_file(&file, b"[2]").unwrap();
+    let mut contents = String::new();
+    old.read_to_string(&mut contents).unwrap();
+    assert_eq!(contents, "[1]");
+    assert_eq!(fs::read(&file).unwrap(), b"[2]");
+    assert_eq!(fs::read(other).unwrap(), b"preserved");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn disk_config_and_backup_share_bounds() {
+    let cfg=parse_config("margin_top = -5 # margin\nscale_pct = 9999999999\nvisualizer_bars=55\nbg_color='#010203' # color\naccent_color=\"bad\"\nbg_opacity=nan\nhotkey_tasks=\"Meta+#\" # key\nmonitor_follow='primary'\nupdate_check_interval_hours=999");
+    assert_eq!(
+        (
+            cfg.margin_top,
+            cfg.scale_pct,
+            cfg.visualizer_bars,
+            cfg.update_check_interval_hours
+        ),
+        (0, 200, 32, 720)
+    );
+    assert_eq!(cfg.bg_color, "#010203");
+    assert_eq!(cfg.hotkey_tasks, "Meta+#");
+    assert_eq!(cfg.monitor_follow, "primary");
+    assert_eq!(cfg.accent_color, DynaisConfig::default().accent_color);
+    assert_eq!(cfg.bg_opacity, DynaisConfig::default().bg_opacity);
 }

@@ -2,6 +2,7 @@
 Name=DynaIS Settings
 Name[tr]=DynaIS Ayarları
 Comment=Configure DynaIS Dynamic Island appearance, fonts, shortcuts, and updates
+TryExec=dynais-settings
 Exec=dynais-settings
 Icon=dynais-settings
 Terminal=false

@@ -1,3 +1,5 @@
+pub mod ipc;
+pub mod boundary;
 pub mod calendar;
 pub mod config;
 pub mod desktop;
@@ -101,12 +103,21 @@ mod tests {
     #[test]
     fn test_backup_export_and_import_validation() {
         let tmp = std::env::temp_dir().join(format!("dynais_rust_test_bkp_{}.json", std::process::id()));
-        let mut cfg = config::DynaisConfig::default();
-        cfg.scale_pct = 115;
-        cfg.default_cc_tab = "tasks".into();
+        let cfg = config::DynaisConfig {
+            scale_pct: 115, default_cc_tab: "tasks".into(), ..Default::default()
+        };
         let sc = config::default_shortcuts();
         config::export_backup_to_file(&tmp, &cfg, &sc).expect("export backup");
-        let (loaded_cfg, loaded_sc) = config::import_backup_from_file(&tmp).expect("import backup");
+        let current = config::DynaisConfig {
+            auto_update: false,
+            github_repo: "local/test".into(),
+            ..Default::default()
+        };
+        let preview = config::preview_backup(&tmp, &current).expect("import backup");
+        let loaded_cfg = preview.cfg;
+        let loaded_sc = preview.shortcuts.unwrap();
+        assert!(!loaded_cfg.auto_update);
+        assert_eq!(loaded_cfg.github_repo, "local/test");
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(loaded_cfg.scale_pct, 115);
         assert_eq!(loaded_cfg.default_cc_tab, "tasks");

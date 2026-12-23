@@ -7,6 +7,46 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[derive(serde::Deserialize)]
+struct Device {
+    interface: String,
+    wifi: bool,
+    state: u32,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Snapshot {
+    devices: Vec<Device>,
+    pub radio: bool,
+    pub ssid: String,
+    pub strength: i32,
+    pub hotspot: bool,
+}
+
+impl Snapshot {
+    pub fn read() -> Option<Self> {
+        let mut buf = [0u8; 16384];
+        let n = unsafe { crate::ffi::qt_nm_snapshot(buf.as_mut_ptr().cast(), buf.len()) };
+        serde_json::from_slice(buf.get(..n)?).ok()
+    }
+
+    pub fn adapters(&self) -> Adapters {
+        let mut result = Adapters { managed: true, ..Adapters::default() };
+        for dev in &self.devices {
+            if dev.wifi {
+                result.wifi = true;
+            } else if dev.state != 10 && !dev.interface.contains('/')
+                && !Path::new("/sys/devices/virtual/net").join(&dev.interface).exists()
+                && (dev.state == 100 || result.ethernet.is_empty() || (!result.wired && dev.state == 30))
+            {
+                result.ethernet.clone_from(&dev.interface);
+                result.wired = dev.state == 100;
+            }
+        }
+        result.with_sysfs()
+    }
+}
+
 #[derive(Default)]
 pub struct Adapters {
     pub wifi: bool,
@@ -17,7 +57,10 @@ pub struct Adapters {
 
 impl Adapters {
     fn from_nm(status: &str) -> Self {
-        let mut adapters = Self { managed: true, ..Default::default() };
+        let mut adapters = Self {
+            managed: true,
+            ..Default::default()
+        };
         for line in status.lines() {
             let mut fields = line.rsplitn(3, ':');
             let (Some(state), Some(kind), Some(iface)) =
@@ -59,6 +102,11 @@ impl Adapters {
                 }
             }
         }
+        result.with_sysfs()
+    }
+
+    fn with_sysfs(self) -> Self {
+        let mut result = self;
         if let Ok(entries) = fs::read_dir("/sys/class/net") {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -104,17 +152,26 @@ pub fn toggle_wired() {
         return;
     }
     let mut cmd = if adapters.managed {
-        let Some(bin) = which_bin("nmcli") else { return };
+        let Some(bin) = which_bin("nmcli") else {
+            return;
+        };
         let mut cmd = Command::new(bin);
         cmd.args([
             "--wait",
             "15",
             "device",
-            if adapters.wired { "disconnect" } else { "connect" },
+            if adapters.wired {
+                "disconnect"
+            } else {
+                "connect"
+            },
             &adapters.ethernet,
         ]);
         cmd
-    } else if let (Some(pkexec), Some(ip)) = (which_bin("pkexec"), which_bin("ip")) {
+    } else if let (Some(pkexec), Some(ip)) = (
+        crate::distro_update::trusted("pkexec"),
+        crate::distro_update::trusted("ip"),
+    ) {
         let mut cmd = Command::new(pkexec);
         cmd.arg(ip).args([
             "link",
@@ -155,6 +212,9 @@ fn nm_result(output: std::io::Result<std::process::Output>) -> WifiResult {
 // Validate the credentials before creating an in-memory profile. Only a verified
 // connection is saved. Passwords are sent to NetworkManager through a pipe.
 pub fn connect(ssid: &str, security: &str, credentials: Option<&Value>) -> WifiResult {
+    if !valid_ssid(ssid) {
+        return Err("wifi_connect_error");
+    }
     let bin = which_bin("nmcli").ok_or("wifi_service_error")?;
     let nm = || {
         let mut cmd = Command::new(&bin);
@@ -162,7 +222,41 @@ pub fn connect(ssid: &str, security: &str, credentials: Option<&Value>) -> WifiR
         cmd
     };
     let Some(form) = credentials else {
-        return nm_result(nm().args(["--wait", "35", "dev", "wifi", "connect", ssid]).output());
+        if ssid.starts_with('-') {
+            // Never let a user-supplied SSID become an nmcli option.
+            let list = nm()
+                .args([
+                    "-t",
+                    "-e",
+                    "no",
+                    "-f",
+                    "BSSID,SSID",
+                    "dev",
+                    "wifi",
+                    "list",
+                    "--rescan",
+                    "no",
+                ])
+                .output()
+                .map_err(|_| "wifi_service_error")?;
+            let text = String::from_utf8_lossy(&list.stdout);
+            let bssid = text
+                .lines()
+                .find_map(|line| {
+                    let id = line.get(..17)?;
+                    (crate::engine::valid_mac(id) && line.get(17..)?.strip_prefix(':')? == ssid)
+                        .then_some(id)
+                })
+                .ok_or("wifi_connect_error")?;
+            return nm_result(
+                nm().args(["--wait", "35", "dev", "wifi", "connect", bssid])
+                    .output(),
+            );
+        }
+        return nm_result(
+            nm().args(["--wait", "35", "dev", "wifi", "connect", ssid])
+                .output(),
+        );
     };
     let field = |k: &str| form[k].as_str().unwrap_or("");
     let eap = field("method");
@@ -173,6 +267,9 @@ pub fn connect(ssid: &str, security: &str, credentials: Option<&Value>) -> WifiR
     let uuid =
         fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "wifi_service_error")?;
     let uuid = uuid.trim();
+    if ssid.starts_with('-') {
+        return Err("wifi_connect_error");
+    }
     let mut add = nm();
     add.args([
         "connection",
@@ -287,7 +384,16 @@ pub fn connect(ssid: &str, security: &str, credentials: Option<&Value>) -> WifiR
     nm_result(add.output())?;
     let activate = || -> WifiResult {
         let mut child = nm()
-            .args(["--wait", "40", "connection", "up", "uuid", uuid, "passwd-file", "/dev/stdin"])
+            .args([
+                "--wait",
+                "40",
+                "connection",
+                "up",
+                "uuid",
+                uuid,
+                "passwd-file",
+                "/dev/stdin",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -303,8 +409,15 @@ pub fn connect(ssid: &str, security: &str, credentials: Option<&Value>) -> WifiR
     let result = activate();
     if result.is_ok() {
         return nm_result(
-            nm().args(["connection", "modify", "uuid", uuid, "connection.autoconnect", "yes"])
-                .output(),
+            nm().args([
+                "connection",
+                "modify",
+                "uuid",
+                uuid,
+                "connection.autoconnect",
+                "yes",
+            ])
+            .output(),
         )
         .map_err(|_| "wifi_save_error");
     }
@@ -312,9 +425,182 @@ pub fn connect(ssid: &str, security: &str, credentials: Option<&Value>) -> WifiR
     result
 }
 
+pub fn valid_ssid(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && !s.contains(['\0', '\r', '\n'])
+}
+
+// Create a private in-memory AP. Only the activation pipe carries the secret.
+pub fn hotspot(bin: &Path, ssid: &str, psk: &str) -> bool {
+    if !valid_ssid(ssid) || psk.contains(['\0', '\r', '\n']) {
+        return false;
+    }
+    let run = |args: &[&str]| {
+        Command::new(bin)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if psk.is_empty() {
+        if run(&["connection", "up", "id", "Hotspot"]) {
+            return true;
+        }
+        // NetworkManager generates the PSK when none is supplied.
+        return !ssid.starts_with('-') && run(&["device", "wifi", "hotspot", "ssid", ssid]);
+    }
+    if !(8..=63).contains(&psk.len()) {
+        return false;
+    }
+    match unsafe {
+        crate::ffi::qt_hotspot(
+            ssid.as_ptr().cast(),
+            ssid.len(),
+            psk.as_ptr().cast(),
+            psk.len(),
+        )
+    } {
+        1 => return true,
+        -1 if !ssid.starts_with('-') => {}
+        _ => return false,
+    }
+    let Ok(id) = fs::read_to_string("/proc/sys/kernel/random/uuid") else {
+        return false;
+    };
+    let id = id.trim();
+    if !run(&[
+        "connection",
+        "add",
+        "save",
+        "no",
+        "type",
+        "wifi",
+        "ifname",
+        "*",
+        "con-name",
+        "Hotspot",
+        "connection.uuid",
+        id,
+        "autoconnect",
+        "no",
+        "ssid",
+        ssid,
+        "802-11-wireless.mode",
+        "ap",
+        "ipv4.method",
+        "shared",
+        "wifi-sec.key-mgmt",
+        "wpa-psk",
+        "wifi-sec.psk-flags",
+        "2",
+    ]) {
+        return false;
+    }
+    let ok = Command::new(bin)
+        .args([
+            "--wait",
+            "35",
+            "connection",
+            "up",
+            "uuid",
+            id,
+            "passwd-file",
+            "/dev/stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok_and(|mut child| {
+            let wrote = child.stdin.take().is_some_and(|mut input| {
+                writeln!(input, "802-11-wireless-security.psk:{psk}").is_ok()
+            });
+            child.wait().is_ok_and(|s| s.success()) && wrote
+        });
+    if !ok {
+        run(&["connection", "delete", "uuid", id]);
+    }
+    ok
+}
+
+// Profile names may differ from SSIDs. Never pass display labels to "down".
+pub fn disconnect(ssid: &str, ap: bool) -> bool {
+    if !valid_ssid(ssid) {
+        return false;
+    }
+    let Some(bin) = which_bin("nmcli") else {
+        return false;
+    };
+    let nm = |args: &[&str]| -> Option<String> {
+        let out = Command::new(&bin)
+            .env("LC_ALL", "C")
+            .args(args)
+            .output()
+            .ok()?;
+        out.status.success().then(|| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches('\n')
+                .to_owned()
+        })
+    };
+    let Some(list) = nm(&[
+        "-t",
+        "-e",
+        "no",
+        "-f",
+        "UUID,TYPE",
+        "connection",
+        "show",
+        "--active",
+    ]) else {
+        return false;
+    };
+    for line in list.lines() {
+        let Some((uuid, kind)) = line.split_once(':') else {
+            continue;
+        };
+        if !matches!(kind, "wifi" | "802-11-wireless") || !valid_uuid(uuid) {
+            continue;
+        }
+        if let Some(data) = nm(&[
+            "-e",
+            "no",
+            "-g",
+            "802-11-wireless.ssid,802-11-wireless.mode",
+            "connection",
+            "show",
+            "uuid",
+            uuid,
+        ]) {
+            if let Some((actual, mode)) = data.split_once('\n') {
+                if ssid == actual && ap == (mode == "ap") {
+                    return nm(&["connection", "down", "uuid", uuid]).is_some();
+                }
+            }
+        }
+    }
+    false
+}
+fn valid_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn credentials_and_ids() {
+        assert!(valid_uuid("ca978112-ca1b-4dca-8fc2-31b39a23dc4d"));
+        assert!(!valid_uuid("--help"));
+        assert!(!valid_ssid("wifi\nextra"));
+        assert!(!hotspot(Path::new("/invalid"), "demo", "12345678\r"));
+    }
     #[test]
     fn wired_state_survives_unavailable_ports_and_a_disabled_wifi_radio() {
         let adapters = Adapters::from_nm(

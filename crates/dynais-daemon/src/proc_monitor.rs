@@ -1,3 +1,4 @@
+mod diag;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString};
@@ -19,9 +20,11 @@ const PSS_REFRESH: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub struct TaskManagerSampler {
     session: Option<u64>,
+    language:String,
     prev_cpu_ticks: Option<u64>,
     prev_proc: HashMap<u32, ProcessSample>,
     prev_tcp: Option<(Instant, HashMap<u64, TcpSocket>)>,
+    owners: diag::Owners,
     prev_interfaces: Option<(Instant, HashMap<String, Traffic>)>,
     pid_meta: HashMap<u32, ProcessIdentity>,
 }
@@ -172,53 +175,78 @@ fn memory_pct(meminfo: &str) -> Option<i32> {
 }
 
 pub fn read_battery_power_state() -> Option<(i32, bool)> {
-    let entries = fs::read_dir("/sys/class/power_supply").ok()?;
-    let mut found_bat = false;
-    let mut bat_pct = 100;
-    let mut bat_charging = false;
-    let mut ac_online = false;
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ptype = fs::read_to_string(path.join("type"))
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        let name = entry.file_name().to_string_lossy().to_string();
-
-        if ptype == "battery" || name.starts_with("BAT") {
-            let scope = fs::read_to_string(path.join("scope"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            if scope == "device" {
-                continue;
-            }
-            if let Ok(capacity) = fs::read_to_string(path.join("capacity")) {
-                if let Ok(value) = capacity.trim().parse::<i32>() {
-                    bat_pct = value.clamp(0, 100);
-                    found_bat = true;
-                }
-            }
-            if let Ok(status) = fs::read_to_string(path.join("status")) {
-                if status.trim().eq_ignore_ascii_case("charging") {
-                    bat_charging = true;
-                }
-            }
-        } else if ptype == "mains" || ptype.starts_with("usb") {
-            if let Ok(online) = fs::read_to_string(path.join("online")) {
-                if online.trim() == "1" {
-                    ac_online = true;
-                }
-            }
-        }
-    }
-
-    found_bat.then_some((bat_pct, bat_charging || ac_online))
+    battery_state(Path::new("/sys/class/power_supply")).or_else(|| {
+        let mut plugged = false;
+        let pct = unsafe { crate::ffi::qt_upower_display(&mut plugged) };
+        (0..=100).contains(&pct).then_some((pct, plugged))
+    })
 }
 
-pub fn read_sys_metrics(prev_cpu: &mut (u64, u64)) -> (i32, bool, i32, i32) {
-    let (bat_pct, bat_charging) = read_battery_power_state().unwrap_or((100, false));
+fn battery_state(root: &Path) -> Option<(i32, bool)> {
+    let mut plugged = false;
+    let (mut energy, mut capacity, mut fractions, mut count) = (0.0, 0.0, 0.0, 0);
+    let mut units = None;
+    let mut compatible = true;
+    for entry in fs::read_dir(root).ok()?.flatten() {
+        let path = entry.path();
+        let read = |key: &str| fs::read_to_string(path.join(key)).ok();
+        let number = |key: &str| read(key)?.trim().parse::<u64>().ok().map(|n| n as f64);
+        let kind = read("type").unwrap_or_default().trim().to_ascii_lowercase();
+        if kind == "mains" || kind.starts_with("usb") {
+            plugged |= number("online") == Some(1.0);
+            continue;
+        }
+        if (kind != "battery" && !entry.file_name().as_bytes().starts_with(b"BAT"))
+            || number("present") == Some(0.0)
+            || read("scope").is_some_and(|v|v.trim().eq_ignore_ascii_case("device")) {continue;}
+        plugged |= read("status").is_some_and(|v|v.trim().eq_ignore_ascii_case("charging"));
+        let pair = |now, full| Some((number(now)?, number(full).filter(|&n| n > 0.0)?));
+        let (now, full, unit) = if let Some((n,f)) = pair("energy_now","energy_full") {
+            (n, f, "Wh")
+        } else if let Some((n,f)) = pair("charge_now","charge_full") {
+            if let Some(v) = number("voltage_min_design").filter(|&v|v>0.0)
+                .or_else(||number("voltage_now").filter(|&v|v>0.0)) {
+                (n*v/1e6, f*v/1e6, "Wh")
+            } else { (n, f, "Ah") }
+        } else if let Some(pct) = number("capacity") {
+            (pct, 100.0, "%")
+        } else {continue};
+        compatible &= *units.get_or_insert(unit) == unit;
+        energy += now.min(full);
+        capacity += full;
+        fractions += (now/full).min(1.0);
+        count += 1;
+    }
+    // Never add Ah to Wh, or give a percentage-only battery a fabricated weight.
+    if count == 0 {return None;}
+    let ratio = if compatible {energy/capacity} else {fractions/f64::from(count)};
+    Some(((ratio*100.0).round() as i32,plugged))
+}
+
+#[test]
+fn batteries_are_weighted_in_common_units() {
+    let root = env_test_power_dir();
+    fn env_test_power_dir() -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("dynais-power-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        root
+    }
+    let pack = |name:&str, keys:&[(&str,&str)]| {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        for (k,v) in keys {fs::write(dir.join(k), v).unwrap();}
+    };
+    pack("BAT0",&[("energy_now","10000000"),("energy_full","20000000")]);
+    pack("BAT1",&[("charge_now","6000000"),("charge_full","6000000"),("voltage_min_design","10000000"),("status","Charging")]);
+    pack("BAT2",&[("capacity","0"),("present","0")]);
+    pack("BAT3",&[("capacity","0"),("scope","Device")]);
+    assert_eq!(battery_state(&root), Some((88,true)));
+    fs::remove_file(root.join("BAT1/voltage_min_design")).unwrap();
+    assert_eq!(battery_state(&root), Some((75,true)));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+pub fn read_sys_metrics(prev_cpu: &mut (u64, u64)) -> (i32, i32) {
 
     let ram_pct = fs::read_to_string("/proc/meminfo")
         .ok()
@@ -234,7 +262,7 @@ pub fn read_sys_metrics(prev_cpu: &mut (u64, u64)) -> (i32, bool, i32, i32) {
         }
         *prev_cpu = (total, idle);
     }
-    (bat_pct, bat_charging, cpu_pct, ram_pct)
+    (cpu_pct, ram_pct)
 }
 
 fn interface_counters(text: &str) -> HashMap<String, Traffic> {
@@ -290,17 +318,11 @@ fn tcp_sockets(text: &str) -> HashMap<u64, TcpSocket> {
         .collect()
 }
 
-fn read_tcp_sockets() -> Option<(Instant, HashMap<u64, TcpSocket>)> {
-    let output = Command::new(which_bin("ss")?)
-        .env("LC_ALL", "C")
-        .args(["-tinepOH"])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    output.status.success().then(|| {
-        let now = Instant::now();
-        (now, tcp_sockets(&String::from_utf8_lossy(&output.stdout)))
-    })
+// Seccomp, older tcp_info layouts or an interrupted kernel dump may prevent
+// direct sampling. Never publish a partial dump or wait for ss indefinitely.
+fn fallback_tcp_sockets() -> Option<(Instant, HashMap<u64, TcpSocket>)> {
+    let output = crate::engine::timed_output(&which_bin("ss")?, &["-tinepOH"], Duration::from_millis(750)).ok()?;
+    Some((Instant::now(), tcp_sockets(&String::from_utf8_lossy(&output))))
 }
 
 fn read_into(path: &Path, buffer: &mut String) -> std::io::Result<()> {
@@ -337,8 +359,9 @@ impl TaskManagerSampler {
         }
     }
 
-    pub fn sample(&mut self, sort_key: &str) -> (Vec<Value>, String) {
-        let desktop_apps = shared_desktop_apps();
+    pub fn sample(&mut self, sort_key: &str,lang:&str) -> (Vec<Value>, String) {
+        let desktop_apps = shared_desktop_apps(lang);
+        if self.language!=lang { self.pid_meta.clear();lang.clone_into(&mut self.language); }
         let my_uid = unsafe { libc::getuid() };
         let page_bytes = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let page_kib = (if page_bytes > 0 { page_bytes as u64 } else { 4096 }) / 1024;
@@ -418,7 +441,7 @@ impl TaskManagerSampler {
                 new_proc.insert(pid, ProcessSample {
                     start_ticks,
                     cpu_ticks,
-                    disk: disk,
+                    disk,
                     rss_kib: rss_pages.saturating_mul(page_kib),
                     pss,
                 });
@@ -427,7 +450,9 @@ impl TaskManagerSampler {
         self.prev_cpu_ticks = cpu_ticks;
         self.pid_meta.retain(|pid, _| new_proc.contains_key(pid));
 
-        let current_tcp = read_tcp_sockets();
+        let current_tcp = self.owners
+            .sample(&new_proc, self.prev_tcp.as_ref().map(|(_, sockets)| sockets))
+            .or_else(fallback_tcp_sockets);
         if let (Some((now, current)), Some((then, previous))) = (&current_tcp, &self.prev_tcp) {
             let elapsed = now.duration_since(*then).as_secs_f64();
             if elapsed > 0.0 {
@@ -933,7 +958,10 @@ impl X11Display {
                 width,
                 height,
                 buttons: mask,
-                child_window: child as u64,
+                #[cfg(target_pointer_width="64")]
+                child_window: child,
+                #[cfg(target_pointer_width="32")]
+                child_window: u64::from(child),
             })
         }
     }

@@ -39,6 +39,7 @@ pub const SIG_ALL_INIT: u32 = SIG_STATE
     | SIG_LANGUAGE;
 
 extern "C" {
+    pub fn qt_focus_point(x:i32,y:i32,native_pixels:bool);
     pub fn qt_bridge_push_patch(
         sig_mask: u32,
         task_switch_dir: c_int,
@@ -59,15 +60,26 @@ extern "C" {
         img_path_utf8: *const c_char,
         fallback_utf8: *const c_char,
         out_c1_buf: *mut c_char,
+        cap1: usize,
         out_c2_buf: *mut c_char,
+        cap2: usize,
     );
     pub fn qt_run_gamescope_input(name: *const std::ffi::c_char, pid: u32) -> i32;
     pub fn qt_overlay_window_id() -> u64;
-    pub fn qt_get_window_screen_geom(out_root_w: *mut f64, out_sw: *mut f64, out_sh: *mut f64);
+    pub fn qt_get_window_screen_geom(screen: *mut ScreenGeometry);
+    pub fn qt_nm_snapshot(out: *mut c_char, cap: usize) -> usize;
+    pub fn qt_upower_display(plugged: *mut bool) -> c_int;
+    pub fn qt_upower_battery(mac: *const c_char) -> c_int;
     pub fn qt_power_profile() -> c_int;
     pub fn qt_set_brightness(kde: bool, value: c_int) -> bool;
     pub fn qt_send_mpris_method(service: *const c_char, method: *const c_char);
-    pub fn qt_mpris_poll_json(fetch_pos: bool, out_buf: *mut c_char, out_cap: usize) -> usize;
+    pub fn qt_mpris_cover(key: *const c_char, len: usize, out: *mut c_char, cap: usize) -> usize;
+    pub fn qt_mpris_poll_json(
+        fetch_pos: bool,
+        out_buf: *mut c_char,
+        out_cap: usize,
+        cached: bool,
+    ) -> usize;
     pub fn qt_mpris_seek(
         service_utf8: *const c_char,
         track_id_utf8: *const c_char,
@@ -77,7 +89,7 @@ extern "C" {
     pub fn qt_bluez_collect_json(out_buf: *mut c_char, out_cap: usize) -> usize;
     pub fn qt_bluez_set_discovery(start: bool) -> bool;
     pub fn qt_kde_get_brightness(out_cur: *mut c_int, out_max: *mut c_int) -> bool;
-    pub fn qt_kde_nightlight_preview(enable: bool) -> bool;
+    pub fn qt_kde_reconfigure() -> bool;
     pub fn qt_mutter_collect_json(out_buf: *mut c_char, out_cap: usize) -> usize;
     pub fn qt_mutter_submit_layout(serial: u32, json: *const c_char, verify: bool) -> bool;
     pub fn qt_mutter_apply(
@@ -86,13 +98,11 @@ extern "C" {
         target_scale: f64,
         target_transform: u32,
     ) -> bool;
-    pub fn qt_notif_inhibit(
-        enable: bool,
-        prev_cookie: u32,
-        reason_utf8: *const c_char,
-    ) -> u32;
+    pub fn qt_hotspot(ssid: *const c_char, len: usize, psk: *const c_char, size: usize) -> c_int;
+    pub fn qt_notif_inhibit(enable: bool, prev_cookie: u32, reason_utf8: *const c_char) -> u32;
+    pub fn qt_idle_inhibitor() -> c_int;
     pub fn qt_screensaver_inhibit(enable: bool, prev_cookie: u32) -> u32;
-    pub fn qt_kde_register_notif_watcher(out_suppress_cookie: *mut u32) -> bool;
+    pub fn qt_kde_register_notif_watcher(names: *mut c_char, cap: usize) -> bool;
     pub fn qt_kde_invoke_notif_action(dbus_id: u32, action_key_utf8: *const c_char);
     pub fn qt_setup_kwin_watcher(js_file_path_utf8: *const c_char) -> bool;
     pub fn qt_sync_kglobalaccel_shortcuts(json_utf8: *const c_char);
@@ -104,14 +114,20 @@ extern "C" {
         initial_json_ptr: *const c_char,
         initial_json_len: usize,
         use_layer_shell: bool,
-        on_ready_cb: extern "C" fn(*mut std::ffi::c_void),
+        wake: c_int,
+        on_ready_cb: unsafe extern "C" fn(*mut std::ffi::c_void),
     ) -> c_int;
 }
 
 pub fn push_patch_to_qt(sig_mask: u32, task_switch_dir: i32, patch: &serde_json::Value) {
     let s = serde_json::to_string(patch).unwrap_or_else(|_| "{}".to_string());
     unsafe {
-        qt_bridge_push_patch(sig_mask, task_switch_dir, s.as_ptr() as *const c_char, s.len());
+        qt_bridge_push_patch(
+            sig_mask,
+            task_switch_dir,
+            s.as_ptr() as *const c_char,
+            s.len(),
+        );
     }
 }
 
@@ -125,4 +141,75 @@ pub fn stop_qt_timer(timer_id: i32) {
     unsafe {
         qt_bridge_stop_timer(timer_id);
     }
+}
+
+/// Origin in native root coordinates, size in Qt logical pixels.
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct ScreenGeometry {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale: f64,
+}
+
+impl ScreenGeometry {
+    pub fn cursor(
+        self,
+        p: &crate::proc_monitor::X11PointerPosition,
+        grabbed: bool,
+    ) -> Option<(f64, f64)> {
+        if self.width <= 0.0 || self.height <= 0.0 || self.scale <= 0.0 {
+            return None;
+        }
+        let (x, y) = (f64::from(p.x), f64::from(p.y));
+        let (x, y) = if grabbed {
+            let (w, h) = (f64::from(p.width), f64::from(p.height));
+            if w <= 0.0 || h <= 0.0 {
+                return None;
+            }
+            // Same aspect fit as the Gamescope input helper (letterbox/pillarbox).
+            let fit = (self.width / w).min(self.height / h);
+            (
+                (x - w / 2.0) * fit + self.width / 2.0,
+                (y - h / 2.0) * fit + self.height / 2.0,
+            )
+        } else {
+            ((x - self.x) / self.scale, (y - self.y) / self.scale)
+        };
+        ((0.0..self.width).contains(&x) && (0.0..self.height).contains(&y))
+            .then_some((x - self.width / 2.0, y))
+    }
+}
+
+#[test]
+fn cursor_tracks_the_island_monitor_and_nested_content_rect() {
+    use crate::proc_monitor::X11PointerPosition;
+    let screen = ScreenGeometry {
+        x: 1920.,
+        y: 200.,
+        width: 1280.,
+        height: 720.,
+        scale: 1.5,
+    };
+    let mut p = X11PointerPosition {
+        x: 2880,
+        y: 215,
+        width: 3840,
+        height: 1280,
+        buttons: 0,
+        child_window: 0,
+    };
+    assert_eq!(screen.cursor(&p, false), Some((0., 10.)));
+    p.x = 960;
+    assert_eq!(screen.cursor(&p, false), None);
+    p.width = 1920;
+    p.height = 1200;
+    p.y = 0;
+    assert_eq!(screen.cursor(&p, true), Some((0., 0.)));
+    p.width = 1920;
+    p.height = 800;
+    let (_, y) = screen.cursor(&p, true).unwrap();
+    assert!((y - 93.333333).abs() < 0.001);
 }

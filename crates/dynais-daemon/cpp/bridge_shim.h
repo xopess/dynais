@@ -70,6 +70,7 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(bool desktopFocused READ desktopFocused NOTIFY stateChanged)
     Q_PROPERTY(bool desktopTypeSearch READ desktopTypeSearch NOTIFY configChanged)
     Q_PROPERTY(bool searchForced READ searchForced NOTIFY stateChanged)
+    Q_PROPERTY(bool searchFocusAllowed READ searchFocusAllowed NOTIFY stateChanged)
     Q_PROPERTY(double fsCursorX READ fsCursorX NOTIFY fsCursorChanged)
     Q_PROPERTY(double fsCursorY READ fsCursorY NOTIFY fsCursorChanged)
     Q_PROPERTY(bool fsCursorVisible READ fsCursorVisible NOTIFY fsCursorChanged)
@@ -98,12 +99,11 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(QString notifIconUrl READ notifIconUrl NOTIFY stateChanged)
     Q_PROPERTY(int notifDbusId READ notifDbusId NOTIFY stateChanged)
     Q_PROPERTY(QVariantList notifActions READ notifActions NOTIFY stateChanged)
-    Q_PROPERTY(bool notifClickActivate READ notifClickActivate NOTIFY configChanged)
     Q_PROPERTY(QString sudoPromptTitle READ sudoPromptTitle NOTIFY stateChanged)
     Q_PROPERTY(QString sudoPromptSubtitle READ sudoPromptSubtitle NOTIFY stateChanged)
     Q_PROPERTY(QString sudoPromptError READ sudoPromptError NOTIFY stateChanged)
     Q_PROPERTY(bool sudoPromptBusy READ sudoPromptBusy NOTIFY stateChanged)
-    Q_PROPERTY(bool distroUpdateRunning READ distroUpdateRunning NOTIFY stateChanged)
+    Q_PROPERTY(bool notifClickActivate READ notifClickActivate NOTIFY configChanged)
 
     // Media & Multi-Task Dynamic Island
     Q_PROPERTY(bool hasMedia READ hasMedia NOTIFY mediaChanged)
@@ -146,7 +146,6 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(bool darkTheme READ darkTheme NOTIFY systemChanged)
     Q_PROPERTY(bool hotspotOn READ hotspotOn NOTIFY systemChanged)
     Q_PROPERTY(QString hotspotSsid READ hotspotSsid NOTIFY systemChanged)
-    Q_PROPERTY(QString hotspotPassword READ hotspotPassword NOTIFY systemChanged)
     Q_PROPERTY(QString hotspotError READ hotspotError NOTIFY systemChanged)
     Q_PROPERTY(bool hotspotBusy READ hotspotBusy NOTIFY systemChanged)
     Q_PROPERTY(bool nightLightOn READ nightLightOn NOTIFY systemChanged)
@@ -191,6 +190,7 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(QString defaultCcTab READ defaultCcTab NOTIFY configChanged)
     Q_PROPERTY(bool showShortcutLabels READ showShortcutLabels NOTIFY configChanged)
     Q_PROPERTY(bool showCcTileLabels READ showCcTileLabels NOTIFY configChanged)
+    Q_PROPERTY(bool ccIconNavigation READ ccIconNavigation NOTIFY configChanged)
     Q_PROPERTY(QString ccBtnAnim READ ccBtnAnim NOTIFY configChanged)
     Q_PROPERTY(int ccBtnAnimSpeedMs READ ccBtnAnimSpeedMs NOTIFY configChanged)
     Q_PROPERTY(QVariantList displayOutputs READ displayOutputs NOTIFY displayListChanged)
@@ -215,6 +215,9 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(double bgOpacity READ bgOpacity NOTIFY configChanged)
     Q_PROPERTY(QString accentColor READ accentColor NOTIFY configChanged)
     Q_PROPERTY(QString textColor READ textColor NOTIFY configChanged)
+    Q_PROPERTY(bool rtl READ rtl NOTIFY configChanged)
+    Q_PROPERTY(int visualizerBars READ visualizerBars NOTIFY configChanged)
+    Q_PROPERTY(QString monitorFollow READ monitorFollow NOTIFY configChanged)
     Q_PROPERTY(int fontSize READ fontSize NOTIFY configChanged)
     Q_PROPERTY(bool reduceMotion READ reduceMotion NOTIFY configChanged)
     Q_PROPERTY(double screenRefreshRate READ screenRefreshRate NOTIFY screenRefreshRateChanged)
@@ -285,6 +288,7 @@ public:
     bool gamescopeCursorVisible() const;
     bool desktopFocused() const { return boolProp(QStringLiteral("desktopFocused")); }
     bool desktopTypeSearch() const { return boolProp(QStringLiteral("desktopTypeSearch"), true); }
+    bool searchFocusAllowed() const { return boolProp(QStringLiteral("searchFocusAllowed")); }
     bool searchForced() const { return boolProp(QStringLiteral("searchForced")); }
     double fsCursorX() const { return dblProp(QStringLiteral("fsCursorX")); }
     double fsCursorY() const { return dblProp(QStringLiteral("fsCursorY")); }
@@ -313,12 +317,11 @@ public:
     QString notifIconUrl() const { return strProp(QStringLiteral("notifIconUrl")); }
     int notifDbusId() const { return intProp(QStringLiteral("notifDbusId")); }
     QVariantList notifActions() const { return listProp(QStringLiteral("notifActions")); }
-    bool notifClickActivate() const { return boolProp(QStringLiteral("notifClickActivate"), true); }
     QString sudoPromptTitle() const { return strProp(QStringLiteral("sudoPromptTitle")); }
     QString sudoPromptSubtitle() const { return strProp(QStringLiteral("sudoPromptSubtitle")); }
     QString sudoPromptError() const { return strProp(QStringLiteral("sudoPromptError")); }
     bool sudoPromptBusy() const { return boolProp(QStringLiteral("sudoPromptBusy")); }
-    bool distroUpdateRunning() const { return boolProp(QStringLiteral("distroUpdateRunning")); }
+    bool notifClickActivate() const { return boolProp(QStringLiteral("notifClickActivate"), true); }
 
     bool hasMedia() const { return boolProp(QStringLiteral("hasMedia")); }
     bool isPlaying() const { return boolProp(QStringLiteral("isPlaying")); }
@@ -359,7 +362,6 @@ public:
     bool darkTheme() const { return boolProp(QStringLiteral("darkTheme"), true); }
     bool hotspotOn() const { return boolProp(QStringLiteral("hotspotOn")); }
     QString hotspotSsid() const { return strProp(QStringLiteral("hotspotSsid"), QStringLiteral("DynaIS-Hotspot")); }
-    QString hotspotPassword() const { return strProp(QStringLiteral("hotspotPassword")); }
     QString hotspotError() const { return strProp(QStringLiteral("hotspotError")); }
     bool hotspotBusy() const { return boolProp(QStringLiteral("hotspotBusy")); }
     bool nightLightOn() const { return boolProp(QStringLiteral("nightLightOn")); }
@@ -403,6 +405,7 @@ public:
     QString defaultCcTab() const { return strProp(QStringLiteral("defaultCcTab"), QStringLiteral("controls")); }
     bool showShortcutLabels() const { return boolProp(QStringLiteral("showShortcutLabels"), true); }
     bool showCcTileLabels() const { return boolProp(QStringLiteral("showCcTileLabels"), true); }
+    bool ccIconNavigation() const { return boolProp(QStringLiteral("ccIconNavigation"), false); }
     QString ccBtnAnim() const { return strProp(QStringLiteral("ccBtnAnim"), QStringLiteral("bounce")); }
     int ccBtnAnimSpeedMs() const { return intProp(QStringLiteral("ccBtnAnimSpeedMs"), 240); }
     QVariantList displayOutputs() const { return listProp(QStringLiteral("displayOutputs")); }
@@ -426,6 +429,9 @@ public:
     double bgOpacity() const { return dblProp(QStringLiteral("bgOpacity"), 0.95); }
     QString accentColor() const { return strProp(QStringLiteral("accentColor"), QStringLiteral("#89b4fa")); }
     QString textColor() const { return strProp(QStringLiteral("textColor"), QStringLiteral("#f8fafc")); }
+    bool rtl() const { return boolProp(QStringLiteral("rtl")); }
+    int visualizerBars() const { return intProp(QStringLiteral("visualizerBars"), 14); }
+    QString monitorFollow() const { return strProp(QStringLiteral("monitorFollow"),QStringLiteral("focused")); }
     int fontSize() const { return intProp(QStringLiteral("fontSize"), 11); }
     bool reduceMotion() const { return boolProp(QStringLiteral("reduceMotion")); }
     double screenRefreshRate() const { return m_refreshRate; }
@@ -444,6 +450,7 @@ public:
     Q_INVOKABLE void setInputRegion(int x, int y, int w, int h);
     Q_INVOKABLE void setFullscreen(bool isFs);
     Q_INVOKABLE void setFullscreenInfo(bool isFs, const QString &winClass);
+    void setFocusedOutput(const QString &name, int x, int y, bool nativePixels = false);
     void setKWinFullscreenInfo(bool isFs, const QString &winClass, const QString &window, int pid, bool inZone);
     void setGnomeFullscreenInfo(bool isFs, const QString &winClass, const QString &window, int pid, bool inZone);
     void setGnomeBridgeDisabled();
@@ -584,6 +591,7 @@ private slots:
     void mediaOwnerChanged(const QString &name, const QString &oldOwner, const QString &newOwner);
     void mediaUpdated();
     void updateScreenRefreshRate();
+    void refreshMutterRate();
     void scheduleLayerSurfaceRecovery();
     void onKGlobalAccelPressed(const QString &componentUnique, const QString &actionUnique, qlonglong timestamp);
     void onKdeBrightnessChanged(int value);
@@ -594,6 +602,7 @@ private:
     void callRust(const char *method, const QVariantList &args = QVariantList());
     QScreen *preferredScreen() const;
     QString m_primaryOutput;
+    QString m_focusedOutput;
     void syncMediaTimer();
     bool m_mediaWatchStarted = false;
     void syncGamescopeInput();
@@ -609,6 +618,9 @@ private:
     bool m_sawScreenLoss = false;
     bool m_layerRecoverPending = false;
     double m_refreshRate = 60.0;
+    double m_mutterPrimaryHz = 0.0;
+    quint64 m_mutterRequest = 0;
+    QString m_refreshOutput;
     int m_screenGeomX = 0;
     int m_screenGeomY = 0;
     int m_screenGeomW = 1920;
@@ -633,6 +645,7 @@ class KWinDBusAdapter : public QObject {
 public:
     explicit KWinDBusAdapter(DynaisQtBridge *bridge) : QObject(bridge), m_bridge(bridge) {}
 public slots:
+    void setFocusedOutput(const QString &name, int x, int y) { m_bridge->setFocusedOutput(name, x, y); }
     void setFullscreen(bool isFs) { m_bridge->setFullscreen(isFs); }
     void setFullscreenInfo(bool isFs, const QString &winClass) { m_bridge->setFullscreenInfo(isFs, winClass); }
     void setKWinFullscreenInfo(bool isFs, const QString &winClass, const QString &window, int pid, bool inZone) {

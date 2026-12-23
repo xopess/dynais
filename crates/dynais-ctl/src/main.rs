@@ -1,9 +1,6 @@
 use std::env;
-use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process;
-use std::time::Duration;
 
 use dynais_core::config::{
     create_quick_backup, export_backup_to_file, load_config, load_shortcuts_raw, socket_path,
@@ -12,29 +9,96 @@ use dynais_core::updater::check_github_update;
 use dynais_core::APP_VERSION;
 
 fn send_cmd(line: &str) -> Result<String, String> {
-    let clean: String = line.chars().filter(|&c| c != '\r' && c != '\n').collect();
-    let sock = socket_path();
-    let mut stream = UnixStream::connect(&sock)
-        .map_err(|e| format!("DynaIS soketine bağlanılamadı ({}): {}", sock.display(), e))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    stream
-        .write_all(format!("{}\n", clean).as_bytes())
-        .map_err(|e| e.to_string())?;
-    let mut buf = [0u8; 1024];
-    let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
-    Ok(String::from_utf8_lossy(&buf[..n]).trim().to_string())
+    dynais_core::ipc::request(&socket_path(), line).map_err(|e| format!("DynaIS IPC: {e}"))
+}
+
+const USAGE:&str="dynais-ctl ping | toggle | restart | search [text] | open controls|calendar|tasks|apps|notifications
+dynais-ctl notify <title> <message> | show volume|brightness|battery <value> [charging|discharging]
+dynais-ctl progress-preview | dnd-glow [#RRGGBB [#RRGGBB]]
+dynais-ctl backup [file] | check-update [owner/repo] | install-update | version";
+
+fn control_message(cmd: &str, args: &[String]) -> Option<String> {
+    match cmd {
+        "restart" if args.is_empty() => Some("RESTART".into()),
+        "progress-preview" if args.is_empty() => Some("PROGRESS_PREVIEW".into()),
+        "dnd-glow"
+            if args.len() <= 2
+                && args
+                    .iter()
+                    .all(|color| dynais_core::security::is_valid_hex_color(color)) =>
+        {
+            let mut line = String::from("DND_GLOW");
+            for color in args {
+                line.push('\t');
+                line.push_str(color.trim());
+            }
+            Some(line)
+        }
+        _ => None,
+    }
+}
+
+// The installer must outlive the daemon restart to verify health and roll back.
+fn install_update() -> Result<String, String> {
+    let cfg = load_config();
+    if cfg.github_repo != dynais_core::DEFAULT_GITHUB_REPO {
+        return Err("Only the official signed DynaIS release channel supports installation".into());
+    }
+    if option_env!("DYNAIS_RELEASE_KEY").is_none() {
+        return Err(
+            "No pinned release key. Use a trusted manual upgrade or the package manager.".into(),
+        );
+    }
+    if send_cmd("VERSION")?.split_whitespace().next() != Some(APP_VERSION) {
+        return Err("Daemon and dynais-ctl versions differ".into());
+    }
+    let release = check_github_update(&cfg.github_repo, APP_VERSION)?;
+    if !release.has_update {
+        return Ok(format!("DynaIS v{APP_VERSION} is current"));
+    }
+    dynais_core::updater::installation_policy(&release)?;
+    dynais_core::updater::install_github_update(&release, &cfg, &load_shortcuts_raw(), false)?;
+    Ok(format!("Installed DynaIS {}", release.tag_name))
 }
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|v| !dynais_core::ipc::field_ok(v)) {
+        eprintln!("Geçersiz IPC alanı");
+        process::exit(2);
+    }
     if args.is_empty() {
-        println!("Kullanım: dynais-ctl [ping | toggle | search [metin] | open controls|calendar|tasks|apps|notifications | notify <başlık> <mesaj> | show volume|brightness|battery <değer> | backup [dosya] | check-update [owner/repo] | version]");
+        eprintln!("{USAGE}");
         process::exit(1);
     }
 
     let cmd = args[0].to_ascii_lowercase();
     match cmd.as_str() {
+        "--help" | "-h" | "help" => println!("{USAGE}"),
+        "install-update" if args.len() == 1 => match install_update() {
+            Ok(message) => println!("{message}"),
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        },
+        "restart" | "progress-preview" | "dnd-glow" => {
+            let Some(line) = control_message(&cmd, &args[1..]) else {
+                eprintln!("{USAGE}");
+                process::exit(2);
+            };
+            match send_cmd(&line) {
+                Ok(reply) if reply == "OK" => {}
+                Ok(_) => {
+                    eprintln!("Unexpected daemon response");
+                    process::exit(1);
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    process::exit(1);
+                }
+            }
+        }
         "version" | "--version" | "-v" => {
             println!("dynais-ctl v{}", APP_VERSION);
         }
@@ -52,8 +116,16 @@ fn main() {
             }
         }
         "search" => {
-            let q = if args.len() >= 2 { args[1..].join(" ") } else { String::new() };
-            let msg = if q.is_empty() { "SEARCH".to_string() } else { format!("SEARCH\t{}", q) };
+            let q = if args.len() >= 2 {
+                args[1..].join(" ")
+            } else {
+                String::new()
+            };
+            let msg = if q.is_empty() {
+                "SEARCH".to_string()
+            } else {
+                format!("SEARCH\t{}", q)
+            };
             if let Err(e) = send_cmd(&msg) {
                 eprintln!("{}", e);
                 process::exit(1);
@@ -135,5 +207,32 @@ fn main() {
             eprintln!("Geçersiz komut veya eksik parametre. 'dynais-ctl' yazarak kullanımı görün.");
             process::exit(1);
         }
+    }
+}
+
+#[test]
+fn reject_protocol_separators() {
+    for v in ["a\tb", "a\rb", "a\nb", "a\0b"] {
+        assert!(!dynais_core::ipc::field_ok(v));
+    }
+}
+
+#[test]
+fn previews_validate_fields_and_arity() {
+    assert_eq!(control_message("restart", &[]).as_deref(), Some("RESTART"));
+    assert_eq!(
+        control_message("progress-preview", &[]).as_deref(),
+        Some("PROGRESS_PREVIEW")
+    );
+    assert_eq!(
+        control_message("dnd-glow", &[]).as_deref(),
+        Some("DND_GLOW")
+    );
+    assert_eq!(
+        control_message("dnd-glow", &["#aBCd00".into(), "#000000".into()]).as_deref(),
+        Some("DND_GLOW\t#aBCd00\t#000000")
+    );
+    for cmd in ["dnd-glow", "restart", "progress-preview", "install-update"] {
+        assert!(control_message(cmd, &["bad".into()]).is_none());
     }
 }

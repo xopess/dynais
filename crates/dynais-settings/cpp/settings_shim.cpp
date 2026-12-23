@@ -1,3 +1,4 @@
+#include "../../bridge_lifetime.h"
 #include "settings_shim.h"
 
 #include <mutex>
@@ -21,6 +22,12 @@
 #include <QQmlContext>
 #include <QQuickWindow>
 #include <QThread>
+#include <QMessageBox>
+#include <QCheckBox>
+#include <QVBoxLayout>
+#include <QScrollArea>
+#include <QDialogButtonBox>
+#include <QLabel>
 #include <QTimer>
 #include <QUrl>
 
@@ -57,6 +64,49 @@ void SettingsQtBridge::applyPatch(const QByteArray &jsonBytes) {
         if (err.error == QJsonParseError::NoError && doc.isObject()) {
             const QVariantMap patch = doc.object().toVariantMap();
             for (auto it = patch.constBegin(); it != patch.constEnd(); ++it) {
+                if (it.key() == QStringLiteral("restorePreview")) {
+                    const auto preview=it.value().toMap();
+                    const auto items=preview.value("shortcuts").toList();
+                    auto *dlg=new QDialog;
+                    dlg->setAttribute(Qt::WA_DeleteOnClose);
+                    dlg->setWindowModality(Qt::ApplicationModal);
+                    dlg->setWindowTitle("DynaIS — Restore / Geri yükle");
+                    auto *layout=new QVBoxLayout(dlg);
+                    const bool tr=cfg().value("language").toString()=="tr";
+                    layout->addWidget(new QLabel(tr ?
+                        "Ayarlar geri yüklensin mi? Güncelleme tercihleri korunacak.\nYalnız güvendiğiniz komutları seçin. Seçilenler mevcut listeyi değiştirir." :
+                        "Restore preferences? Update policy is preserved.\nOnly select trusted commands. Selected entries replace your current list."));
+                    if (preview.value("themes").toBool())
+                        layout->addWidget(new QLabel(tr?"Özel temalar değiştirilecek.":"Custom themes will be replaced."));
+                    if (preview.value("layout").toBool())
+                        layout->addWidget(new QLabel(tr?"Kontrol Merkezi düzeni değiştirilecek.":"Control Center layout will be replaced."));
+                    auto *area=new QScrollArea;
+                    auto *content=new QWidget;
+                    auto *rows=new QVBoxLayout(content);
+                    QList<QCheckBox*> boxes;
+                    for (const auto &v:items) {
+                        auto *box=new QCheckBox(tr?"Bu komutu içe aktar":"Import this command");
+                        auto *label=new QLabel(v.toMap().value("cmd").toString());
+                        label->setTextFormat(Qt::PlainText);
+                        label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+                        rows->addWidget(label);rows->addWidget(box);boxes.append(box);
+                    }
+                    area->setWidget(content);area->setWidgetResizable(true);layout->addWidget(area);
+                    auto *clear=new QCheckBox(tr?"Mevcut kısayolların tümünü sil":"Clear all existing shortcuts");
+                    clear->setVisible(!preview.value("shortcuts").isNull() && items.isEmpty());
+                    layout->addWidget(clear);
+                    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
+                    layout->addWidget(buttons);
+                    connect(buttons,&QDialogButtonBox::accepted,dlg,&QDialog::accept);
+                    connect(buttons,&QDialogButtonBox::rejected,dlg,&QDialog::reject);
+                    connect(dlg,&QDialog::finished,this,[this,boxes,clear,id=preview.value("id")](int result){
+                        QVariantList selected;
+                        for(int i=0;i<boxes.size();++i) if(boxes[i]->isChecked()) selected.append(i);
+                        callRust("confirmRestore",{id,result==QDialog::Accepted,selected,clear->isChecked()});
+                    });
+                    dlg->resize(580,370);dlg->open();
+                    continue;
+                }
                 if (m_props.value(it.key()) == it.value()) continue;
                 m_props.insert(it.key(), it.value());
                 const int index = staticMetaObject.indexOfProperty(it.key().toLatin1().constData());
@@ -170,13 +220,19 @@ void SettingsQtBridge::restartService() {
 void SettingsQtBridge::checkUpdate() { callRust("checkUpdate"); }
 void SettingsQtBridge::installUpdate() { callRust("installUpdate"); }
 void SettingsQtBridge::sendPreviewCmd(const QString &cmd, const QString &a1, const QString &a2) {
+    // Rust queues the current snapshot and the preview as one ordered operation.
+    m_saveTimer.stop();
     callRust("sendPreviewCmd", {cmd, a1, a2});
 }
 
 extern "C" {
 
-void qt_settings_push_patch(const char *json_ptr, size_t json_len) {
-    QByteArray bytes(json_ptr ? json_ptr : "", static_cast<qsizetype>(json_len));
+void qt_settings_push_patch(const char *json_ptr, size_t json_len) noexcept try {
+    dynais::Lease lease;
+    if (!lease.valid) return;
+    auto copy=dynais::copyBytes(json_ptr,json_len);
+    if(!copy) return;
+    const auto &bytes=*copy;
     std::unique_lock lock(g_bridge_mutex);
     auto *bridge = g_settings_bridge;
     if (!bridge) return;
@@ -187,30 +243,36 @@ void qt_settings_push_patch(const char *json_ptr, size_t json_len) {
         QMetaObject::invokeMethod(bridge, [bridge, bytes]() { bridge->applyPatch(bytes); },
                                   Qt::QueuedConnection);
     }
-}
+} catch (...) { return; }
 
-void qt_settings_apps_ready() {
+void qt_settings_apps_ready() noexcept try {
+    dynais::Lease lease;
+    if (!lease.valid) return;
     std::lock_guard lock(g_bridge_mutex);
     if (auto *bridge = g_settings_bridge) {
         QMetaObject::invokeMethod(bridge, &SettingsQtBridge::publishInstalledApps, Qt::QueuedConnection);
     }
-}
+} catch (...) { return; }
 
-void qt_settings_defer_save() {
-    if (g_settings_bridge) g_settings_bridge->deferSave();
-}
+void qt_settings_defer_save() noexcept try {
+    dynais::Lease lease;
+    if (!lease.valid) return;
+    if (auto *b=g_settings_bridge) {
+        if (b->thread()==QThread::currentThread()) b->deferSave();
+        else QMetaObject::invokeMethod(b,&SettingsQtBridge::deferSave,Qt::QueuedConnection);
+    }
+} catch (...) { return; }
 
-void qt_settings_raise_window(const char *token_ptr, size_t token_len) {
-    if (!g_settings_window) return;
-    QByteArray token = (token_ptr && token_len > 0)
-        ? QByteArray(token_ptr, static_cast<qsizetype>(token_len))
-        : QByteArray();
-    QMetaObject::invokeMethod(
-        g_settings_window,
+void qt_settings_raise_window(const char *token_ptr, size_t token_len) noexcept try {
+    dynais::Lease lease;
+    if (!lease.valid) return;
+    auto copy=dynais::copyBytes(token_ptr,token_len,512);
+    if(!copy || !g_settings_bridge) return;
+    auto token=std::move(*copy);
+    QMetaObject::invokeMethod(g_settings_bridge,
         [token]() {
             if (!g_settings_window) return;
             if (!token.isEmpty()) {
-                qputenv("XDG_ACTIVATION_TOKEN", token);
                 g_settings_window->showNormal();
                 g_settings_window->raise();
                 g_settings_window->requestActivate();
@@ -228,7 +290,7 @@ void qt_settings_raise_window(const char *token_ptr, size_t token_len) {
         },
         Qt::QueuedConnection
     );
-}
+} catch (...) { return; }
 
 int qt_run_settings_app(
     int argc,
@@ -238,9 +300,13 @@ int qt_run_settings_app(
     const char *initial_json_ptr,
     size_t initial_json_len,
     const unsigned char *icon_png_ptr,
-    size_t icon_png_len
-) {
+    size_t icon_png_len, int wake
+) noexcept try {
+    auto initial=dynais::copyBytes(initial_json_ptr,initial_json_len);
+    if(!initial || initial->isEmpty() || argc<=0 || !argv || argv[argc] || (!icon_png_ptr && icon_png_len)
+       || icon_png_len>std::numeric_limits<uint>::max()) return 1;
     QApplication app(argc, argv);
+    dynais::observeShutdown(app,wake);
     app.setApplicationName(QStringLiteral("dynais-settings"));
     app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "4.0.0"));
     app.setDesktopFileName(QStringLiteral("dynais-settings"));
@@ -262,14 +328,16 @@ int qt_run_settings_app(
 
     SettingsQtBridge bridge(rust_ctx);
     setSettingsBridge(&bridge);
-    bridge.applyPatch(QByteArray(initial_json_ptr, static_cast<qsizetype>(initial_json_len)));
+    bridge.applyPatch(*initial);
+    initial.reset();
 
     QQmlApplicationEngine engine;
+    struct Reset { ~Reset(){g_settings_window=nullptr; setSettingsBridge(nullptr);} } reset;
+    dynais::Lifetime lifetime;
     engine.rootContext()->setContextProperty(QStringLiteral("Settings"), &bridge);
     engine.load(QUrl(QStringLiteral("qrc:/dynais-settings/settings.qml")));
 
     if (engine.rootObjects().isEmpty()) {
-        setSettingsBridge(nullptr);
         return 1;
     }
 
@@ -281,11 +349,11 @@ int qt_run_settings_app(
     }
 
     int code = app.exec();
-    g_settings_window = nullptr;
-    setSettingsBridge(nullptr);
     return code;
-}
+} catch (...) { return 1; }
 
 } // extern "C"
 
 #include "moc_settings_shim.cpp"
+
+#include "dynais_bytecode.h"

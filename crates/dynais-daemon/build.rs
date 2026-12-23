@@ -1,98 +1,51 @@
-use std::{env, fs};
+#[path = "../qml_resources.rs"]
+mod qml_resources;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::{env, fs};
 
-fn find_qt_tool(name: &str, env_key: &str) -> PathBuf {
-    if let Ok(m) = env::var(env_key) {
-        let p = PathBuf::from(&m);
-        if p.is_file() {
-            return p;
-        }
-    }
-    // Qt's host tools move between bin and libexec depending on the distribution.
-    let find_in = |dir: &str| {
-        [
-            Path::new(dir).join(name),
-            Path::new(dir).join("bin").join(name),
-            Path::new(dir).join("libexec").join(name),
-        ]
-        .into_iter()
-        .find(|tool| tool.is_file())
-    };
-    for var in ["libexecdir", "host_bins", "bindir"] {
-        if let Ok(out) = Command::new("pkg-config")
-            .args([&format!("--variable={var}"), "Qt6Core"])
-            .output()
-        {
-            let dir = String::from_utf8_lossy(&out.stdout);
-            if out.status.success() && !dir.trim().is_empty() {
-                if let Some(tool) = find_in(dir.trim()) {
-                    return tool;
-                }
-            }
-        }
-    }
-    for dir in [
-        "/usr/lib/qt6",
-        "/usr/lib64/qt6",
-        "/usr/libexec/qt6",
-        "/usr/lib/x86_64-linux-gnu/qt6",
-        "/usr/lib/aarch64-linux-gnu/qt6",
-    ] {
-        if let Some(tool) = find_in(dir) {
-            return tool;
-        }
-    }
-    let suffixed = Path::new("/usr/bin").join(format!("{name}-qt6"));
-    if suffixed.is_file() {
-        return suffixed;
-    }
-    PathBuf::from(name)
-}
-
-fn x11_qml(source: &str) -> String {
-    let mut fallback = source.replace("import org.kde.layershell 1.0 as LayerShell\n", "");
-    let mut out_lines = Vec::new();
-    let mut skipping_kb_block = false;
-    for line in fallback.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("LayerShell.Window.keyboardInteractivity:") {
-            skipping_kb_block = true;
-            continue;
-        }
-        if skipping_kb_block {
-            if trimmed.starts_with("LayerShell.Window.scope:") {
-                skipping_kb_block = false;
-            }
-            continue;
-        }
-        if trimmed.starts_with("LayerShell.Window.") {
-            continue;
-        }
-        out_lines.push(line);
-    }
-    fallback = out_lines.join("\n") + "\n";
-    fallback.replace(
-        "flags: Qt.FramelessWindowHint",
-        "x: Bridge.screenGeomX + Math.round((Bridge.screenGeomW - width) / 2)\n    y: Bridge.screenGeomY + (Bridge.fullscreenActive ? 0 : Bridge.screenTopInset)\n    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.BypassWindowManagerHint | (Bridge.fullscreenActive ? Qt.WindowDoesNotAcceptFocus : 0) | (Bridge.gamePointerGrabbed ? Qt.WindowTransparentForInput : 0)",
-    )
-}
+#[path = "../qt_build.rs"]
+mod qt_build;
+use qt_build::{find_qt_tool, pkg_config_flags};
 
 fn build_qml_resources(out: &Path) {
-    let source = fs::read_to_string("qml/main.qml").expect("Failed to read main QML");
-    fs::copy("qml/progress.frag.qsb", out.join("progress.frag.qsb")).expect("Failed to stage progress shader");
-    fs::write(out.join("main.qml"), &source).expect("Failed to stage main QML");
-    fs::write(out.join("fallback.qml"), x11_qml(&source)).expect("Failed to stage X11 QML");
-    fs::write(
-        out.join("dynais_qml.qrc"),
-        r#"<RCC><qresource prefix="/dynais">
-    <file>main.qml</file>
-    <file>fallback.qml</file>
-    <file>progress.frag.qsb</file>
-</qresource></RCC>"#,
-    )
-    .expect("Failed to write the QML resource manifest");
-
+    println!("cargo:rerun-if-changed=qml/progress.frag");
+    let qsb = find_qt_tool("qsb", "QT_QSB");
+    let shader = out.join("progress.frag.qsb");
+    match Command::new(&qsb).arg("--help").output() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::copy("qml/progress.frag.qsb", &shader).expect("stage bundled shader");
+        }
+        Ok(info) => {
+            let help = String::from_utf8_lossy(&info.stdout);
+            let mut cmd = Command::new(&qsb);
+            if help.contains("--qt6") {
+                cmd.arg("--qt6");
+            } else {
+                cmd.args(["--glsl", "100 es,120,150", "--hlsl", "50", "--msl", "12"]);
+            }
+            if help.contains("--qsbversion") {
+                cmd.args(["--qsbversion", "64"]);
+            }
+            assert!(
+                cmd.arg("-o")
+                    .arg(shader)
+                    .arg("qml/progress.frag")
+                    .status()
+                    .expect("run Qt qsb")
+                    .success(),
+                "Qt shader compilation failed"
+            );
+        }
+        Err(err) => panic!("cannot run {qsb:?}: {err}"),
+    }
+    let manifest = qml_resources::stage(
+        out,
+        "dynais",
+        &find_qt_tool("qmlcachegen", "QT_QMLCACHEGEN"),
+        &["progress.frag.qsb"],
+    );
+    fs::write(out.join("dynais_qml.qrc"), manifest).expect("write QML resource manifest");
     let rcc = find_qt_tool("rcc", "QT_RCC");
     let status = Command::new(&rcc)
         .current_dir(out)
@@ -109,73 +62,82 @@ fn build_qml_resources(out: &Path) {
     assert!(status.success(), "Qt 6 rcc failed on DynaIS QML resources");
 }
 
-fn pkg_config_flags(pkgs: &[&str]) -> (Vec<String>, Vec<String>) {
-    let cflags_out = Command::new("pkg-config")
-        .arg("--cflags")
-        .args(pkgs)
-        .output()
-        .expect("Failed to execute pkg-config --cflags for Qt6 modules");
-    if !cflags_out.status.success() {
-        panic!(
-            "pkg-config could not find Qt6 development headers ({:?}): {}",
-            pkgs,
-            String::from_utf8_lossy(&cflags_out.stderr)
-        );
-    }
-    let libs_out = Command::new("pkg-config")
-        .arg("--libs")
-        .args(pkgs)
-        .output()
-        .expect("Failed to execute pkg-config --libs for Qt6 modules");
-
-    let cflags = String::from_utf8_lossy(&cflags_out.stdout)
-        .split_whitespace()
-        .map(String::from)
-        .collect();
-    let libs = String::from_utf8_lossy(&libs_out.stdout)
-        .split_whitespace()
-        .map(String::from)
-        .collect();
-    (cflags, libs)
-}
-
 fn main() {
+    qt_build::track_environment();
+    println!("cargo:rerun-if-changed=../bridge_lifetime.h");
     println!("cargo:rerun-if-changed=cpp/bridge_shim.h");
     println!("cargo:rerun-if-changed=cpp/bridge_shim.cpp");
     println!("cargo:rerun-if-changed=cpp/gamescope_input.cpp");
+    println!("cargo:rerun-if-changed=cpp/display_test_session.cpp");
     println!("cargo:rerun-if-changed=qml/main.qml");
     println!("cargo:rerun-if-changed=qml/progress.frag.qsb");
-    println!("cargo:rerun-if-env-changed=QT_MOC");
-    println!("cargo:rerun-if-env-changed=QT_RCC");
 
-    let qt_pkgs = ["Qt6Core", "Qt6Gui", "Qt6Qml", "Qt6Quick", "Qt6DBus", "xcb"];
+    let qt_pkgs = ["Qt6Core", "Qt6Gui", "Qt6Qml", "Qt6Quick", "Qt6DBus"];
     let (mut cflags, mut libs) = pkg_config_flags(&qt_pkgs);
-    let gio = Command::new("pkg-config").args(["--exists", "gio-2.0"]).status().is_ok_and(|s| s.success());
+    println!("cargo:rerun-if-env-changed=DYNAIS_NO_X11");
+    println!("cargo:rerun-if-env-changed=DYNAIS_NO_GIO");
+    let has = |name: &str| {
+        qt_build::pkg_config()
+            .args(["--exists", name])
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let x11 = env::var_os("DYNAIS_NO_X11").is_none();
+    let xcb = x11 && has("xcb");
+    let gamescope = x11 && has("x11") && has("xfixes");
+    if xcb {
+        let (inc, link) = pkg_config_flags(&["xcb"]);
+        cflags.extend(inc);
+        libs.extend(link);
+    }
+    if gamescope {
+        let (inc, link) = pkg_config_flags(&["x11", "xfixes"]);
+        cflags.extend(inc);
+        libs.extend(link);
+    }
+    let gio = env::var_os("DYNAIS_NO_GIO").is_none()
+        && qt_build::pkg_config()
+            .args(["--exists", "gio-2.0"])
+            .status()
+            .is_ok_and(|s| s.success());
     if gio {
         let (includes, flags) = pkg_config_flags(&["gio-2.0"]);
         cflags.extend(includes);
         libs.extend(flags);
     }
     println!("cargo:rerun-if-changed=cpp/progress_bus.cpp");
+    println!("cargo:rerun-if-changed=cpp/x11_fullscreen.cpp");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     // X11-only builds don't need the Wayland SDK.
     let wayland = ["Qt6WaylandClient", "wayland-client"];
-    let with_order = Command::new("pkg-config").arg("--exists").args(wayland)
-        .status().is_ok_and(|status| status.success()) &&
-        Command::new("wayland-scanner").arg("--version").output().is_ok_and(|out| out.status.success());
+    let with_order = qt_build::pkg_config()
+        .arg("--exists")
+        .args(wayland)
+        .status()
+        .is_ok_and(|status| status.success())
+        && Command::new("wayland-scanner")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
     if with_order {
         let (flags, links) = pkg_config_flags(&wayland);
         cflags.extend_from_slice(&flags);
         libs.extend(links);
-        for (mode, file) in [("client-header", "output-order-client.h"), ("private-code", "output-order.c")] {
-            let status = Command::new("wayland-scanner").args([mode, "cpp/kde-output-order-v1.xml"])
-                .arg(out_dir.join(file)).status().expect("wayland-scanner");
-            assert!(status.success(), "Cannot generate the KDE output-order client");
+        for (mode, file) in [
+            ("client-header", "output-order-client.h"),
+            ("private-code", "output-order.c"),
+        ] {
+            let status = Command::new("wayland-scanner")
+                .args([mode, "cpp/kde-output-order-v1.xml"])
+                .arg(out_dir.join(file))
+                .status()
+                .expect("wayland-scanner");
+            assert!(
+                status.success(),
+                "Cannot generate the KDE output-order client"
+            );
         }
-        let mut protocol = cc::Build::new();
-        for flag in flags { protocol.flag(&flag); }
-        protocol.file(out_dir.join("output-order.c")).compile("dynais_output_order");
     }
     println!("cargo:rerun-if-changed=cpp/output_order.h");
     println!("cargo:rerun-if-changed=cpp/kde-output-order-v1.xml");
@@ -201,21 +163,41 @@ fn main() {
     build
         .cpp(true)
         .flag_if_supported("-std=c++17")
-        .flag_if_supported("-O3")
         .flag_if_supported("-fPIC")
         .flag_if_supported("-Wno-unused-parameter")
         .include(&out_dir)
         .include("cpp")
         .file("cpp/bridge_shim.cpp")
+        .file("cpp/display_test_session.cpp")
         .file("cpp/gamescope_input.cpp")
+        .file("cpp/x11_fullscreen.cpp")
         .file("cpp/progress_bus.cpp");
-    if with_order { build.define("DYNAIS_HAVE_OUTPUT_ORDER", None); }
-    if gio { build.define("DYNAIS_HAVE_GIO", None); }
+    if with_order {
+        build.define("DYNAIS_HAVE_OUTPUT_ORDER", None);
+    }
+    if xcb {
+        build.define("DYNAIS_HAVE_XCB", None);
+    }
+    if gamescope {
+        build.define("DYNAIS_HAVE_XLIB", None);
+    }
+    if gio {
+        build.define("DYNAIS_HAVE_GIO", None);
+    }
 
     for f in &cflags {
         build.flag(f);
     }
     build.compile("dynais_qt_bridge");
+    if with_order {
+        let mut protocol = cc::Build::new();
+        for flag in &cflags {
+            protocol.flag(flag);
+        }
+        protocol
+            .file(out_dir.join("output-order.c"))
+            .compile("dynais_output_order");
+    }
 
     for l in &libs {
         if let Some(dir) = l.strip_prefix("-L") {

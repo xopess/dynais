@@ -75,7 +75,7 @@ fn expand_wayland_scaled_modes(
             unique_hw_res.push((m.width, m.height));
         }
     }
-    unique_hw_res.sort_by(|a, b| (b.0 as i64 * b.1 as i64).cmp(&(a.0 as i64 * a.1 as i64)));
+    unique_hw_res.sort_by_key(|&(w, h)| std::cmp::Reverse(w as i64 * h as i64));
 
     let mut out_modes = Vec::new();
     let mut cur_res = String::new();
@@ -116,7 +116,7 @@ fn expand_wayland_scaled_modes(
         };
         let ew = ((m.width as f64) / eff_scale).round() as i32;
         let eh = ((m.height as f64) / eff_scale).round() as i32;
-        let full_id = format!("{}|scale={:.6}", m.id, eff_scale);
+        let full_id = format!("{}|scale={}", m.id, eff_scale);
         if !cur_hw_id.is_empty() && m.id == cur_hw_id {
             cur_res = format!("{}x{}", ew, eh);
             cur_hz_num = m.hz;
@@ -147,7 +147,7 @@ fn expand_wayland_scaled_modes(
             }
             let is_cur_scale = (sc - cur_scale).abs() < 0.03;
             for nm in &nat_modes {
-                let full_id = format!("{}|scale={:.6}", nm.id, sc);
+                let full_id = format!("{}|scale={}", nm.id, sc);
                 if is_cur_scale && !cur_hw_id.is_empty() && nm.id == cur_hw_id {
                     cur_res = format!("{}x{}", ew, eh);
                     cur_hz_num = nm.hz;
@@ -348,10 +348,29 @@ fn kscreen_outputs(outs: &[Value]) -> Option<Vec<Value>> {
     if res.is_empty() { None } else { Some(res) }
 }
 
-fn query_hyprland() -> Option<Vec<OutputEntry>> {
-    if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+fn hypr_spec(outputs: &[Value], name: &str, size: &str, hz: f64, scale: Option<f64>, turn: i64) -> Option<String> {
+    if name.is_empty() || name.contains([',', ';', '\n', '\r']) || !hz.is_finite() ||
+        !size.split_once('x').is_some_and(|(w,h)| [w,h].iter().all(|n| n.parse::<u32>().is_ok_and(|v| v > 0))) {
         return None;
     }
+    let output = outputs.iter().find(|o| o["name"].as_str() == Some(name))?;
+    let (x,y) = (output["x"].as_i64()?,output["y"].as_i64()?);
+    let scale = scale.or_else(|| output["scale"].as_f64()).filter(|n| (0.5..=4.0).contains(n))?;
+    let transform = (output["transform"].as_i64().unwrap_or_default() & 4) | (turn & 3);
+    Some(format!("{name},{size}@{hz:.2},{x}x{y},{scale},transform,{transform}"))
+}
+
+#[test]
+fn hypr_keeps_position_flip_and_fractional_scale() {
+    let live = [json!({"name":"DP-2","x":-2560,"y":128,"scale":1.333333,"transform":5})];
+    assert_eq!(hypr_spec(&live,"DP-2","2560x1440",60.0,None,3).as_deref(),
+               Some("DP-2,2560x1440@60.00,-2560x128,1.333333,transform,7"));
+    assert!(hypr_spec(&live,"unplugged","1280x720",60.0,Some(1.0),0).is_none());
+    assert_eq!(parse_mode_and_scale("mode|scale=1.333333").1,Some(1.333333));
+}
+
+fn query_hyprland() -> Option<Vec<OutputEntry>> {
+    env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
     let bin = which_bin("hyprctl")?;
     let out = cmd_c(&bin)
         .args(["-j", "monitors"])
@@ -375,7 +394,7 @@ fn query_hyprland() -> Option<Vec<OutputEntry>> {
         let (cur_hz_f, cur_hz_lbl_init) = fmt_hz(chz);
         let cur_hw_id = format!("{}x{}@{:.2}", cw, ch, cur_hz_f);
         let tr = o.get("transform").and_then(|v| v.as_i64()).unwrap_or(0);
-        let cur_rot = match tr {
+        let cur_rot = match tr & 3 {
             1 => "left",
             2 => "inverted",
             3 => "right",
@@ -696,7 +715,7 @@ pub fn apply_display_config(
                     args.push(format!("output.{}.mode.{}", out, hw_mode_id));
                 }
                 if let Some(sc) = scale_opt {
-                    args.push(format!("output.{}.scale.{:.2}", out, sc));
+                    args.push(format!("output.{}.scale.{}", out, sc));
                 }
                 args.push(format!("output.{}.rotation.{}", out, rot));
                 return cmd_c(&bin)
@@ -722,8 +741,11 @@ pub fn apply_display_config(
                     .map(|(wh, _)| wh)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(res_wh);
-                let sc = scale_opt.unwrap_or(1.0);
-                let spec = format!("{},{}@{:.2},auto,{:.2},transform,{}", out, hw_wh, hz, sc, tr);
+                // Read at apply time, including when reverting a timed-out change.
+                let Ok(live) = cmd_c(&bin).args(["-j", "monitors"]).output() else { return false };
+                if !live.status.success() { return false; }
+                let Ok(outputs) = serde_json::from_slice::<Vec<Value>>(&live.stdout) else { return false };
+                let Some(spec) = hypr_spec(&outputs, out, hw_wh, hz, scale_opt, tr) else { return false };
                 return cmd_c(&bin)
                     .args(["keyword", "monitor", &spec])
                     .stdout(Stdio::null())
@@ -747,7 +769,7 @@ pub fn apply_display_config(
                 } else {
                     format!("{}@{:.2}Hz", res_wh, hz)
                 };
-                let sc_str = format!("{:.2}", scale_opt.unwrap_or(1.0));
+                let sc_str = scale_opt.unwrap_or(1.0).to_string();
                 return cmd_c(&bin)
                     .args([
                         "--output", out, "--mode", &mode_arg, "--scale", &sc_str, "--transform", tr,

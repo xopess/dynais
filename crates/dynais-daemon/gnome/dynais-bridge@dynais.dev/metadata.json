@@ -1,0 +1,7 @@
+{
+  "uuid": "dynais-bridge@dynais.dev",
+  "name": "DynaIS GNOME Bridge",
+  "description": "Desktop type-to-search, OSD and fullscreen bridge for DynaIS",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "version": 4
+}

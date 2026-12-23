@@ -1,0 +1,32 @@
+use serde_json::Value;
+dynais_core::qt_commands! {
+    Slot {
+        "loadInstalledApps" => LoadInstalledApps {},
+        "publishInstalledApps" => PublishInstalledApps {},
+        "flushConfig" => FlushConfig {},
+        "setIntKey" => SetIntKey {key: String, value: i32},
+        "setBoolKey" => SetBoolKey {key: String, value: bool},
+        "setStrKey" => SetStrKey {key: String, value: String},
+        "setOpacityPct" => SetOpacityPct {percent: i32},
+        "selectClockFont" => SelectClockFont {font_id: String},
+        "selectLanguage" => SelectLanguage {language: String},
+        "selectTheme" => SelectTheme {index: i32},
+        "saveCustomTheme" => SaveCustomTheme {name: String, background: String, accent: String, text: String},
+        "applyCustomColors" => ApplyCustomColors {background: String, accent: String, text: String},
+        "addShortcut" => AddShortcut {name: String, icon: String, command: String},
+        "updateShortcut" => UpdateShortcut {row: i32, name: String, icon: String, command: String},
+        "deleteShortcut" => DeleteShortcut {row: i32},
+        "moveShortcut" => MoveShortcut {row: i32, delta: i32},
+        "resetShortcuts" => ResetShortcuts {},
+        "exportBackup" => ExportBackup {destination: String},
+        "importBackup" => ImportBackup {source: String},
+        "restoreLatestSnapshot" => RestoreLatestSnapshot {},
+        "confirmRestore" => ConfirmRestore {revision: u64, accepted: bool, selection: Vec<Value>, clear: bool},
+        "createQuickSnapshot" => CreateQuickSnapshot {},
+        "systemUpdate" => SystemUpdate {},
+        "checkUpdate" => CheckUpdate {},
+        "installUpdate" => InstallUpdate {},
+        "restartService" => RestartService {},
+        "sendPreviewCmd" => SendPreviewCmd {command: String, first: String, second: String},
+    }
+}

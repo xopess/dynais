@@ -1,6 +1,7 @@
 [Desktop Entry]
 Name=DynaIS
 Comment=Universal Dynamic Island & Control Center
+TryExec=dynais
 Exec=dynais
 Icon=preferences-system-windows
 Terminal=false
