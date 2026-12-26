@@ -2,10 +2,7 @@ use super::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EditSnapshot {
-    pub(super) layout: CcLayout,
-    pub(super) shortcuts: Vec<Shortcut>,
-    pub(super) show_labels: bool,
-    pub(super) show_tile_labels: bool,
+    pub(super) layout: CcProfile,
 }
 
 pub struct DynaisState {
@@ -25,6 +22,8 @@ pub struct DynaisState {
     pub cc_sub_menu: String,
     pub wifi_networks: Vec<Value>,
     pub bt_devices_raw: Vec<Value>,
+    pub wired_busy: bool,
+    pub wired_revision: u64,
     pub wifi_scanning: bool,
     pub wifi_connecting: bool,
     pub wifi_error: &'static str,
@@ -54,6 +53,8 @@ pub struct DynaisState {
 
     pub all_players: Vec<MprisPlayer>,
     pub primary_player_idx: usize,
+    pub(super) capture: capture::Fallback,
+    pub(super) timing: timing::Timing,
     pub primary_task_key: String,
     pub(super) progress_tasks: Vec<crate::progress::Task>,
     pub selected_service: String,
@@ -92,6 +93,7 @@ pub struct DynaisState {
     pub mic_pct: i32,
     pub mic_muted: bool,
     pub audio_scanning: bool,
+    pub monitor_profiles:Vec<String>,
     pub display_outputs: Vec<Value>,
     pub display_scanning: bool,
     pub display_revert_snap: Option<DisplayChange>,
@@ -110,6 +112,7 @@ pub struct DynaisState {
     pub notif_has_default: bool,
     pub notif_rules: BTreeMap<String, Value>,
     pub notif_history: Vec<Value>,
+    pub(super) replies: Vec<ReplyRoute>,
     pub notif_seq: i64,
 
     pub sudo_prompt_title: String,
@@ -117,6 +120,7 @@ pub struct DynaisState {
     pub sudo_prompt_error: String,
     pub sudo_prompt_busy: bool,
     pub distro_update_running: bool,
+    pub(super) distro_generation: u64,
     pub(super) pending_distro_plan: Option<crate::distro_update::DistroUpdatePlan>,
 
     pub cal_year: i32,
@@ -124,6 +128,8 @@ pub struct DynaisState {
     pub cal_selected_date: String,
     pub cal_events: Vec<CalendarEvent>,
     pub cal_seq: i64,
+    pub(super) cal_query: String,
+    pub(super) cal_file: calendar::ics::Transfer,
     pub cal_input_active: bool,
 
     pub cc_edit_active: bool,
@@ -134,6 +140,7 @@ pub struct DynaisState {
     pub vol_muted: bool,
     pub bri_pct: i32,
     pub bri_max: i32,
+    pub(super) external_brightness: Option<ExternalBrightness>,
     pub adapters: crate::network::Adapters,
     pub bt_present: bool,
     pub wifi_on: bool,
@@ -169,9 +176,13 @@ pub struct DynaisState {
     pub(super) outside_probe: Option<CursorProbe>,
 
     pub task_list: Vec<Value>,
+    pub(super) tools:tools::Tools,
+    pub task_query:String,
+    pub gpu_text:String,
     pub task_sort: String,
     pub tm_active: bool,
     pub tm_busy: bool,
+    pub tm_pending: bool,
     pub(super) tm_session: u64,
     pub net_total_text: String,
 
@@ -186,9 +197,9 @@ impl DynaisEngine {
     pub fn new() -> Arc<Self> {
         let _ = fs::create_dir_all(config_dir());
         let cfg = load_config();
-        let tr = shared_translations(&cfg.language);
+        let tr = translations::for_daemon(&cfg.language);
         let shortcuts_raw = load_shortcuts_raw();
-        let cc_layout = load_cc_layout();
+        let cc_layout = load_cc_layout_for(&cfg);
         let (vol_pct, vol_muted) = get_system_volume();
         let (bri_pct, bri_max) = read_sysfs_backlight().unwrap_or((75, 10000));
 
@@ -210,7 +221,7 @@ impl DynaisEngine {
         } else {
             "hidden".to_string()
         };
-        let accent = cfg.accent_color.clone();
+        let accent = cfg.active_palette()[1].to_owned();
 
         let mut prev_cpu = (0u64, 0u64);
         let (bat_pct, bat_charging) =
@@ -233,6 +244,8 @@ impl DynaisEngine {
             cc_sub_menu: String::new(),
             wifi_networks: Vec::new(),
             bt_devices_raw: Vec::new(),
+            wired_busy: false,
+            wired_revision: 0,
             wifi_scanning: false,
             wifi_connecting: false,
             wifi_error: "",
@@ -261,6 +274,8 @@ impl DynaisEngine {
 
             all_players: Vec::new(),
             primary_player_idx: 0,
+            capture: capture::Fallback::default(),
+            timing: timing::Timing::default(),
             primary_task_key: "clock".to_string(),
             progress_tasks: Vec::new(),
             selected_service: String::new(),
@@ -296,6 +311,7 @@ impl DynaisEngine {
             mic_pct: 75,
             mic_muted: false,
             audio_scanning: false,
+            monitor_profiles:Vec::new(),
             display_outputs: Vec::new(),
             display_scanning: false,
             display_revert_snap: None,
@@ -313,18 +329,22 @@ impl DynaisEngine {
             notif_has_default: false,
             notif_rules,
             notif_history,
+            replies:Vec::new(),
             notif_seq,
             sudo_prompt_title: String::new(),
             sudo_prompt_subtitle: String::new(),
             sudo_prompt_error: String::new(),
             sudo_prompt_busy: false,
             distro_update_running: false,
+            distro_generation: 0,
             pending_distro_plan: None,
             cal_year,
             cal_month,
             cal_selected_date,
             cal_events,
             cal_seq,
+            cal_query: String::new(),
+            cal_file: Default::default(),
             cal_input_active: false,
             cc_edit_active: false,
             cc_edit_snapshot: None,
@@ -333,6 +353,7 @@ impl DynaisEngine {
             vol_muted,
             bri_pct,
             bri_max,
+            external_brightness: None,
             adapters: Default::default(),
             bt_present: false,
             wifi_on: false,
@@ -367,9 +388,12 @@ impl DynaisEngine {
             prev_outside_btn_mask: 0,
             outside_probe: None,
             task_list: Vec::new(),
+            tools:tools::Tools::load(),
+            task_query:String::new(),gpu_text:String::new(),
             task_sort: "cpu".to_string(),
             tm_active: false,
             tm_busy: false,
+            tm_pending: false,
             tm_session: 0,
             net_total_text: "—".to_string(),
             ignoring_vol_watch: false,
@@ -409,6 +433,7 @@ impl DynaisEngine {
 impl DynaisState {
     pub(super) fn can_show_notification_popup(&self) -> bool {
         !self.dnd_on
+            && self.mode != "sudo_prompt"
             && self.mode != "control_center"
             && !self.search_forced
             && self.search_query.is_empty()
@@ -433,8 +458,15 @@ impl DynaisState {
             .or_else(|| self.progress_tasks.first())
     }
 
+    pub(super) fn active_layout(&self) -> &CcProfile {
+        self.cc_layout.profile(&self.cfg.island_style)
+    }
+    pub(super) fn active_layout_mut(&mut self) -> &mut CcProfile {
+        self.cc_layout.profile_mut(&self.cfg.island_style)
+    }
+
     pub(super) fn resting_mode(&self) -> String {
-        if !self.progress_tasks.is_empty() || self.all_players.len() >= 2 {
+        if self.has_activity() || self.all_players.len() >= 2 {
             "media_compact".to_string()
         } else if self.has_media || self.cfg.idle_mode == "pill" {
             "idle".to_string()
@@ -445,9 +477,19 @@ impl DynaisState {
 }
 
 impl DynaisState {
+    pub(super) fn controls_hardware(&self) -> dynais_core::hardware::Hardware {
+        let mut hw = *dynais_core::hardware::hardware();
+        hw.has_backlight |= self.external_brightness.is_some();
+        hw
+    }
+
+    fn show_battery(&self) -> bool {
+        self.cfg.show_battery && dynais_core::hardware::hardware().has_battery
+    }
+
     fn build_header_status_text(&self) -> String {
         let mut parts = Vec::new();
-        if self.cfg.show_battery {
+        if self.show_battery() {
             parts.push(format!("{}%", self.bat_pct));
         }
         if self.cfg.show_cpu {
@@ -469,6 +511,9 @@ impl DynaisState {
         if mask & SIG_STATE != 0 {
             m.insert("mode".into(), json!(self.mode));
             m.insert("ccSubMenu".into(), json!(self.cc_sub_menu));
+            if self.mode != "control_center" || self.cc_sub_menu != "note" {
+                m.insert("quickNotes".into(), json!({}));
+            }
             m.insert("fullscreenActive".into(), json!(self.fullscreen_active));
             m.insert(
                 "fullscreenHidden".into(),
@@ -518,6 +563,10 @@ impl DynaisState {
             );
             m.insert("tr".into(), translations_to_json(&self.tr));
         }
+        if mask & (SIG_CONFIG|SIG_STATE)!=0{
+            let gaming=self.cfg.game_mode && self.fullscreen_active;
+            m.insert("reduceMotion".into(),json!(self.cfg.reduce_motion || gaming));
+        }
         if mask & SIG_CONFIG != 0 {
             m.insert("btHideUnnamed".into(), json!(self.cfg.bt_hide_unnamed));
             m.insert("searchWidth".into(), json!(self.cfg.search_width.max(140)));
@@ -525,10 +574,10 @@ impl DynaisState {
                 "notifClickActivate".into(),
                 json!(self.cfg.notif_click_activate),
             );
-            m.insert("showBattery".into(), json!(self.cfg.show_battery));
+            m.insert("showBattery".into(), json!(self.show_battery()));
             m.insert(
                 "hasSystemStats".into(),
-                json!(self.cfg.show_battery || self.cfg.show_cpu || self.cfg.show_ram),
+                json!(self.show_battery() || self.cfg.show_cpu || self.cfg.show_ram),
             );
             let mut pbtns = Vec::new();
             let tr_or = |k: &str, def: &str| self.tr.get(k).cloned().unwrap_or_else(|| def.into());
@@ -552,11 +601,11 @@ impl DynaisState {
             m.insert("defaultCcTab".into(), json!(self.cfg.default_cc_tab));
             m.insert(
                 "showShortcutLabels".into(),
-                json!(self.cfg.show_shortcut_labels),
+                json!(self.active_layout().show_shortcut_labels),
             );
             m.insert(
                 "showCcTileLabels".into(),
-                json!(self.cfg.show_cc_tile_labels),
+                json!(self.active_layout().show_tile_labels),
             );
             m.insert(
                 "ccCloseOnOutsideClick".into(),
@@ -564,7 +613,7 @@ impl DynaisState {
             );
             m.insert(
                 "ccIconNavigation".into(),
-                json!(self.cfg.cc_icon_navigation),
+                json!(self.cfg.icon_navigation()),
             );
             m.insert("ccBtnAnim".into(), json!(self.cfg.cc_btn_anim));
             m.insert(
@@ -596,7 +645,7 @@ impl DynaisState {
                 json!(if self.cfg.progress_color_mode == "custom" {
                     &self.cfg.progress_custom_color
                 } else {
-                    &self.cfg.accent_color
+                    self.cfg.active_palette()[1]
                 }),
             );
             m.insert("dndGlowEffect".into(), json!(self.cfg.dnd_glow_effect));
@@ -615,10 +664,11 @@ impl DynaisState {
                 "mediaCcClickMode".into(),
                 json!(self.cfg.media_cc_click_mode),
             );
-            m.insert("bgColor".into(), json!(self.cfg.bg_color));
-            m.insert("bgOpacity".into(), json!(self.cfg.bg_opacity));
-            m.insert("accentColor".into(), json!(self.cfg.accent_color));
-            m.insert("textColor".into(), json!(self.cfg.text_color));
+            let [background, accent, text] = self.cfg.active_palette();
+            m.insert("bgColor".into(), json!(background));
+            m.insert("bgOpacity".into(), json!(self.cfg.active_opacity()));
+            m.insert("accentColor".into(), json!(accent));
+            m.insert("textColor".into(), json!(text));
             m.insert("fontSize".into(), json!(self.cfg.font_size));
             m.insert(
                 "rtl".into(),
@@ -626,10 +676,53 @@ impl DynaisState {
             );
             m.insert("monitorFollow".into(), json!(self.cfg.monitor_follow));
             m.insert("visualizerBars".into(), json!(self.cfg.visualizer_bars));
-            m.insert("reduceMotion".into(), json!(self.cfg.reduce_motion));
+            m.insert("hoverTypeSearch".into(), json!(self.cfg.hover_type_search));
+            m.insert("localeCode".into(), json!(self.cfg.language));
+            m.insert("islandStyle".into(), json!(self.cfg.island_style));
+            m.insert("spectrumOptions".into(), json!({
+                "shape": self.cfg.spectrum_shape,
+                "height": self.cfg.spectrum_height,
+                "width": self.cfg.spectrum_width,
+                "gain": self.cfg.spectrum_gain
+            }));
+            m.insert("autoTheme".into(),json!(self.cfg.auto_theme));
+            m.insert("liquidGlass".into(), json!(self.cfg.liquid_glass));
+            m.insert("gameMode".into(),json!(self.cfg.game_mode));
         }
 
+        if mask & SIG_CAPTURE != 0 {
+            m.insert("pulseCapture".into(), self.capture.view());
+        }
+        if mask & SIG_TOOLS!=0 {
+            m.insert("desktopTools".into(),self.tools.view());
+            if self.mode=="control_center" && self.cc_sub_menu=="note" { m.insert("quickNotes".into(),self.tools.notes()); }
+        }
+        if mask & SIG_MEDIA!=0 {
+            m.insert("playerChoices".into(),Value::Array(self.all_players.iter().map(|p|json!({
+                "service":p.service, "name":p.service.trim_start_matches("org.mpris.MediaPlayer2."),
+                "title":p.title,"playing":p.playing,"current":p.service==self.active_service
+            })).collect()));
+        }
+        if mask & SIG_TIMING != 0 {
+            m.insert("timing".into(), self.timing.view());
+        }
+        if mask & SIG_CONFIG != 0 {
+            m.insert("timerCs".into(), json!(self.cfg.timer_centiseconds));
+            m.insert("timerSound".into(), json!(self.cfg.timer_sound));
+            m.insert("syncedLyrics".into(), json!(self.cfg.synced_lyrics));
+            m.insert("clipboardHistory".into(), json!(self.cfg.clipboard_history));
+            m.insert("clipboardPersist".into(), json!(self.cfg.clipboard_persist));
+        }
         if mask & SIG_MEDIA != 0 {
+            let playback = self.all_players.get(self.primary_player_idx)
+                .filter(|p| self.cfg.synced_lyrics && self.has_media && p.service == self.active_service)
+                .map(|p| json!({
+                    "owner": p.owner, "service": p.service, "id": p.track_id,
+                    "title": p.title, "artist": p.artist, "album": p.album,
+                    "duration": p.len_sec, "position": p.pos_us, "stamp": p.stamp,
+                    "rate": p.rate, "playing": p.playing
+                }));
+            m.insert("playback".into(), json!(playback));
             m.insert("hasMedia".into(), json!(self.has_media));
             m.insert("isPlaying".into(), json!(self.is_playing));
             m.insert("trackTitle".into(), json!(self.track_title));
@@ -665,7 +758,7 @@ impl DynaisState {
             m.insert(
                 "primaryTaskKind".into(),
                 json!(self.front_progress().map(|t| t.kind.as_str()).unwrap_or(
-                    if self.primary_task_key == "clock" {
+                    if self.front_timer() { &self.primary_task_key } else if self.primary_task_key == "clock" {
                         "clock"
                     } else {
                         "media"
@@ -701,6 +794,7 @@ impl DynaisState {
                 "wiredAvailable".into(),
                 json!(!self.adapters.ethernet.is_empty()),
             );
+            m.insert("wiredBusy".into(), json!(self.wired_busy));
             m.insert("wiredConnected".into(), json!(self.adapters.wired));
             m.insert("btPresent".into(), json!(self.bt_present));
             m.insert("wifiSsid".into(), json!(self.wifi_ssid));
@@ -733,7 +827,15 @@ impl DynaisState {
         }
 
         if mask & SIG_SHORTCUTS != 0 {
-            m.insert("shortcuts".into(), json!(self.shortcuts_val));
+            let layout = self.active_layout();
+            let shortcuts = layout.shortcut_indices(self.shortcuts_val.len()).into_iter().map(|index| {
+                let mut entry = self.shortcuts_val[index].clone();
+                if layout.shortcut_toggles.contains(&index) {
+                    entry["hidden"] = json!(!entry["hidden"].as_bool().unwrap_or(false));
+                }
+                entry
+            }).collect();
+            m.insert("shortcuts".into(), Value::Array(shortcuts));
         }
 
         if mask & SIG_WIFI_LIST != 0 {
@@ -777,6 +879,7 @@ impl DynaisState {
         }
 
         if mask & SIG_TASK_LIST != 0 {
+            m.insert("gpuText".into(),json!(self.gpu_text));
             m.insert("taskList".into(), json!(self.task_list));
             m.insert("taskSort".into(), json!(self.task_sort));
             m.insert("netTotalText".into(), json!(self.net_total_text));
@@ -791,6 +894,7 @@ impl DynaisState {
         }
 
         if mask & SIG_DISPLAY_LIST != 0 {
+            m.insert("monitorProfiles".into(),json!(self.monitor_profiles));
             m.insert("displayOutputs".into(), json!(self.display_outputs));
             m.insert(
                 "displayChangeFailed".into(),
@@ -801,9 +905,10 @@ impl DynaisState {
         }
 
         if mask & SIG_NOTIF_HISTORY != 0 {
-            m.insert("notifHistory".into(), json!(self.notif_history));
+            m.insert("notifHistory".into(), grouped_notifications(&self.notif_history,&self.replies));
             let mut muted = Vec::new();
             for (k, info) in &self.notif_rules {
+                if rule_expired(info,notification_now()) {continue;}
                 let md = info
                     .get("mode")
                     .and_then(|v| v.as_str())
@@ -860,25 +965,23 @@ impl DynaisState {
                     &self.cfg.language
                 )),
             );
-            let mut sel_evs: Vec<&CalendarEvent> = self
-                .cal_events
-                .iter()
-                .filter(|e| e.date == self.cal_selected_date)
-                .collect();
-            sel_evs.sort_by(|a, b| {
-                let ta = if a.time.is_empty() { "99:99" } else { &a.time };
-                let tb = if b.time.is_empty() { "99:99" } else { &b.time };
-                ta.cmp(tb).then_with(|| a.id.cmp(&b.id))
-            });
-            m.insert("calSelectedEvents".into(), json!(sel_evs));
+            m.insert("calSelectedEvents".into(),json!(self.calendar_rows(&self.cal_query)));
+            m.insert("calFile".into(),self.cal_file.view());
+            m.insert("calQuery".into(),json!(self.cal_query));
         }
 
         if mask & (SIG_CC_LAYOUT | SIG_CONFIG) != 0 {
             let tr_or = |k: &str, def: &str| self.tr.get(k).cloned().unwrap_or_else(|| def.into());
-            let ctrl_secs: Vec<Value> = self
-                .cc_layout
+            let profile = self.active_layout();
+            let hardware = self.controls_hardware();
+            let tiles = |list: &[String]| {
+                Value::Array(list.iter().filter(|id| hardware.supports(id)).map(|id| json!(id)).collect())
+            };
+            m.insert("canAdjustBrightness".into(), json!(hardware.has_backlight));
+            let ctrl_secs: Vec<Value> = profile
                 .controls_sections
                 .iter()
+                .filter(|id| hardware.supports(id))
                 .map(|s| {
                     let lbl = match s.as_str() {
                         "tiles" => tr_or("sec_tiles", "Hızlı Butonlar"),
@@ -889,13 +992,12 @@ impl DynaisState {
                     };
                     json!({
                         "id": s,
-                        "visible": !self.cc_layout.controls_hidden.contains(s),
+                        "visible": !profile.controls_hidden.contains(s),
                         "label": lbl,
                     })
                 })
                 .collect();
-            let apps_secs: Vec<Value> = self
-                .cc_layout
+            let apps_secs: Vec<Value> = profile
                 .apps_sections
                 .iter()
                 .map(|s| {
@@ -906,29 +1008,30 @@ impl DynaisState {
                     };
                     json!({
                         "id": s,
-                        "visible": !self.cc_layout.apps_hidden.contains(s),
+                        "visible": !profile.apps_hidden.contains(s),
                         "label": lbl,
                     })
                 })
                 .collect();
-            m.insert("ccTabOrder".into(), json!(self.cc_layout.tab_order));
-            m.insert("ccHiddenTiles".into(), json!(self.cc_layout.hidden_tiles));
+            m.insert("ccTabOrder".into(), json!(profile.tab_order));
+            m.insert("ccHiddenTiles".into(), json!(profile.hidden_tiles));
             m.insert(
                 "ccControlsTiles".into(),
-                json!(self.cc_layout.controls_tiles),
+                tiles(&profile.controls_tiles),
             );
-            m.insert("ccAppsTiles".into(), json!(self.cc_layout.apps_tiles));
+            m.insert("ccAppsTiles".into(), tiles(&profile.apps_tiles));
+            let (controls, apps) = (&profile.controls_tile_style, &profile.apps_tile_style);
             m.insert(
                 "ccControlsTileStyle".into(),
-                json!(self.cc_layout.controls_tile_style),
+                json!(controls),
             );
             m.insert(
                 "ccAppsTileStyle".into(),
-                json!(self.cc_layout.apps_tile_style),
+                json!(apps),
             );
             m.insert("ccControlsSections".into(), json!(ctrl_secs));
             m.insert("ccAppsSections".into(), json!(apps_secs));
-            m.insert("ccShortcutSize".into(), json!(self.cc_layout.shortcut_size));
+            m.insert("ccShortcutSize".into(), json!(profile.shortcut_size));
         }
 
         Value::Object(m)
@@ -937,9 +1040,23 @@ impl DynaisState {
     #[allow(non_snake_case)]
     fn coverColor1_or_accent(&self) -> &str {
         if self.cover_color1.is_empty() {
-            &self.cfg.accent_color
+            self.cfg.active_palette()[1]
         } else {
             &self.cover_color1
         }
     }
+}
+
+#[test]
+fn game_mode_restores_user_motion_preference(){
+    let engine=DynaisEngine::new();
+    let mut st=engine.state.state_guard();
+    st.cfg.game_mode=true;
+    st.cfg.reduce_motion=false;
+    for full in [false,true,false]{
+        st.fullscreen_active=full;
+        assert_eq!(st.build_patch(SIG_STATE)["reduceMotion"],full);
+    }
+    st.cfg.reduce_motion=true;
+    assert_eq!(st.build_patch(SIG_CONFIG)["reduceMotion"],true);
 }

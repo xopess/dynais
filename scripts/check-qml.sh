@@ -9,7 +9,7 @@ trap 'rm -rf "$tmp"' EXIT
 "$daemon" --dump-fallback-qml > "$tmp/fallback.qml"
 cmp crates/dynais-daemon/qml/fallback.qml "$tmp/fallback.qml"
 for crate in dynais-daemon dynais-settings; do
-    files=(crates/"$crate"/qml/*.qml)
+    files=(crates/"$crate"/qml/*.qml crates/shared-qml/*.qml)
     mkdir "$tmp/$crate"
     for file in "${files[@]}"; do
         name="${file##*/}"

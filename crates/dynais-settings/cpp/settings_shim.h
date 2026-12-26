@@ -1,4 +1,5 @@
 #pragma once
+#include <QCoreApplication>
 
 #include <QObject>
 #include <QTimer>
@@ -14,6 +15,8 @@ void rust_settings_on_slot(void *rust_ctx, const char *method_utf8, const char *
 class SettingsQtBridge : public QObject {
     Q_OBJECT
 
+    Q_PROPERTY(QVariantMap widgetState READ widgetState NOTIFY widgetStateChanged)
+    Q_PROPERTY(bool systemLight READ systemLight NOTIFY systemLightChanged)
     Q_PROPERTY(QVariantMap cfg READ cfg NOTIFY cfgChanged)
     Q_PROPERTY(QVariantMap tr READ tr NOTIFY trChanged)
     Q_PROPERTY(QVariantList shortcuts READ shortcuts NOTIFY shortcutsChanged)
@@ -36,6 +39,11 @@ public:
     Q_INVOKABLE void loadInstalledApps();
     void applyPatch(const QByteArray &jsonBytes);
 
+    QVariantMap widgetState() const { return m_props.value(QStringLiteral("widgetState")).toMap(); }
+    Q_INVOKABLE void widgetCommand(const QString &op, const QString &a, const QString &b, const QString &digest) {
+        callRust("widgetCommand", {op, a, b, digest});
+    }
+    bool systemLight() const;
     QVariantMap cfg() const { return m_props.value(QStringLiteral("cfg")).toMap(); }
     QVariantMap tr() const { return m_props.value(QStringLiteral("tr")).toMap(); }
     QVariantList shortcuts() const { return m_props.value(QStringLiteral("shortcuts")).toList(); }
@@ -44,7 +52,7 @@ public:
     QVariantList languages() const { return m_props.value(QStringLiteral("languages")).toList(); }
     QVariantList themes() const { return m_props.value(QStringLiteral("themes")).toList(); }
     int selectedThemeIdx() const { return m_props.value(QStringLiteral("selectedThemeIdx"), -1).toInt(); }
-    QString appVersion() const { return m_props.value(QStringLiteral("appVersion"), QStringLiteral("4.0.0")).toString(); }
+    QString appVersion() const { return m_props.value(QStringLiteral("appVersion"), QCoreApplication::applicationVersion()).toString(); }
     QString backupStatus() const { return m_props.value(QStringLiteral("backupStatus")).toString(); }
     QString updateStatus() const { return m_props.value(QStringLiteral("updateStatus")).toString(); }
     QString restartStatus() const { return m_props.value(QStringLiteral("restartStatus")).toString(); }
@@ -61,6 +69,9 @@ public:
     Q_INVOKABLE void pickColor(const QString &key, const QString &dialogTitle);
     Q_INVOKABLE void createCustomTheme();
 
+    Q_INVOKABLE void editSlash(const QString &original, const QVariantMap &entry) {
+        callRust("editSlash", {original, entry});
+    }
     Q_INVOKABLE void addShortcut(const QString &name, const QString &icon, const QString &cmd);
     Q_INVOKABLE void updateShortcut(int row, const QString &name, const QString &icon, const QString &cmd);
     Q_INVOKABLE void deleteShortcut(int row);
@@ -79,6 +90,8 @@ public:
     Q_INVOKABLE void sendPreviewCmd(const QString &cmd, const QString &a1 = QString(), const QString &a2 = QString());
 
 signals:
+    void widgetStateChanged();
+    void systemLightChanged();
     void cfgChanged();
     void trChanged();
     void shortcutsChanged();

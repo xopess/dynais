@@ -1,4 +1,4 @@
-//! Local, one-request-per-connection protocol shared by both applications.
+//! Local protocol. Only WATCH may retain a bounded, unprivileged session.
 use std::os::fd::AsRawFd;
 use std::os::unix::{
     fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -126,15 +126,80 @@ pub fn request(path: &Path, cmd: &str) -> io::Result<String> {
     line.pop();
     Ok(line)
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchResult {
+    Exit(u8),
+    Signal(u8),
+    Failed(u8),
+    Lost,
+}
+
+fn completion(s: &str) -> Option<(WatchResult, u64)> {
+    let mut fields = s.split('\t');
+    let kind = fields.next()?;
+    let code = fields.next()?.parse().ok()?;
+    let ms = fields.next()?.parse::<u64>().ok()?;
+    if fields.next().is_some() || ms > 36_500 * 86_400_000 {
+        return None;
+    }
+    let status = match kind {
+        "EXIT" => WatchResult::Exit(code),
+        "SIGNAL" if (1..=64).contains(&code) => WatchResult::Signal(code),
+        "FAILED" if matches!(code, 126 | 127) => WatchResult::Failed(code),
+        _ => return None,
+    };
+    Some((status, ms))
+}
+
+pub fn watch_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 96
+        && !matches!(name, "." | "..")
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._-+".contains(c))
+}
+
+struct Watching {
+    id: u64,
+    name: String,
+    started: Instant,
+}
+pub struct WatchEvent<'a> {
+    pub id: u64,
+    pub name: &'a str,
+    pub result: Option<WatchResult>,
+    pub elapsed_ms: u64,
+}
+
 struct Client {
     stream: UnixStream,
     buf: Vec<u8>,
     until: Instant,
+    watch: Option<Watching>,
 }
 pub fn serve(
     listener: UnixListener,
+    handler: impl FnMut(&str) -> Option<String>,
+    restart: impl Fn(),
+) {
+    serve_inner(listener, handler, restart, None);
+}
+
+pub fn serve_with_watches(
+    listener: UnixListener,
+    handler: impl FnMut(&str) -> Option<String>,
+    restart: impl Fn(),
+    mut watch: impl FnMut(WatchEvent<'_>),
+) {
+    serve_inner(listener, handler, restart, Some(&mut watch));
+}
+
+fn serve_inner(
+    listener: UnixListener,
     mut handler: impl FnMut(&str) -> Option<String>,
     restart: impl Fn(),
+    mut notify: Option<&mut dyn FnMut(WatchEvent<'_>)>,
 ) {
     let mut peers = Vec::<Client>::new();
     let mut poll = Vec::with_capacity(CLIENTS + 1);
@@ -150,6 +215,7 @@ pub fn serve(
         poll.push(push(crate::boundary::stop_fd()));
         let timeout = peers
             .iter()
+            .filter(|p| p.watch.is_none())
             .map(|p| {
                 p.until
                     .saturating_duration_since(Instant::now())
@@ -168,38 +234,105 @@ pub fn serve(
             return;
         }
         for i in (0..peers.len()).rev() {
-            if peers[i].until <= Instant::now() {
+            if peers[i].watch.is_none() && peers[i].until <= Instant::now() {
                 peers.swap_remove(i);
                 continue;
             }
             if poll[i + 1].revents == 0 {
                 continue;
             }
+            // Reserve the majority of client slots for short control requests.
+            let has_room = peers.iter().filter(|p| p.watch.is_some()).count() < 12;
             let p = &mut peers[i];
             let mut data = [0; MAX];
             match p.stream.read(&mut data) {
-                Ok(n) if n > 0 && p.buf.len() + n <= MAX => {
-                    p.buf.extend_from_slice(&data[..n]);
-                    if !p.buf.contains(&b'\n') {
-                        continue;
+                Ok(n) if n > 0 && p.buf.len() + n <= MAX => p.buf.extend_from_slice(&data[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                _ => p.buf.clear(),
+            }
+            let mut retained = false;
+            let lost = |w: &Watching| WatchEvent {
+                id: w.id,
+                name: "",
+                result: Some(WatchResult::Lost),
+                elapsed_ms: w.started.elapsed().as_millis() as u64,
+            };
+            loop {
+                let Some(end) = p.buf.iter().position(|v| *v == b'\n') else {
+                    if p.buf.is_empty() {
+                        if let (Some(w), Some(cb)) = (&p.watch, notify.as_mut()) {
+                            cb(lost(w));
+                        }
+                        break;
                     }
-                    if let Ok(line) = std::str::from_utf8(&p.buf) {
-                        if let Some(cmd) = line
-                            .strip_suffix('\n')
-                            .filter(|v| !v.contains(['\r', '\0', '\n']))
-                        {
-                            let reply = handler(cmd).unwrap_or_else(|| "ERR".into());
-                            let _ = p.stream.write_all(format!("{reply}\n").as_bytes());
-                            if cmd == "RESTART" && reply == "OK" {
-                                drop(listener);
-                                restart();
-                                return;
-                            }
+                    // Incomplete handshakes retain the original one-shot deadline.
+                    break;
+                };
+                let cmd = std::str::from_utf8(&p.buf[..end])
+                    .ok()
+                    .filter(|v| !v.contains(['\r', '\0']));
+                if let Some(w) = &p.watch {
+                    let reply = cmd.filter(|_| end + 1 == p.buf.len()).and_then(completion);
+                    if let Some(cb) = notify.as_mut() {
+                        if let Some((result, elapsed_ms)) = reply {
+                            cb(WatchEvent {
+                                id: w.id,
+                                name: &w.name,
+                                result: Some(result),
+                                elapsed_ms,
+                            });
+                        } else {
+                            cb(lost(w));
                         }
                     }
+                    p.buf.clear();
+                    break;
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                _ => {}
+                if let (Some(name), Some(cb)) =
+                    (cmd.and_then(|v| v.strip_prefix("WATCH\t")), notify.as_mut())
+                {
+                    use ring::rand::{SecureRandom, SystemRandom};
+                    let mut bytes = [0; 8];
+                    if !has_room
+                        || !watch_name(name)
+                        || SystemRandom::new().fill(&mut bytes).is_err()
+                    {
+                        p.buf.clear();
+                        break;
+                    }
+                    let id = u64::from_ne_bytes(bytes);
+                    cb(WatchEvent {
+                        id,
+                        name,
+                        result: None,
+                        elapsed_ms: 0,
+                    });
+                    p.watch = Some(Watching {
+                        id,
+                        name: name.to_owned(),
+                        started: Instant::now(),
+                    });
+                    p.buf.drain(..=end);
+                    if p.buf.is_empty() {
+                        retained = true;
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(cmd) = cmd.filter(|_| end + 1 == p.buf.len()) {
+                    let reply = handler(cmd).unwrap_or_else(|| "ERR".into());
+                    let _ = p.stream.write_all(format!("{reply}\n").as_bytes());
+                    if cmd == "RESTART" && reply == "OK" {
+                        drop(listener);
+                        restart();
+                        return;
+                    }
+                }
+                p.buf.clear();
+                break;
+            }
+            if !p.buf.is_empty() || retained {
+                continue;
             }
             peers.swap_remove(i);
         }
@@ -211,6 +344,7 @@ pub fn serve(
                         stream: s,
                         buf: Vec::new(),
                         until: Instant::now() + Duration::from_millis(1500),
+                        watch: None,
                     });
                 }
             }

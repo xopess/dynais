@@ -15,9 +15,113 @@ fn strip_html_tags(s: &str) -> String {
     out.trim().to_string()
 }
 
+pub(super) struct ReplyRoute {
+    pub owner: String,
+    pub id: String,
+    pub action: String,
+    pub target: String,
+    pub title: String,
+    pub body: String,
+    pub created: Instant,
+    pub history: Option<i64>,
+}
+pub(super) fn grouped_notifications(history: &[Value], routes: &[ReplyRoute]) -> Value {
+    let mut result = Vec::with_capacity(history.len());
+    let mut keys = HashSet::new();
+    for row in history {
+        let key = row["appKey"].as_str().unwrap_or("");
+        if !keys.insert(key) {
+            continue;
+        }
+        let start = result.len();
+        for mut item in history
+            .iter()
+            .filter(|x| x["appKey"].as_str().unwrap_or("") == key)
+            .cloned()
+        {
+            if routes
+                .iter()
+                .any(|r| r.history.is_some() && r.history == item["id"].as_i64())
+            {
+                item["canReply"] = json!(true);
+            }
+            result.push(item);
+        }
+        result[start]["groupSize"] = json!(result.len() - start);
+    }
+    Value::Array(result)
+}
+
 impl DynaisEngine {
+    pub fn portal_notification(&self, p: crate::notifications::Portal<'_>) {
+        let mut st = self.state.state_guard();
+        let previous = st.replies.len();
+        st.replies.retain(|r| {
+            (r.owner != p.owner || r.id != p.id) && r.created.elapsed() < Duration::from_secs(3600)
+        });
+        let changed = previous != st.replies.len();
+        if let Some([title, body, action, target]) = p.reply {
+            if st.replies.len() >= 32 {
+                st.replies.remove(0);
+            }
+            st.replies.push(ReplyRoute {
+                owner: p.owner.into(),
+                id: p.id.into(),
+                title: title.into(),
+                body: strip_html_tags(body),
+                action: action.into(),
+                target: target.into(),
+                created: Instant::now(),
+                history: None,
+            });
+        }
+        drop(st);
+        if changed {
+            self.emit_groups(SIG_NOTIF_HISTORY, 0);
+        }
+    }
+    pub(super) fn reply_history(&self, id: i64, text: String) {
+        if text.trim().is_empty() || text.len() > 4096 {
+            return;
+        }
+        let mut st = self.state.state_guard();
+        let Some(app) = st
+            .notif_history
+            .iter()
+            .find(|x| x["id"] == id)
+            .and_then(|x| x["desktopEntry"].as_str())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let Some(index) = st.replies.iter().position(|r| r.history == Some(id)) else {
+            return;
+        };
+        let route = st.replies.remove(index);
+        drop(st);
+        self.emit_groups(SIG_NOTIF_HISTORY, 0);
+        DESKTOP.run(move || {
+            if route.created.elapsed() < Duration::from_secs(3600) {
+                let args = json!([app, route.owner, route.action, route.target, text]).to_string();
+                unsafe {
+                    qt_notification_reply(args.as_ptr(), args.len());
+                }
+            }
+        });
+    }
+
     // --- Notifications ---
-    pub fn handle_external_notification(&self, notification: Notification) {
+    pub fn handle_external_notification(&self, mut notification: Notification) {
+        // Remote applications do not get to mint calendar actions.
+        notification.actions.retain(|a| {
+            !a["key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("calendar:"))
+        });
+        self.present_notification(notification);
+    }
+
+    pub(super) fn present_notification(&self, notification: Notification) {
         let Notification {
             dbus_id,
             app_name,
@@ -48,15 +152,30 @@ impl DynaisEngine {
                 return;
             }
             let mut clean_body = strip_html_tags(&body);
+            if let Some(href) = body
+                .split_once("href=")
+                .and_then(|(_, s)| {
+                    let quote = s.chars().next().filter(|ch| matches!(ch, '\'' | '"'))?;
+                    s[1..].split_once(quote).map(|(v, _)| v)
+                })
+                .filter(|v| v.starts_with("https://") || v.starts_with("http://"))
+            {
+                if !clean_body.contains(href) {
+                    clean_body.push(' ');
+                    clean_body.push_str(&href.replace("&amp;", "&"));
+                }
+            }
             if clean_body.is_empty()
                 && !app_name.trim().is_empty()
                 && !app_name.trim().eq_ignore_ascii_case(&clean_title)
             {
                 clean_body = app_name.trim().to_string();
             }
-            let glow =
-                (!game_cursor_hidden && st.cfg.dnd_glow_effect != "none" && rule != "silent")
-                    .then(|| st.cfg.accent_color.clone());
+            let glow = (!game_cursor_hidden
+                && !(st.cfg.game_mode && st.fullscreen_active)
+                && st.cfg.dnd_glow_effect != "none"
+                && rule != "silent")
+                .then(|| st.cfg.active_palette()[1].to_owned());
             drop(st);
             let icon_hint = if !app_icon.is_empty() {
                 &app_icon
@@ -84,6 +203,42 @@ impl DynaisEngine {
             if rule == "blocked" {
                 return;
             }
+            // Bind a portal button to a forwarded notification only while both
+            // the desktop ID and the portal sender refer to the same live owner.
+            let pending = st
+                .replies
+                .iter()
+                .rev()
+                .find(|r| {
+                    r.history.is_none()
+                        && r.created.elapsed() < Duration::from_secs(10)
+                        && r.title == title
+                        && r.body == strip_html_tags(&body)
+                })
+                .map(|r| (r.owner.clone(), r.id.clone()));
+            if let Some((owner, id)) = pending {
+                drop(st);
+                let matched = unsafe {
+                    qt_notification_owner(
+                        desktop_entry.as_ptr(),
+                        desktop_entry.len(),
+                        owner.as_ptr(),
+                        owner.len(),
+                    )
+                };
+                st = self.state.state_guard();
+                if st.get_app_notif_rule(&desktop_entry, &app_name, &clean_title) == "blocked" {
+                    return;
+                }
+                let next = st.notif_seq + 1;
+                if let Some(route) = st
+                    .replies
+                    .iter_mut()
+                    .find(|r| r.owner == owner && r.id == id && matched)
+                {
+                    route.history = Some(next);
+                }
+            }
             st.record_notification(HistoryEntry {
                 title: &clean_title,
                 body: &clean_body,
@@ -104,6 +259,7 @@ impl DynaisEngine {
             }
 
             if !game_cursor_hidden && st.can_show_notification_popup() && rule != "silent" {
+                if st.tools.notice() && !st.dnd_on && !st.vol_muted{tools::effect(920.);}
                 st.notif_title = clean_title;
                 st.notif_body = clean_body;
                 st.notif_icon_url = clean_icon;
@@ -143,7 +299,7 @@ impl DynaisEngine {
             let mut st = self.state.state_guard();
             if matches!(mode, "normal" | "" | "unmute") {
                 st.notif_rules.remove(&k);
-            } else if matches!(mode, "silent" | "blocked") {
+            } else if matches!(mode, "silent" | "blocked" | "hour") {
                 let lbl = if app_label.trim().is_empty() {
                     k.clone()
                 } else {
@@ -154,7 +310,8 @@ impl DynaisEngine {
                     json!({
                         "name": lbl,
                         "iconUrl": icon_url,
-                        "mode": mode,
+                        "mode": if mode=="hour" {"silent"} else {mode},
+                        "until": (mode=="hour").then(|| notification_now()+3600),
                     }),
                 );
                 if mode == "blocked" {
@@ -169,6 +326,7 @@ impl DynaisEngine {
             }
             persist(&st.notif_rules, save_notif_rules);
         }
+        crate::update_schedule::changed();
         self.emit_groups(SIG_NOTIF_HISTORY, 0);
     }
 }
@@ -187,7 +345,10 @@ impl DynaisEngine {
         });
     }
 
-    pub fn open_sudo_update_prompt(self: &Arc<Self>) {
+    pub fn open_sudo_update_prompt(self: &Arc<Self>) -> &'static str {
+        if !self.state.state_guard().cfg.island_sudo_prompt {
+            return "ERR";
+        }
         let Some(plan) = crate::distro_update::detect_distro_update_plan() else {
             let (t, b) = {
                 let st = self.state.state_guard();
@@ -203,15 +364,13 @@ impl DynaisEngine {
                 )
             };
             self.show_internal_distro_notif(&t, &b);
-            return;
+            return "ERR";
         };
         self.begin_distro_update_plan(plan);
+        "OK"
     }
 
-    fn begin_distro_update_plan(
-        self: &Arc<Self>,
-        plan: crate::distro_update::DistroUpdatePlan,
-    ) {
+    fn begin_distro_update_plan(self: &Arc<Self>, plan: crate::distro_update::DistroUpdatePlan) {
         stop_qt_timer(TIMER_COLLAPSE);
         stop_qt_timer(TIMER_CC_LEAVE);
 
@@ -236,7 +395,7 @@ impl DynaisEngine {
         }
 
         if !plan.needs_sudo || crate::distro_update::passwordless_sudo_ready() {
-            self.spawn_distro_update_worker(plan, String::new());
+            self.spawn_distro_update_worker(plan, zeroize::Zeroizing::new(String::new()));
             return;
         }
 
@@ -261,31 +420,58 @@ impl DynaisEngine {
     fn spawn_distro_update_worker(
         self: &Arc<Self>,
         plan: crate::distro_update::DistroUpdatePlan,
-        password: String,
+        password: zeroize::Zeroizing<String>,
     ) {
-        let started_msg = {
+        let (started_msg, generation) = {
             let mut st = self.state.state_guard();
+            if st.distro_update_running || !st.cfg.island_sudo_prompt {
+                return;
+            }
             st.distro_update_running = true;
+            st.distro_generation = st.distro_generation.wrapping_add(1);
             st.sudo_prompt_busy = false;
             st.sudo_prompt_error.clear();
             st.pending_distro_plan = None;
-            st.tr
-                .get("distro_upd_started")
-                .cloned()
-                .unwrap_or_else(|| "Sistem güncellemesi arkaplanda başlatıldı.".into())
+            (
+                st.tr
+                    .get("distro_upd_started")
+                    .cloned()
+                    .unwrap_or_else(|| "Sistem güncellemesi arkaplanda başlatıldı.".into()),
+                st.distro_generation,
+            )
         };
         self.on_collapse_timeout();
         self.show_internal_distro_notif(&plan.distro_label, &started_msg);
 
         let eng = Arc::clone(self);
         thread::spawn(move || {
-            let res = crate::distro_update::run_background_update(&plan, &password);
+            use crate::{
+                distro_update::Outcome,
+                progress::{Action, Job},
+            };
+            let mut job = Job::new("update");
+            let res = crate::distro_update::run_background_update(&plan, &password, &mut job);
             drop(password);
+            let restart_offer = matches!(res, Ok(Outcome::Completed(true)));
+            job.task.rate = None;
+            job.task.eta = None;
+            job.task.manager = Some(plan.manager.into());
             let (title, body) = {
                 let mut st = eng.state.state_guard();
                 st.distro_update_running = false;
                 match res {
-                    Ok(restart) => (
+                    Ok(Outcome::Cancelled) => (
+                        plan.distro_label.clone(),
+                        st.tr
+                            .get(if plan.manager == "pacman" {
+                                "progress_arch_cancel"
+                            } else {
+                                "progress_cancelled"
+                            })
+                            .cloned()
+                            .unwrap_or_default(),
+                    ),
+                    Ok(Outcome::Completed(restart)) => (
                         st.tr
                             .get("distro_upd_done_title")
                             .cloned()
@@ -299,27 +485,59 @@ impl DynaisEngine {
                             .cloned()
                             .unwrap_or_else(|| "Paketler güncellendi.".into()),
                     ),
-                    Err(err) => (
+                    Err(ref err) => (
                         st.tr
                             .get("distro_upd_fail_title")
                             .cloned()
                             .unwrap_or_else(|| "Güncelleme Başarısız".into()),
-                        err,
+                        err.clone(),
                     ),
                 }
             };
             eng.emit_groups(SIG_STATE, 0);
-            eng.show_internal_distro_notif(&title, &body);
+            if restart_offer {
+                job.task.percent = Some(100.);
+                job.stage("completed", "restart");
+                {
+                    let mut st = eng.state.state_guard();
+                    st.primary_task_key = job.task.key.clone();
+                    st.expanded_show_clock = false;
+                    st.mode = "media_expanded".into();
+                    st.collapse_timer_running = false;
+                    st.update_secondary_bubble_info();
+                }
+                stop_qt_timer(TIMER_COLLAPSE);
+                eng.emit_groups(SIG_STATE | SIG_MEDIA, 0);
+                if job.wait(Duration::from_secs(60)) == Some(Action::Restart) {
+                    job.stage("completed", "confirm");
+                    if job.wait(Duration::from_secs(12)) == Some(Action::Confirm) {
+                        let st = eng.state.state_guard();
+                        if st.distro_generation == generation && !st.distro_update_running {
+                            drop(st);
+                            eng.power_action("reboot");
+                        }
+                    }
+                }
+                job.finish("ended");
+            } else {
+                eng.show_internal_distro_notif(&title, &body);
+                job.finish(match res {
+                    Ok(Outcome::Completed(_)) => "completed",
+                    Ok(Outcome::Cancelled) => "cancelled",
+                    Err(_) => "failed",
+                });
+            }
         });
     }
 
     pub(super) fn submit_sudo_password(self: &Arc<Self>, password: String) {
+        let password = zeroize::Zeroizing::new(password);
         if password.is_empty() {
             return;
         }
         let plan = {
             let mut st = self.state.state_guard();
-            if st.sudo_prompt_busy || st.mode != "sudo_prompt" {
+            if !st.cfg.island_sudo_prompt || st.sudo_prompt_busy || st.mode != "sudo_prompt" {
                 return;
             }
             let Some(p) = st.pending_distro_plan.clone() else {
@@ -332,24 +550,26 @@ impl DynaisEngine {
         self.emit_groups(SIG_STATE, 0);
 
         let eng = Arc::clone(self);
-        thread::spawn(move || match crate::distro_update::verify_sudo_password(&password) {
-            Ok(()) => {
-                eng.spawn_distro_update_worker(plan, password);
-            }
-            Err(err_key) => {
-                drop(password);
-                {
-                    let mut st = eng.state.state_guard();
-                    st.sudo_prompt_busy = false;
-                    st.sudo_prompt_error = st
-                        .tr
-                        .get(err_key)
-                        .cloned()
-                        .unwrap_or_else(|| "Hatalı şifre, tekrar deneyin".into());
+        thread::spawn(
+            move || match crate::distro_update::verify_sudo_password(&password) {
+                Ok(()) => {
+                    eng.spawn_distro_update_worker(plan, password);
                 }
-                eng.emit_groups(SIG_STATE, 0);
-            }
-        });
+                Err(err_key) => {
+                    drop(password);
+                    {
+                        let mut st = eng.state.state_guard();
+                        st.sudo_prompt_busy = false;
+                        st.sudo_prompt_error = st
+                            .tr
+                            .get(err_key)
+                            .cloned()
+                            .unwrap_or_else(|| "Hatalı şifre, tekrar deneyin".into());
+                    }
+                    eng.emit_groups(SIG_STATE, 0);
+                }
+            },
+        );
     }
 
     pub(super) fn cancel_sudo_prompt(&self) {
@@ -367,6 +587,13 @@ impl DynaisEngine {
     }
 
     pub(super) fn invoke_current_notif_action(self: &Arc<Self>, key: &str) {
+        if key.starts_with("calendar:") {
+            if self.snooze_calendar(None, key) {
+                stop_qt_timer(TIMER_COLLAPSE);
+                self.on_collapse_timeout();
+            }
+            return;
+        }
         let (id, intercept_plan) = {
             let mut st = self.state.state_guard();
             let allowed = if key == "default" {
@@ -431,7 +658,11 @@ impl DynaisEngine {
         self.invoke_current_notif_action("default");
     }
 
-    pub(super) fn invoke_history_notif_action(self: &Arc<Self>, _hist_id: i64, _key: &str) {
+    pub(super) fn invoke_history_notif_action(self: &Arc<Self>, hist_id: i64, key: &str) {
+        if key.starts_with("calendar:") {
+            self.snooze_calendar(Some(hist_id), key);
+            return;
+        }
         // Persisted IDs belong to an earlier notification lifetime. No launch authority.
         stop_qt_timer(TIMER_CC_LEAVE);
         self.on_collapse_timeout();
@@ -451,6 +682,9 @@ impl DynaisState {
             let k = notif_app_key(cand, "", "");
             if !k.is_empty() {
                 if let Some(info) = self.notif_rules.get(&k) {
+                    if rule_expired(info, notification_now()) {
+                        continue;
+                    }
                     return info
                         .get("mode")
                         .and_then(|v| v.as_str())
@@ -493,6 +727,10 @@ impl DynaisState {
             }),
         );
         self.notif_history.truncate(30);
+        self.replies.retain(|r| {
+            r.history
+                .is_none_or(|id| self.notif_history.iter().any(|row| row["id"] == id))
+        });
         persist(&self.notif_history, |snapshot| save_notif_history(snapshot));
     }
 }
@@ -516,7 +754,13 @@ pub(super) fn load_notif_rules() -> BTreeMap<String, Value> {
     serde_json::from_str(&txt).unwrap_or_default()
 }
 
-fn save_notif_rules(rules: &BTreeMap<String, Value>) {
+pub(super) fn notification_now() -> i64 {
+    unsafe { libc::time(std::ptr::null_mut()) as i64 }
+}
+pub(super) fn rule_expired(rule: &Value, now: i64) -> bool {
+    rule["until"].as_i64().is_some_and(|t| t <= now)
+}
+pub(super) fn save_notif_rules(rules: &BTreeMap<String, Value>) {
     let dir = config_dir();
     let _ = fs::create_dir_all(&dir);
     if let Ok(txt) = serde_json::to_string_pretty(rules) {
@@ -545,4 +789,23 @@ pub(super) fn save_notif_history(hist: &[Value]) {
             txt.as_bytes(),
         );
     }
+}
+
+#[test]
+fn grouping_does_not_modify_action_history_and_expiry_is_exact() {
+    let history = vec![
+        json!({"id":3,"appKey":"a"}),
+        json!({"id":2,"appKey":"b"}),
+        json!({"id":1,"appKey":"a"}),
+    ];
+    let ui = grouped_notifications(&history, &[]);
+    assert_eq!(
+        (ui[0]["groupSize"].as_i64(), ui[1]["id"].as_i64()),
+        (Some(2), Some(1))
+    );
+    assert_eq!(history[1]["id"], 2);
+    let rule = json!({"until":3700});
+    assert!(!rule_expired(&rule, 3699));
+    assert!(rule_expired(&rule, 3700));
+    assert!(!rule_expired(&json!({"mode":"silent"}), 3701));
 }

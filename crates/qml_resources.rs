@@ -7,7 +7,11 @@ pub fn stage(out: &Path, prefix: &str, cachegen: &Path, extra: &[&str]) -> Strin
     println!("cargo:rerun-if-changed=qml");
     println!("cargo:rerun-if-env-changed=QT_QMLCACHEGEN");
     let mut names = Vec::new();
-    for entry in fs::read_dir("qml").expect("read QML directory") {
+    println!("cargo:rerun-if-changed=../shared-qml");
+    for entry in fs::read_dir("qml")
+        .expect("read QML directory")
+        .chain(fs::read_dir("../shared-qml").expect("read shared QML directory"))
+    {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().expect("UTF-8 QML filename");
         if !name.ends_with(".qml") {

@@ -74,6 +74,17 @@ esac
         "--user show-environment", "--user daemon-reload",
         "--user enable dynais.service", "--user restart dynais.service",
     ]
+    # Test the installed unit, including its ordering on Plasma. Pulling
+    # Plasma into a non-KDE session would break desktop-independent startup.
+    unit = (home / ".config/systemd/user/dynais.service").read_text().splitlines()
+    def values(key):
+        return {word for line in unit if line.startswith(key + "=")
+                for word in line.split("=", 1)[1].split()}
+    assert "plasma-workspace.target" in values("After")
+    assert "plasma-workspace.target" not in values("Wants") | values("Requires")
+    assert "graphical-session.target" in values("WantedBy") & values("PartOf")
+    assert values("ConditionEnvironment") == {"|WAYLAND_DISPLAY", "|DISPLAY"}
+    print("PASS  display guards and Plasma startup ordering without a Plasma dependency")
     log.unlink()
     subprocess.run(["bash", installer], env=dict(env, BUS_STATUS="1"), check=True)
     assert log.read_text().splitlines() == ["--user show-environment"]

@@ -11,6 +11,7 @@ use qt_build::{find_qt_tool, pkg_config_flags};
 fn main() {
     qt_build::track_environment();
     println!("cargo:rerun-if-changed=../bridge_lifetime.h");
+    println!("cargo:rerun-if-changed=../icon_provider.h");
     println!("cargo:rerun-if-changed=cpp/settings_shim.h");
     println!("cargo:rerun-if-changed=cpp/settings_shim.cpp");
     println!("cargo:rerun-if-changed=qml/settings.qml");
@@ -34,7 +35,6 @@ fn main() {
         .args([
             "--name",
             "dynais_settings",
-            "--no-compress",
             "-o",
             "qrc_settings.cpp",
             "settings.qrc"

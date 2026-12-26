@@ -8,7 +8,7 @@ Rectangle {
     property real fallbackIconSize: 16
     readonly property string artUrl: Bridge.trackArt !== "" ? Bridge.trackArt : Bridge.playerIconUrl
 
-    radius: width * 0.29
+    radius: hostWindow.look.win10 ? 0 : width * 0.29
     color: Qt.rgba(1, 1, 1, 0.10)
 
     Image {
@@ -18,7 +18,7 @@ Rectangle {
         source: cover.artUrl !== "" ? "image://media-cover/" + encodeURIComponent(cover.artUrl) : ""
         asynchronous: true
         sourceSize: hostWindow.coverThumbnailSize
-        visible: status === Image.Ready
+        visible: status === Image.Ready && implicitWidth > 1
     }
 
     SysIcon {
@@ -28,6 +28,6 @@ Rectangle {
         iconColor: hostWindow.accentCol
         width: cover.fallbackIconSize
         height: width
-        visible: art.status !== Image.Ready
+        visible: !art.visible
     }
 }

@@ -137,7 +137,7 @@ impl DynaisEngine {
         };
         let mut new_sc = load_shortcuts_raw();
         DynaisState::normalize_shortcuts(&mut new_sc);
-        let layout = load_cc_layout();
+        let layout = load_cc_layout_for(&new_cfg);
         let changed = {
             let st = self.state.state_guard();
             st.shortcuts_raw != new_sc
@@ -172,15 +172,28 @@ impl DynaisEngine {
             let prev_sup = st.cfg.desktop_type_search && st.cfg.suppress_de_search;
             let next_sup = new_cfg.desktop_type_search && new_cfg.suppress_de_search;
             let was_fs_hidden = st.is_effectively_fs_hidden();
+            let changed_style = new_cfg.island_style != st.cfg.island_style;
+            if changed_style {
+                st.cc_edit_snapshot = None;
+                st.cc_edit_active = false;
+            }
             if !st.cc_edit_active && st.cc_edit_snapshot.is_none() {
                 st.cc_layout = layout;
+            }
+            if palette::is_query(st.search_query.trim())
+                && (st.cfg.slash_commands != new_cfg.slash_commands
+                    || st.cfg.confirm_power_commands != new_cfg.confirm_power_commands)
+            {
+                st.clear_search_results();
+                mask |= SIG_SEARCH;
             }
             if st.cfg.language != new_cfg.language {
                 st.clear_search_results();
                 mask |= SIG_SEARCH;
-                st.tr = shared_translations(&new_cfg.language);
+                st.tr = translations::for_daemon(&new_cfg.language);
                 mask |= SIG_LANGUAGE | SIG_CALENDAR;
             }
+            let delay_changed = st.cfg.fullscreen_peek_ms != new_cfg.fullscreen_peek_ms;
             st.cfg = new_cfg;
             let fs_hidden = st.is_effectively_fs_hidden();
             if fs_hidden != was_fs_hidden {
@@ -188,6 +201,8 @@ impl DynaisEngine {
                 if !st.compositor_cursor_active() {
                     st.cursor_zone_since = None;
                 }
+                st.update_fullscreen_cursor_timer();
+            } else if delay_changed && st.cursor_zone_since.is_some() && !st.cursor_peek {
                 st.update_fullscreen_cursor_timer();
             }
             if let Some(values) = values {

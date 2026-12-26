@@ -295,6 +295,31 @@ pub fn collect_audio_devices() -> (Vec<Value>, Vec<Value>, i32, bool) {
     (outputs, inputs, mic_pct, mic_muted)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ExternalBrightness {
+    Plasma,
+    Ddc,
+}
+
+// A connected monitor or an installed ddcutil alone doesn't imply VCP 10.
+fn ddc_luminance(output: &str) -> Option<(i32, i32)> {
+    output.lines().find_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let ["VCP", "10", "C", current, maximum] = fields.as_slice() else { return None };
+        let (cur, max) = (current.parse::<i32>().ok()?, maximum.parse::<i32>().ok()?);
+        if max <= 0 || !(0..=max).contains(&cur) { return None; }
+        Some(((cur as f64 * 100.0 / max as f64).round() as i32, max))
+    })
+}
+
+#[test]
+fn ddc_requires_a_real_luminance_control() {
+    assert_eq!(ddc_luminance("VCP 10 C 50 200"), Some((25, 200)));
+    for invalid in ["VCP 10 C 0 0", "VCP 10 C 101 100", "VCP 12 C 70 100", "VCP 10 ERR"] {
+        assert!(ddc_luminance(invalid).is_none());
+    }
+}
+
 pub fn read_sysfs_backlight() -> Option<(i32, i32)> {
     let rd = fs::read_dir("/sys/class/backlight").ok()?;
     for entry in rd.flatten() {
@@ -446,37 +471,13 @@ impl DynaisEngine {
         stop_qt_timer(TIMER_CC_LEAVE);
         self.on_collapse_timeout();
         match action {
-            "lock" => {
-                let _ = Command::new("loginctl")
-                    .arg("lock-session")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn_background();
-            }
-            "suspend" => {
-                let _ = Command::new("systemctl")
-                    .arg("suspend")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn_background();
+            "lock" | "suspend" | "poweroff" | "reboot" => {
+                let action = action.to_owned();
+                thread::spawn(move || crate::desktop_actions::power(&action));
             }
             "logout" => {
                 let de = self.current_desktop.clone();
                 thread::spawn(move || crate::desktop_actions::logout(&de));
-            }
-            "reboot" => {
-                let _ = Command::new("systemctl")
-                    .arg("reboot")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn_background();
-            }
-            "poweroff" => {
-                let _ = Command::new("systemctl")
-                    .arg("poweroff")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn_background();
             }
             _ => {}
         }
@@ -549,18 +550,25 @@ impl DynaisEngine {
 
     pub(super) fn set_system_brightness(&self, pct: i32) {
         let p = pct.clamp(5, 100);
-        let raw_val = {
+        let (raw_val, external) = {
             let mut st = self.state.state_guard();
+            if !st.controls_hardware().has_backlight { return; }
             st.bri_pct = p;
             st.ignoring_bri_watch = true;
-            (((p as f64) / 100.0) * (st.bri_max as f64)).round() as i32
+            ((((p as f64) / 100.0) * (st.bri_max as f64)).round() as i32, st.external_brightness)
         };
         self.emit_groups(SIG_SYSTEM, 0);
         arm_qt_timer(TIMER_IGNORE_BRI, 400, true);
 
         let desktop = self.current_desktop.clone();
         queue_control_write(ControlWrite::Brightness, move || {
-            if (desktop.contains("kde") || desktop.contains("plasma"))
+            if external == Some(ExternalBrightness::Ddc) {
+                if let Some(tool) = which_bin("ddcutil") {
+                    let _ = limited_output(&tool, &["setvcp", "10", &raw_val.to_string()], Duration::from_secs(2), 2048);
+                }
+                return;
+            }
+            if (external == Some(ExternalBrightness::Plasma) || desktop.contains("kde") || desktop.contains("plasma"))
                 && unsafe { qt_set_brightness(true, raw_val) }
             {
                 return;
@@ -858,7 +866,7 @@ impl DynaisEngine {
                 let _ = save_config(cfg);
             });
             if effect != "none" {
-                st.dnd_glow_color1 = st.cfg.accent_color.clone();
+                st.dnd_glow_color1 = st.cfg.active_palette()[1].to_owned();
                 st.dnd_glow_color2 = "#f38ba8".to_string();
                 true
             } else {
@@ -875,13 +883,13 @@ impl DynaisEngine {
     pub(super) fn preview_dnd_glow(&self) {
         {
             let mut st = self.state.state_guard();
-            st.dnd_glow_color1 = st.cfg.accent_color.clone();
+            st.dnd_glow_color1 = st.cfg.active_palette()[1].to_owned();
             st.dnd_glow_color2 = "#f38ba8".to_string();
         }
         self.emit_groups(SIG_STATE | SIG_DND_GLOW, 0);
     }
 
-    fn set_dnd_enabled(self: &Arc<Self>, on: bool) {
+    pub(super) fn set_dnd_enabled(self: &Arc<Self>, on: bool) {
         {
             let mut st = self.state.state_guard();
             st.dnd_on = on;
@@ -1030,30 +1038,31 @@ impl DynaisEngine {
     }
 
     pub(super) fn toggle_mic_mute(&self) {
-        let muted = {
+        let (muted,play) = {
             let mut st = self.state.state_guard();
             st.mic_muted = !st.mic_muted;
-            st.mic_muted
+            (st.mic_muted,st.tools.mic() && !st.dnd_on && !st.vol_muted)
         };
         self.emit_groups(SIG_AUDIO_DEVICES, 0);
         queue_control_write(ControlWrite::Toggle, move || {
-            if let Some(wpctl) = which_bin("wpctl") {
-                let _ = cmd_c(&wpctl)
+            let result=if let Some(wpctl) = which_bin("wpctl") {
+                cmd_c(&wpctl)
                     .args([
                         "set-mute",
                         "@DEFAULT_AUDIO_SOURCE@",
                         if muted { "1" } else { "0" },
                     ])
-                    .status();
+                    .status()
             } else if let Some(pactl) = which_bin("pactl") {
-                let _ = cmd_c(&pactl)
+                cmd_c(&pactl)
                     .args([
                         "set-source-mute",
                         "@DEFAULT_SOURCE@",
                         if muted { "1" } else { "0" },
                     ])
-                    .status();
-            }
+                    .status()
+            }else{return;};
+            if play && result.is_ok_and(|s|s.success()){tools::effect(if muted{410.}else{720.});}
         });
     }
 
@@ -1078,23 +1087,33 @@ impl DynaisEngine {
                 }
             });
         }
-        {
+        let wired_revision = {
             let mut st = self.state.state_guard();
             if st.sys_refresh_busy {
                 return;
             }
             st.sys_refresh_busy = true;
-        }
+            st.wired_revision
+        };
         let eng = Arc::clone(self);
         thread::spawn(move || {
             let (vol, muted) = get_system_volume();
 
             let mut cur_b = 0i32;
             let mut max_b = 0i32;
+            let internal = dynais_core::hardware::hardware().has_backlight;
+            let mut external = None;
             let mut bri_opt = None;
-            if unsafe { qt_kde_get_brightness(&mut cur_b, &mut max_b) } && max_b > 0 {
+            if unsafe { qt_kde_get_brightness(&mut cur_b, &mut max_b) } && max_b > 0 && (0..=max_b).contains(&cur_b) {
                 let pct = (((cur_b as f64) / (max_b as f64)) * 100.0).round() as i32;
                 bri_opt = Some((pct.clamp(5, 100), max_b));
+                if !internal { external = Some(ExternalBrightness::Plasma); }
+            } else if !internal {
+                if let Some(tool) = which_bin("ddcutil") {
+                    bri_opt = limited_output(&tool, &["getvcp", "10", "--terse"], Duration::from_millis(1500), 2048)
+                        .ok().and_then(|out| ddc_luminance(&String::from_utf8_lossy(&out)));
+                    if bri_opt.is_some() { external = Some(ExternalBrightness::Ddc); }
+                }
             } else if let Some((pct, mx)) = read_sysfs_backlight() {
                 bri_opt = Some((pct, mx));
             } else if let Some(bctl) = which_bin("brightnessctl") {
@@ -1151,11 +1170,20 @@ impl DynaisEngine {
                 }
             }
 
-            let pwr_prof = query_power_profile();
+            let pwr_prof = if dynais_core::hardware::hardware().has_power_profiles {
+                query_power_profile()
+            } else {
+                "balanced".into()
+            };
             let battery = crate::proc_monitor::read_battery_power_state().unwrap_or((100, false));
 
+            let mut mask = SIG_SYSTEM;
             {
                 let mut st = eng.state.state_guard();
+                if st.external_brightness != external {
+                    st.external_brightness = external;
+                    mask |= SIG_CC_LAYOUT;
+                }
                 st.vol_pct = vol;
                 st.vol_muted = muted;
                 if let Some((bp, bm)) = bri_opt {
@@ -1163,7 +1191,12 @@ impl DynaisEngine {
                     st.bri_max = bm;
                 }
                 st.airplane_on = (adapters.wifi || bt_present) && !wifi_on && !bt_on;
-                st.adapters = adapters;
+                // Slow desktop queries can outlive a newer Connect/Disconnect.
+                if !st.wired_busy && st.wired_revision == wired_revision {
+                    st.adapters = adapters;
+                } else {
+                    st.adapters.wifi = adapters.wifi;
+                }
                 st.bt_present = bt_present;
                 st.wifi_on = wifi_on;
                 st.wifi_ssid = wifi_ssid;
@@ -1177,7 +1210,7 @@ impl DynaisEngine {
                 (st.bat_pct, st.bat_charging) = battery;
                 st.sys_refresh_busy = false;
             }
-            eng.emit_groups(SIG_SYSTEM, 0);
+            eng.emit_groups(mask, 0);
         });
     }
 

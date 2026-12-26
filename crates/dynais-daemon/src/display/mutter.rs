@@ -281,6 +281,13 @@ impl State {
         let old = self.snapshot()?;
         let mut new = old.clone();
         match action {
+            "vrr-on"|"vrr-off"=>{
+                let g=new.groups.iter_mut().find(|g|g.outputs.len()==1 && g.outputs[0].name==name)?;
+                let mode=monitor.modes.iter().find(|m|m.id==g.outputs[0].mode)?;
+                let next=monitor.modes.iter().find(|m|m.width==mode.width && m.height==mode.height &&
+                    (m.hz-mode.hz).abs()<0.1 && m.is_vrr==(action=="vrr-on") && m.scales.contains(&g.scale))?;
+                g.outputs[0].mode=next.id.clone();
+            }
             "primary" => {
                 let target = new
                     .groups
@@ -309,6 +316,9 @@ impl State {
         if old == new {
             return None;
         }
+        self.changes(old,new)
+    }
+    fn changes(&self,old:Layout,new:Layout)->Option<(Change,Change)>{
         let preview = new.clone().canonical();
         let ids: Vec<_> = self.monitors.iter().map(|m| m.identity.clone()).collect();
         Some((
@@ -383,6 +393,17 @@ impl State {
                 .map_or(json!(0), |s| json!(s));
             row["primary"] =
                 json!(group.is_some_and(|g| g.primary) && source == Some(&monitor.connector));
+            if let Some(g)=group {
+                let scale=if self.layout_mode==1{g.scale}else{1.0};
+                let (w,h)=if g.transform%2==1{(active.height,active.width)}else{(active.width,active.height)};
+                row["position"]=json!({"x":g.x,"y":g.y});
+                row["logicalWidth"]=json!((f64::from(w)/scale).round() as i32);
+                row["logicalHeight"]=json!((f64::from(h)/scale).round() as i32);
+                if g.connectors.len()==1 && monitor.modes.iter().any(|m|m.width==active.width && m.height==active.height &&
+                    (m.hz-active.hz).abs()<0.1 && m.is_vrr!=active.is_vrr && m.scales.contains(&g.scale)){
+                    row["variableRefresh"]=json!(active.is_vrr);
+                }
+            }
             row["canMirror"] = json!(can_mirror);
             row["mirrorUnsupported"] = json!(!self.can_mirror);
             if monitor.supports_hdr() {
@@ -439,6 +460,19 @@ pub(super) fn query() -> Option<Vec<Value>> {
     (!rows.is_empty()).then_some(rows)
 }
 
+pub(super) fn layout_plan(previous:&[super::profiles::Panel],target:&[super::profiles::Panel])->Option<(DisplayChange,DisplayChange)>{
+    let state=State::read()?;
+    if super::profiles::current(&state.menu())?!=previous{return None;}
+    let old=state.snapshot()?;
+    let mut new=old.clone();
+    for g in &mut new.groups{
+        let p=target.iter().find(|p|p.name==g.outputs[0].name)?;
+        g.x=p.x.try_into().ok()?;g.y=p.y.try_into().ok()?;g.primary=p.primary;
+    }
+    let (new,old)=state.changes(old,new)?;
+    Some((DisplayChange::Mutter(new),DisplayChange::Mutter(old)))
+}
+
 pub(super) fn plan(name: &str, action: &str) -> Option<(DisplayChange, DisplayChange)> {
     let (new, old) = State::read()?.plan(name, action)?;
     Some((DisplayChange::Mutter(new), DisplayChange::Mutter(old)))
@@ -461,6 +495,18 @@ mod tests {
             "globalScale":false,"monitors":[monitor("panel",1920,false),monitor("hdmi",2560,true)],
             "groups":[{"x":0,"y":0,"scale":2.0,"transform":0,"primary":true,"connectors":["panel"]},
                       {"x":0,"y":540,"scale":1.0,"transform":1,"primary":false,"connectors":["hdmi"]}]})).unwrap()
+    }
+
+    #[test]
+    fn variable_mode_uses_matching_timing_and_retains_transform(){
+        let mut state=setup();
+        assert!(state.plan("panel","vrr-on").is_none());
+        state.monitors[0].modes.push(Mode{id:"variable".into(),width:1920,height:1080,hz:60.,scales:vec![2.],is_vrr:true,is_preferred:false});
+        assert_eq!(state.menu()[0]["variableRefresh"],false);
+        let (change,undo)=state.plan("panel","vrr-on").unwrap();
+        assert_eq!(change.layout.groups[0].outputs[0].mode,"variable");
+        assert_eq!(undo.layout,state.snapshot().unwrap());
+        assert_eq!(state.menu()[1]["logicalWidth"],1080);
     }
 
     #[test]

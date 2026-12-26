@@ -49,6 +49,8 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(bool wifiConnecting READ wifiConnecting NOTIFY wifiListChanged)
     Q_PROPERTY(bool wifiPresent READ wifiPresent NOTIFY systemChanged)
     Q_PROPERTY(bool wiredAvailable READ wiredAvailable NOTIFY systemChanged)
+    Q_PROPERTY(bool wiredBusy READ wiredBusy NOTIFY systemChanged)
+    Q_PROPERTY(bool hasWidgets READ hasWidgets NOTIFY ccLayoutChanged)
     Q_PROPERTY(bool wiredConnected READ wiredConnected NOTIFY systemChanged)
     Q_PROPERTY(bool btPresent READ btPresent NOTIFY systemChanged)
     Q_PROPERTY(QVariantList ccHiddenTiles READ ccHiddenTiles NOTIFY ccLayoutChanged)
@@ -120,6 +122,17 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(QString trackLenText READ trackLenText NOTIFY mediaProgressChanged)
     Q_PROPERTY(double trackProgressRatio READ trackProgressRatio NOTIFY mediaProgressChanged)
 
+    Q_PROPERTY(QVariantMap pulseCapture READ pulseCapture NOTIFY pulseCaptureChanged)
+    Q_PROPERTY(QVariantMap quickNotes READ quickNotes NOTIFY toolsChanged)
+    Q_PROPERTY(QVariantMap desktopTools READ desktopTools NOTIFY toolsChanged)
+    Q_PROPERTY(QVariantList playerChoices READ playerChoices NOTIFY mediaChanged)
+    Q_PROPERTY(QVariantMap timing READ timing NOTIFY timingChanged)
+    Q_PROPERTY(bool timerCs READ timerCs NOTIFY configChanged)
+    Q_PROPERTY(bool timerSound READ timerSound NOTIFY configChanged)
+    Q_PROPERTY(bool syncedLyrics READ syncedLyrics NOTIFY configChanged)
+    Q_PROPERTY(QVariantMap playback READ playback NOTIFY mediaProgressChanged)
+    Q_PROPERTY(bool clipboardHistory READ clipboardHistory NOTIFY configChanged)
+    Q_PROPERTY(bool clipboardPersist READ clipboardPersist NOTIFY configChanged)
     Q_PROPERTY(QVariantMap progressTask READ progressTask NOTIFY progressChanged)
     Q_PROPERTY(QString progressEdgeEffect READ progressEdgeEffect NOTIFY configChanged)
     Q_PROPERTY(QString progressEffect READ progressEffect NOTIFY configChanged)
@@ -159,6 +172,7 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(bool batCharging READ batCharging NOTIFY systemChanged)
     Q_PROPERTY(int cpuPct READ cpuPct NOTIFY systemChanged)
     Q_PROPERTY(int ramPct READ ramPct NOTIFY systemChanged)
+    Q_PROPERTY(bool canAdjustBrightness READ canAdjustBrightness NOTIFY ccLayoutChanged)
     Q_PROPERTY(bool showBattery READ showBattery NOTIFY configChanged)
     Q_PROPERTY(bool hasSystemStats READ hasSystemStats NOTIFY configChanged)
     Q_PROPERTY(QString headerStatusText READ headerStatusText NOTIFY systemChanged)
@@ -168,6 +182,7 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(QVariantList shortcuts READ shortcuts NOTIFY shortcutsChanged)
     Q_PROPERTY(QVariantList taskList READ taskList NOTIFY taskListChanged)
     Q_PROPERTY(QString taskSort READ taskSort NOTIFY taskListChanged)
+    Q_PROPERTY(QString gpuText READ gpuText NOTIFY taskListChanged)
     Q_PROPERTY(QString netTotalText READ netTotalText NOTIFY taskListChanged)
     Q_PROPERTY(QVariantList powerButtons READ powerButtons NOTIFY configChanged)
     Q_PROPERTY(bool powerCompact READ powerCompact NOTIFY configChanged)
@@ -177,6 +192,8 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(QVariantList calWeekdayHeaders READ calWeekdayHeaders NOTIFY configChanged)
     Q_PROPERTY(QVariantList calDays READ calDays NOTIFY calendarChanged)
     Q_PROPERTY(QString calSelectedDateText READ calSelectedDateText NOTIFY calendarChanged)
+    Q_PROPERTY(QVariantMap calFile READ calFile NOTIFY calendarChanged)
+    Q_PROPERTY(QString calQuery READ calQuery NOTIFY calendarChanged)
     Q_PROPERTY(QVariantList calSelectedEvents READ calSelectedEvents NOTIFY calendarChanged)
 
     Q_PROPERTY(QVariantList ccTabOrder READ ccTabOrder NOTIFY ccLayoutChanged)
@@ -193,6 +210,7 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(bool ccIconNavigation READ ccIconNavigation NOTIFY configChanged)
     Q_PROPERTY(QString ccBtnAnim READ ccBtnAnim NOTIFY configChanged)
     Q_PROPERTY(int ccBtnAnimSpeedMs READ ccBtnAnimSpeedMs NOTIFY configChanged)
+    Q_PROPERTY(QVariantList monitorProfiles READ monitorProfiles NOTIFY displayListChanged)
     Q_PROPERTY(QVariantList displayOutputs READ displayOutputs NOTIFY displayListChanged)
     Q_PROPERTY(bool displayScanning READ displayScanning NOTIFY displayListChanged)
     Q_PROPERTY(bool displayChangeFailed READ displayChangeFailed NOTIFY displayListChanged)
@@ -217,8 +235,16 @@ class DynaisQtBridge : public QObject {
     Q_PROPERTY(QString textColor READ textColor NOTIFY configChanged)
     Q_PROPERTY(bool rtl READ rtl NOTIFY configChanged)
     Q_PROPERTY(int visualizerBars READ visualizerBars NOTIFY configChanged)
+    Q_PROPERTY(bool hoverTypeSearch READ hoverTypeSearch NOTIFY configChanged)
+    Q_PROPERTY(QString localeCode READ localeCode NOTIFY configChanged)
+    Q_PROPERTY(QString islandStyle READ islandStyle NOTIFY configChanged)
+    Q_PROPERTY(QVariantMap spectrumOptions READ spectrumOptions NOTIFY configChanged)
     Q_PROPERTY(QString monitorFollow READ monitorFollow NOTIFY configChanged)
     Q_PROPERTY(int fontSize READ fontSize NOTIFY configChanged)
+    Q_PROPERTY(bool liquidGlass READ liquidGlass NOTIFY configChanged)
+    Q_PROPERTY(bool autoTheme READ autoTheme NOTIFY configChanged)
+    Q_PROPERTY(bool autoLight READ autoLight NOTIFY configChanged)
+    Q_PROPERTY(bool gameMode READ gameMode NOTIFY configChanged)
     Q_PROPERTY(bool reduceMotion READ reduceMotion NOTIFY configChanged)
     Q_PROPERTY(double screenRefreshRate READ screenRefreshRate NOTIFY screenRefreshRateChanged)
     Q_PROPERTY(int frameIntervalMs READ frameIntervalMs NOTIFY screenRefreshRateChanged)
@@ -268,6 +294,8 @@ public:
     bool wifiConnecting() const { return boolProp(QStringLiteral("wifiConnecting")); }
     bool wifiPresent() const { return boolProp(QStringLiteral("wifiPresent")); }
     bool wiredAvailable() const { return boolProp(QStringLiteral("wiredAvailable")); }
+    bool wiredBusy() const { return boolProp(QStringLiteral("wiredBusy")); }
+    bool hasWidgets() const { return boolProp(QStringLiteral("hasWidgets")); }
     bool wiredConnected() const { return boolProp(QStringLiteral("wiredConnected")); }
     bool btPresent() const { return boolProp(QStringLiteral("btPresent")); }
     QVariantList ccHiddenTiles() const { return listProp(QStringLiteral("ccHiddenTiles")); }
@@ -337,6 +365,25 @@ public:
     QString trackLenText() const { return strProp(QStringLiteral("trackLenText"), QStringLiteral("00:00")); }
     double trackProgressRatio() const { return dblProp(QStringLiteral("trackProgressRatio")); }
 
+    QVariantMap pulseCapture() const { return mapProp(QStringLiteral("pulseCapture")); }
+    void captureAction(const QString &action, const QString &token) { callRust("captureAction", {action, token}); }
+    QVariantMap quickNotes() const {return mapProp(QStringLiteral("quickNotes"));}
+    QVariantMap desktopTools() const {return mapProp(QStringLiteral("desktopTools"));}
+    QVariantList playerChoices() const {return listProp(QStringLiteral("playerChoices"));}
+    Q_INVOKABLE void toolAction(const QString &op,const QString &value) {callRust("toolAction",{op,value});}
+    QVariantMap timing() const { return mapProp(QStringLiteral("timing")); }
+    bool timerCs() const { return boolProp(QStringLiteral("timerCs")); }
+    bool timerSound() const { return boolProp(QStringLiteral("timerSound")); }
+    bool syncedLyrics() const { return boolProp(QStringLiteral("syncedLyrics")); }
+    QVariantMap playback() const { return mapProp(QStringLiteral("playback")); }
+    bool clipboardHistory() const { return boolProp(QStringLiteral("clipboardHistory")); }
+    bool clipboardPersist() const { return boolProp(QStringLiteral("clipboardPersist")); }
+    Q_INVOKABLE void timerAudio(const QUrl &url) {
+        if (url.isEmpty()) callRust("timerAudio", {QStringLiteral("")});
+        else if (url.isLocalFile() && url.host().isEmpty() && !url.toLocalFile().isEmpty())
+            callRust("timerAudio", {url.toLocalFile()});
+    }
+    Q_INVOKABLE void timerAction(const QString &action, int value) { callRust("timerAction", {action, value}); }
     QVariantMap progressTask() const { return mapProp(QStringLiteral("progressTask")); }
     QString progressEdgeEffect() const { return strProp(QStringLiteral("progressEdgeEffect"), QStringLiteral("none")); }
     QString progressEffect() const { return strProp(QStringLiteral("progressEffect"), QStringLiteral("gradient")); }
@@ -375,6 +422,7 @@ public:
     bool batCharging() const { return boolProp(QStringLiteral("batCharging")); }
     int cpuPct() const { return intProp(QStringLiteral("cpuPct")); }
     int ramPct() const { return intProp(QStringLiteral("ramPct")); }
+    bool canAdjustBrightness() const { return boolProp(QStringLiteral("canAdjustBrightness"), false); }
     bool showBattery() const { return boolProp(QStringLiteral("showBattery"), true); }
     bool hasSystemStats() const { return boolProp(QStringLiteral("hasSystemStats"), true); }
     QString headerStatusText() const { return strProp(QStringLiteral("headerStatusText"), QStringLiteral("DynaIS")); }
@@ -383,6 +431,7 @@ public:
     QVariantList shortcuts() const { return listProp(QStringLiteral("shortcuts")); }
     QVariantList taskList() const { return listProp(QStringLiteral("taskList")); }
     QString taskSort() const { return strProp(QStringLiteral("taskSort"), QStringLiteral("cpu")); }
+    QString gpuText() const {return strProp(QStringLiteral("gpuText"));}
     QString netTotalText() const { return strProp(QStringLiteral("netTotalText"), QStringLiteral("—")); }
     QVariantList powerButtons() const { return listProp(QStringLiteral("powerButtons")); }
     bool powerCompact() const { return boolProp(QStringLiteral("powerCompact")); }
@@ -392,6 +441,8 @@ public:
     QVariantList calWeekdayHeaders() const { return listProp(QStringLiteral("calWeekdayHeaders")); }
     QVariantList calDays() const { return listProp(QStringLiteral("calDays")); }
     QString calSelectedDateText() const { return strProp(QStringLiteral("calSelectedDateText")); }
+    QVariantMap calFile() const { return mapProp(QStringLiteral("calFile")); }
+    QString calQuery() const { return strProp(QStringLiteral("calQuery")); }
     QVariantList calSelectedEvents() const { return listProp(QStringLiteral("calSelectedEvents")); }
 
     QVariantList ccTabOrder() const { return listProp(QStringLiteral("ccTabOrder")); }
@@ -408,6 +459,7 @@ public:
     bool ccIconNavigation() const { return boolProp(QStringLiteral("ccIconNavigation"), false); }
     QString ccBtnAnim() const { return strProp(QStringLiteral("ccBtnAnim"), QStringLiteral("bounce")); }
     int ccBtnAnimSpeedMs() const { return intProp(QStringLiteral("ccBtnAnimSpeedMs"), 240); }
+    QVariantList monitorProfiles() const {return listProp(QStringLiteral("monitorProfiles"));}
     QVariantList displayOutputs() const { return listProp(QStringLiteral("displayOutputs")); }
     bool displayScanning() const { return boolProp(QStringLiteral("displayScanning")); }
     bool displayChangeFailed() const { return boolProp(QStringLiteral("displayChangeFailed")); }
@@ -425,14 +477,22 @@ public:
     QString mediaEffect() const { return strProp(QStringLiteral("mediaEffect"), QStringLiteral("aurora")); }
     bool hoverExpand() const { return boolProp(QStringLiteral("hoverExpand"), true); }
     QString mediaCcClickMode() const { return strProp(QStringLiteral("mediaCcClickMode"), QStringLiteral("double")); }
-    QString bgColor() const { return strProp(QStringLiteral("bgColor"), QStringLiteral("#0d0e13")); }
+    QString bgColor() const { if (autoTheme()) return autoLight()?QStringLiteral("#f1f5fc"):QStringLiteral("#10141e"); return strProp(QStringLiteral("bgColor"), QStringLiteral("#0d0e13")); }
     double bgOpacity() const { return dblProp(QStringLiteral("bgOpacity"), 0.95); }
-    QString accentColor() const { return strProp(QStringLiteral("accentColor"), QStringLiteral("#89b4fa")); }
-    QString textColor() const { return strProp(QStringLiteral("textColor"), QStringLiteral("#f8fafc")); }
+    QString accentColor() const { if (autoTheme()) return autoLight()?QStringLiteral("#1155a9"):QStringLiteral("#88bfff"); return strProp(QStringLiteral("accentColor"), QStringLiteral("#89b4fa")); }
+    QString textColor() const { if (autoTheme()) return autoLight()?QStringLiteral("#132036"):QStringLiteral("#f6f9ff"); return strProp(QStringLiteral("textColor"), QStringLiteral("#f8fafc")); }
     bool rtl() const { return boolProp(QStringLiteral("rtl")); }
     int visualizerBars() const { return intProp(QStringLiteral("visualizerBars"), 14); }
+    bool hoverTypeSearch() const { return boolProp(QStringLiteral("hoverTypeSearch"), true); }
+    QString localeCode() const { return strProp(QStringLiteral("localeCode"), QStringLiteral("en")); }
+    QString islandStyle() const { return strProp(QStringLiteral("islandStyle"), QStringLiteral("classic")); }
+    QVariantMap spectrumOptions() const { return mapProp(QStringLiteral("spectrumOptions")); }
     QString monitorFollow() const { return strProp(QStringLiteral("monitorFollow"),QStringLiteral("focused")); }
     int fontSize() const { return intProp(QStringLiteral("fontSize"), 11); }
+    bool liquidGlass() const { return boolProp(QStringLiteral("liquidGlass")); }
+    bool autoTheme() const {return boolProp(QStringLiteral("autoTheme"));}
+    bool autoLight() const;
+    bool gameMode() const {return boolProp(QStringLiteral("gameMode"));}
     bool reduceMotion() const { return boolProp(QStringLiteral("reduceMotion")); }
     double screenRefreshRate() const { return m_refreshRate; }
     int frameIntervalMs() const {
@@ -447,6 +507,7 @@ public:
 
     // Invokable Slots (100% parity with QML Bridge.* calls)
     Q_INVOKABLE void trimClosedCenter();
+    Q_INVOKABLE void setGlassBlur(const QRectF &bounds, qreal radius);
     Q_INVOKABLE void setInputRegion(int x, int y, int w, int h);
     Q_INVOKABLE void setFullscreen(bool isFs);
     Q_INVOKABLE void setFullscreenInfo(bool isFs, const QString &winClass);
@@ -465,6 +526,8 @@ public:
     Q_INVOKABLE void swapActiveTask();
     Q_INVOKABLE void cycleTask(int delta);
     Q_INVOKABLE void selectTask(const QString &key);
+    Q_INVOKABLE void progressAction(const QString &key, uint ticket, const QString &action);
+    void copyShelfFile(const QString &source, const QString &target, const QString &sourceId, const QString &targetId);
     Q_INVOKABLE void setHovered(bool hovered);
     Q_INVOKABLE void openMediaExpanded();
     Q_INVOKABLE void onPillClicked();
@@ -473,6 +536,9 @@ public:
     Q_INVOKABLE void setAppNotifRule(const QString &appKey, const QString &appLabel, const QString &iconUrl, const QString &mode);
     Q_INVOKABLE void invokeCurrentNotificationAction(const QString &actionKey);
     Q_INVOKABLE void activateCurrentNotification();
+    Q_INVOKABLE void replyHistory(int id,const QString &text);
+    Q_INVOKABLE QString notificationLink(const QString &body) const;
+    Q_INVOKABLE void openNotificationLink(const QString &body);
     Q_INVOKABLE void invokeHistoryNotificationAction(int histId, const QString &actionKey);
     Q_INVOKABLE void activateHistoryNotification(int histId);
     Q_INVOKABLE void removeNotification(int notifId);
@@ -482,6 +548,16 @@ public:
 
     Q_INVOKABLE void calChangeMonth(int delta);
     Q_INVOKABLE void calSelectDate(const QString &dateStr);
+    Q_INVOKABLE void calTransfer(const QUrl &url, bool write) {
+        if (url.isLocalFile() && url.host().isEmpty() && !url.toLocalFile().isEmpty())
+            callRust("calTransfer", {url.toLocalFile(),write});
+    }
+    Q_INVOKABLE void calFinish(bool accept) { callRust("calFinish",{accept}); }
+    Q_INVOKABLE void calPlan(const QString &time, const QString &title, int lead, const QString &repeat) {
+        callRust("calPlan", {time, title, lead, repeat});
+    }
+    Q_INVOKABLE void calSearch(const QString &query) { callRust("calSearch", {query}); }
+    Q_INVOKABLE void calExclude(int id) { callRust("calExclude", {id}); }
     Q_INVOKABLE void calAddEvent(const QString &timeStr, const QString &title, int remindBeforeMin = -1);
     Q_INVOKABLE void calToggleEventDone(int eventId);
     Q_INVOKABLE void calRemoveEvent(int eventId);
@@ -511,7 +587,7 @@ public:
     Q_INVOKABLE void clickWifiNetwork(const QString &ssid, bool connected, bool needsPassword);
     Q_INVOKABLE void connectWifi(const QString &ssid, const QVariantMap &form) { callRust("connectWifi", {ssid, form}); }
     Q_INVOKABLE void toggleShortcutVisibility(int index) { callRust("toggleShortcutVisibility", {index}); }
-    Q_INVOKABLE void toggleWired() { callRust("toggleWired"); }
+    Q_INVOKABLE void setWiredConnected(bool connected) { callRust("setWiredConnected", {connected}); }
     Q_INVOKABLE void toggleCcTileVisibility(const QString &id) { callRust("toggleCcTileVisibility", {id}); }
     Q_INVOKABLE void scanBluetooth(bool forceRescan = false);
     Q_INVOKABLE void toggleBtDevice(const QString &mac, bool connected);
@@ -553,6 +629,8 @@ public:
     Q_INVOKABLE void toggleDnd();
 
     Q_INVOKABLE void setTaskManagerActive(bool active);
+    Q_INVOKABLE void taskSearch(const QString &query);
+    Q_INVOKABLE void taskLocation(const QString &path);
     Q_INVOKABLE void setTaskSort(const QString &sortKey);
     Q_INVOKABLE void refreshTaskManager();
     Q_INVOKABLE void taskAction(const QString &pidsCsv, const QString &action);
@@ -565,8 +643,14 @@ public:
 
 signals:
     void stateChanged();
+    void cardsChanged(bool widgets, const QVariantList &rows);
+    void watchEvent(quint64 id, const QString &name, int kind, int code, quint64 elapsed);
+    void phoneEvent(const QString &owner, const QString &device, bool call);
     void configChanged();
     void mediaChanged();
+    void pulseCaptureChanged();
+    void toolsChanged();
+    void timingChanged();
     void progressChanged();
     void mediaProgressChanged();
     void systemChanged();

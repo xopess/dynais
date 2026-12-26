@@ -81,8 +81,9 @@ dependencies = [
 
 [[package]]
 name = "dynais-core"
-version = "4.1.0"
+version = "5.0.0-beta.1"
 dependencies = [
+ "base64",
  "libc",
  "ring",
  "semver",
@@ -97,15 +98,16 @@ dependencies = [
 
 [[package]]
 name = "dynais-ctl"
-version = "4.1.0"
+version = "5.0.0-beta.1"
 dependencies = [
  "dynais-core",
+ "libc",
  "tempfile",
 ]
 
 [[package]]
 name = "dynais-daemon"
-version = "4.1.0"
+version = "5.0.0-beta.1"
 dependencies = [
  "base64",
  "cc",
@@ -116,11 +118,13 @@ dependencies = [
  "serde_json",
  "sha2",
  "shlex",
+ "tempfile",
+ "zeroize",
 ]
 
 [[package]]
 name = "dynais-settings"
-version = "4.1.0"
+version = "5.0.0-beta.1"
 dependencies = [
  "cc",
  "dynais-core",

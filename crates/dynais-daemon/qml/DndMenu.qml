@@ -12,7 +12,7 @@ Column {
         height: 26 * hostWindow.s
 
         Rectangle {
-            width: 58 * hostWindow.s; height: 24 * hostWindow.s; radius: 12 * hostWindow.s
+            width: 58 * hostWindow.s; height: 24 * hostWindow.s; radius: hostWindow.look.win10 ? 0 : 12 * hostWindow.s
             color: Qt.rgba(1, 1, 1, 0.10)
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
@@ -20,12 +20,14 @@ Column {
                 anchors.centerIn: parent
                 spacing: 3 * hostWindow.s
                 SysIcon {  hostWindow: dndMenuCol.hostWindow; kind: "back"; iconColor: Bridge.textColor; width: 11 * hostWindow.s; height: 11 * hostWindow.s; anchors.verticalCenter: parent.verticalCenter }
-                Text { text: Bridge.tr.back || "Geri"; color: Bridge.textColor; font.pixelSize: Math.round(10 * hostWindow.s); font.bold: true; anchors.verticalCenter: parent.verticalCenter }
+                Text { textFormat: Text.PlainText; text: Bridge.tr.back || "Geri"; color: Bridge.textColor; font.pixelSize: Math.round(10 * hostWindow.s); font.bold: true; anchors.verticalCenter: parent.verticalCenter }
             }
+            PointerReveal { shell: hostWindow }
             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Bridge.closeSubMenu() }
         }
 
         Text {
+            textFormat: Text.PlainText
             anchors.centerIn: parent
             text: Bridge.tr.dnd || "Rahatsız Etme"
             color: Bridge.textColor
@@ -34,17 +36,19 @@ Column {
         }
 
         Rectangle {
-            width: 52 * hostWindow.s; height: 24 * hostWindow.s; radius: 12 * hostWindow.s
+            width: 52 * hostWindow.s; height: 24 * hostWindow.s; radius: hostWindow.look.win10 ? 0 : 12 * hostWindow.s
             color: Bridge.dndOn ? hostWindow.accentCol : Qt.rgba(1, 1, 1, 0.12)
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             Text {
+                textFormat: Text.PlainText
                 anchors.centerIn: parent
                 text: Bridge.dndOn ? (Bridge.tr.on || "Açık") : (Bridge.tr.off || "Kapalı")
-                color: Bridge.dndOn ? "#0d0e13" : Bridge.textColor
+                color: Bridge.dndOn ? hostWindow.look.inkOn(hostWindow.accentCol) : Bridge.textColor
                 font.pixelSize: Math.round(10 * hostWindow.s)
                 font.bold: true
             }
+            PointerReveal { shell: hostWindow }
             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Bridge.toggleDnd() }
         }
     }
@@ -53,7 +57,7 @@ Column {
     Rectangle {
         width: parent.width
         height: 42 * hostWindow.s
-        radius: 12 * hostWindow.s
+        radius: hostWindow.look.win10 ? 0 : 12 * hostWindow.s
         color: Bridge.dndOn
             ? Qt.rgba(hostWindow.accentCol.r, hostWindow.accentCol.g, hostWindow.accentCol.b, 0.16)
             : Qt.rgba(1, 1, 1, 0.06)
@@ -71,14 +75,14 @@ Column {
             spacing: 10 * hostWindow.s
 
             Rectangle {
-                width: 26 * hostWindow.s; height: 26 * hostWindow.s; radius: 13 * hostWindow.s
+                width: 26 * hostWindow.s; height: 26 * hostWindow.s; radius: hostWindow.look.win10 ? 0 : 13 * hostWindow.s
                 color: Bridge.dndOn ? hostWindow.accentCol : Qt.rgba(1, 1, 1, 0.10)
                 anchors.verticalCenter: parent.verticalCenter
                 SysIcon {
                     hostWindow: dndMenuCol.hostWindow
                     anchors.centerIn: parent
                     kind: "dnd"
-                    iconColor: Bridge.dndOn ? "#0d0e13" : Bridge.textColor
+                    iconColor: Bridge.dndOn ? hostWindow.look.inkOn(hostWindow.accentCol) : Bridge.textColor
                     width: 13 * hostWindow.s; height: 13 * hostWindow.s
                 }
             }
@@ -87,6 +91,7 @@ Column {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 1 * hostWindow.s
                 Text {
+                    textFormat: Text.PlainText
                     text: Bridge.dndOn
                         ? (Bridge.dndRemainingMin > 0
                             ? (Bridge.tr.sub_active || "Aktif") + " · " + Bridge.dndRemainingMin + " " + (Bridge.tr.sub_remaining_min || "dk kaldı")
@@ -97,6 +102,7 @@ Column {
                     font.bold: true
                 }
                 Text {
+                    textFormat: Text.PlainText
                     text: Bridge.dndOn
                         ? (Bridge.tr.dnd_status_on || "Yalnızca bildirim ışığı yanar")
                         : (Bridge.tr.dnd_status_off || "Bildirimler normal görünür")
@@ -109,6 +115,7 @@ Column {
 
     // Duration presets
     Text {
+        textFormat: Text.PlainText
         text: Bridge.tr.sub_duration || "Süre"
         color: Qt.rgba(1, 1, 1, 0.65)
         font.pixelSize: Math.round(9 * hostWindow.s)
@@ -131,18 +138,20 @@ Column {
                 readonly property bool sel: Bridge.dndOn && (modelData.m === 0 ? Bridge.dndRemainingMin === 0 : Bridge.dndRemainingMin === modelData.m)
                 width: (parent.width - 20 * hostWindow.s) / 5
                 height: 25 * hostWindow.s
-                radius: 8 * hostWindow.s
+                radius: hostWindow.look.win10 ? 0 : 8 * hostWindow.s
                 color: sel ? hostWindow.accentCol : Qt.rgba(1, 1, 1, 0.08)
                 border.width: sel ? 0 : 1
                 border.color: Qt.rgba(1, 1, 1, 0.10)
 
                 Text {
+                    textFormat: Text.PlainText
                     anchors.centerIn: parent
                     text: modelData.lbl
-                    color: sel ? "#0d0e13" : Bridge.textColor
+                    color: sel ? hostWindow.look.inkOn(hostWindow.accentCol) : Bridge.textColor
                     font.pixelSize: Math.round(9 * hostWindow.s)
                     font.bold: true
                 }
+                PointerReveal { shell: hostWindow }
                 MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
@@ -157,6 +166,7 @@ Column {
         width: parent.width
         height: 18 * hostWindow.s
         Text {
+            textFormat: Text.PlainText
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
             text: Bridge.tr.dnd_fx_card_title || "Bildirim Işığı"
@@ -170,9 +180,10 @@ Column {
             anchors.verticalCenter: parent.verticalCenter
             width: prevLbl.implicitWidth + 14 * hostWindow.s
             height: 18 * hostWindow.s
-            radius: 9 * hostWindow.s
+            radius: hostWindow.look.win10 ? 0 : 9 * hostWindow.s
             color: Qt.rgba(hostWindow.accentCol.r, hostWindow.accentCol.g, hostWindow.accentCol.b, 0.18)
             Text {
+                textFormat: Text.PlainText
                 id: prevLbl
                 anchors.centerIn: parent
                 text: Bridge.tr.dnd_preview_short || "Önizle"
@@ -180,6 +191,7 @@ Column {
                 font.pixelSize: Math.round(9 * hostWindow.s)
                 font.bold: true
             }
+            PointerReveal { shell: hostWindow }
             MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
@@ -206,19 +218,21 @@ Column {
                 readonly property bool sel: Bridge.dndGlowEffect === modelData.k
                 width: dndFxTxt.implicitWidth + 14 * hostWindow.s
                 height: 23 * hostWindow.s
-                radius: 8 * hostWindow.s
+                radius: hostWindow.look.win10 ? 0 : 8 * hostWindow.s
                 color: sel ? hostWindow.accentCol : Qt.rgba(1, 1, 1, 0.08)
                 border.width: sel ? 0 : 1
                 border.color: Qt.rgba(1, 1, 1, 0.10)
 
                 Text {
+                    textFormat: Text.PlainText
                     id: dndFxTxt
                     anchors.centerIn: parent
                     text: modelData.lbl
-                    color: sel ? "#0d0e13" : Bridge.textColor
+                    color: sel ? hostWindow.look.inkOn(hostWindow.accentCol) : Bridge.textColor
                     font.pixelSize: Math.round(9 * hostWindow.s)
                     font.bold: sel
                 }
+                PointerReveal { shell: hostWindow }
                 MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor

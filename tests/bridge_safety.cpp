@@ -3,6 +3,12 @@
 #include <future>
 
 int main() {
+    const QString duplicate = QStringLiteral("Failed to register with host portal QDBusError("
+        "Could not register app ID: Connection already associated with an application ID)");
+    assert(dynais::redundantPortalWarning(QtWarningMsg, duplicate));
+    assert(!dynais::redundantPortalWarning(QtCriticalMsg, duplicate));
+    assert(!dynais::redundantPortalWarning(QtWarningMsg, QStringLiteral(
+        "Failed to register with host portal QDBusError(Could not register app ID: App info not found)")));
     assert(!dynais::copyBytes(nullptr, 1));
     assert(!dynais::copyBytes("a", SIZE_MAX));
     assert(!dynais::copyBytes("aa", 2, 1));

@@ -10,29 +10,31 @@ M3Btn {
     kind: "outline"
 
     contentItem: RowLayout {
-        spacing: 10
+        spacing: 10 * hostWindow.s
 
         Rectangle {
-            implicitWidth: 18
-            implicitHeight: 18
-            radius: 5
+            implicitWidth: 18 * hostWindow.s
+            implicitHeight: 18 * hostWindow.s
+            radius: Math.min(height / 2, hostWindow.design.controlRadius)
             color: colorButton.colorValue
-            border.width: 1
+            border.width: 1 * hostWindow.s
             border.color: hostWindow.mutedColor
         }
 
         Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
             text: colorButton.text
             color: hostWindow.textColor
-            font.pixelSize: 13
+            font.pixelSize: hostWindow.design.body
             wrapMode: Text.WordWrap
         }
 
         Text {
+            textFormat: Text.PlainText
             text: colorButton.colorValue
             color: hostWindow.mutedColor
-            font.pixelSize: 12
+            font.pixelSize: 12 * hostWindow.s
             font.family: "monospace"
         }
     }

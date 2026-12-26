@@ -9,6 +9,7 @@ name = "dynais-ctl"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 dynais-core = { path = "../dynais-core" }
 
 [dev-dependencies]

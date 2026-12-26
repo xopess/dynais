@@ -13,8 +13,10 @@ impl DynaisEngine {
         let eng = Arc::clone(self);
         thread::spawn(move || {
             let outs = crate::display::collect_displays_json();
+            let profiles = crate::display::profiles::names();
             {
                 let mut st = eng.state.state_guard();
+                st.monitor_profiles = profiles;
                 st.display_outputs = if st.mode == "control_center" || st.display_confirm_sec > 0 {
                     outs
                 } else {
@@ -22,6 +24,33 @@ impl DynaisEngine {
                 };
                 st.display_scanning = false;
             }
+            eng.emit_groups(SIG_DISPLAY_LIST, 0);
+        });
+    }
+
+    pub(super) fn monitor_profile(self: &Arc<Self>, name: String, remove: bool) {
+        {
+            let mut st = self.state.state_guard();
+            if st.display_scanning
+                || st.display_revert_snap.is_some()
+                || st.mode != "control_center"
+            {
+                return;
+            }
+            st.display_scanning = true;
+        }
+        self.emit_groups(SIG_DISPLAY_LIST, 0);
+        let eng = self.clone();
+        DESKTOP.run(move || {
+            let outputs = crate::display::collect_displays_json();
+            let profiles = crate::display::profiles::save(&name, remove, &outputs);
+            let mut st = eng.state.state_guard();
+            st.display_change_failed = profiles.is_none();
+            if let Some(profiles) = profiles {
+                st.monitor_profiles = profiles;
+            }
+            st.display_scanning = false;
+            drop(st);
             eng.emit_groups(SIG_DISPLAY_LIST, 0);
         });
     }

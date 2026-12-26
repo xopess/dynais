@@ -27,8 +27,9 @@ Image {
             body = "<path d='M4 4.5L15 12 4 19.5z' fill='" + colStr + "'/><rect x='16.5' y='4.5' width='3.5' height='15' rx='1' fill='" + colStr + "'/>";
         }
         var svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>" + body + "</svg>";
-        return "data:image/svg+xml;utf8," + encodeURIComponent(svg);
+        return "image://dynais-icon/" + encodeURIComponent(svg);
     }
 
-    source: svgFor(ic.kind, String(ic.iconColor))
+    // Hidden panels and OSDs have no image request until first shown.
+    source: visible ? svgFor(ic.kind, String(ic.iconColor)) : ""
 }

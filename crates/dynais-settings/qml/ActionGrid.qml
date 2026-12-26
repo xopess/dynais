@@ -4,8 +4,9 @@ import QtQuick.Layouts
 import QtQuick.Window
 
 GridLayout {
+    required property var hostWindow
     Layout.fillWidth: true
-    columns: width >= 380 ? 2 : 1
-    rowSpacing: 8
-    columnSpacing: 8
+    columns: width >= (hostWindow.look.mobile ? 420 : 380) * hostWindow.s ? 2 : 1
+    rowSpacing: hostWindow.design.gap
+    columnSpacing: rowSpacing
 }

@@ -228,7 +228,7 @@ impl DynaisEngine {
     pub(super) fn scan_wifi(self: &Arc<Self>, force_rescan: bool) {
         {
             let mut st = self.state.state_guard();
-            if st.wifi_scanning {
+            if !st.adapters.wifi || st.wifi_scanning {
                 return;
             }
             st.wifi_scanning = true;
@@ -845,9 +845,13 @@ impl DynaisEngine {
 
 impl DynaisEngine {
     pub(super) fn toggle_wifi(self: &Arc<Self>) {
+        self.set_wifi_radio(None);
+    }
+
+    pub(super) fn set_wifi_radio(self: &Arc<Self>, target: Option<bool>) {
         let (on, sub) = {
             let mut st = self.state.state_guard();
-            st.wifi_on = !st.wifi_on;
+            st.wifi_on = target.unwrap_or(!st.wifi_on);
             if !st.wifi_on {
                 st.wifi_ssid.clear();
                 st.wifi_signal_pct = 0;
@@ -882,12 +886,16 @@ impl DynaisEngine {
     }
 
     pub(super) fn toggle_bluetooth(self: &Arc<Self>) {
+        self.set_bluetooth_radio(None);
+    }
+
+    pub(super) fn set_bluetooth_radio(self: &Arc<Self>, target: Option<bool>) {
         let (on, sub) = {
             let mut st = self.state.state_guard();
             if !st.bt_present {
                 return;
             }
-            st.bt_on = !st.bt_on;
+            st.bt_on = target.unwrap_or(!st.bt_on);
             if !st.bt_on {
                 st.bt_connected_count = 0;
                 st.bt_connected_name.clear();

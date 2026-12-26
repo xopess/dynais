@@ -1,6 +1,16 @@
 // Auto-ported 40-language i18n module for DynaIS (Zero external runtime files)
 use std::collections::BTreeMap;
 
+mod live;
+mod productivity;
+mod media_tools;
+mod appearance;
+mod widgets;
+mod tools;
+mod panels;
+mod palette;
+mod clipboard;
+mod preferences;
 mod extra_packs;
 mod progress;
 mod actions;
@@ -272,6 +282,9 @@ pub const BASE_EN: &[(&str, &str)] = &[
     ("lbl_anim_speed", "Island Animation Speed"),
     ("tgl_bt_unnamed", "Hide unnamed Bluetooth devices"),
     ("tgl_fs_hide", "Hide in fullscreen, show on hover"),
+    ("tgl_show_volume", "Show volume in the island"),
+    ("lbl_volume_style", "Volume bar style"),
+    ("lbl_volume_timeout", "Volume bar timeout"),
     ("tgl_show_osd", "Show volume and brightness in the island"),
     ("tgl_notif_click_activate", "Open app when clicking a notification"),
     ("tgl_hover_exp", "Expand media controls on hover"),
@@ -707,6 +720,9 @@ pub const BASE_TR: &[(&str, &str)] = &[
     ("lbl_anim_speed", "Ada Animasyon Hızı"),
     ("tgl_bt_unnamed", "İsmi olmayan Bluetooth cihazlarını gizle"),
     ("tgl_fs_hide", "Tam ekranda gizle, imleç yaklaşınca göster"),
+    ("tgl_show_volume", "Ses düzeyini adada göster"),
+    ("lbl_volume_style", "Ses Barı Şekli"),
+    ("lbl_volume_timeout", "Ses Barı Kapanma Süresi"),
     ("tgl_show_osd", "Ses ve parlaklığı adada göster"),
     ("tgl_notif_click_activate", "Bildirime tıklayınca uygulamayı aç"),
     ("tgl_hover_exp", "Üzerine gelince medya kontrollerini aç"),
@@ -1036,6 +1052,16 @@ pub fn get_translations(lang_code: &str) -> BTreeMap<String, String> {
         out.insert(k.to_string(), v.to_string());
     }
     actions::insert(&mut out,code);
+    live::insert(&mut out,code);
+    productivity::insert(&mut out,code);
+    media_tools::insert(&mut out,code);
+    tools::insert(&mut out,code);
+    widgets::insert(&mut out,code);
+    panels::insert(&mut out,code);
+    palette::insert(&mut out,code);
+    clipboard::insert(&mut out,code);
+    preferences::insert(&mut out,code);
+    appearance::insert(&mut out,code);
     if let Some(&(_, pack)) = LANG_PACKS.iter().find(|&&(c, _)| c == code) {
         for (&k, &v) in PACK_KEYS.iter().zip(pack.iter()) {
             out.insert(k.to_string(), v.to_string());
@@ -1045,6 +1071,49 @@ pub fn get_translations(lang_code: &str) -> BTreeMap<String, String> {
         }
     }
     extra_packs::insert_extra_translations(&mut out, code);
+    // The tile and the first row of the network menu share this name.
+    let wired = match code {
+        "de" => "Kabelverbindung",
+        "fr" => "Connexion filaire",
+        "es" => "Conexión por cable",
+        "it" => "Connessione cablata",
+        "pt" => "Ligação por cabo",
+        "ru" => "Проводная сеть",
+        "uk" => "Дротова мережа",
+        "pl" => "Połączenie przewodowe",
+        "nl" => "Bekabelde verbinding",
+        "sv" => "Trådbunden anslutning",
+        "no" => "Kablet tilkobling",
+        "da" => "Kabelforbindelse",
+        "fi" => "Kiinteä yhteys",
+        "cs" => "Kabelové připojení",
+        "sk" => "Káblové pripojenie",
+        "hu" => "Vezetékes kapcsolat",
+        "ro" => "Conexiune prin cablu",
+        "el" => "Ενσύρματη σύνδεση",
+        "bg" => "Кабелна връзка",
+        "sr" => "Žična veza",
+        "hr" => "Žičana veza",
+        "az" => "Simli bağlantı",
+        "kk" => "Сымды қосылым",
+        "uz" => "Simli ulanish",
+        "ar" => "اتصال سلكي",
+        "fa" => "اتصال کابلی",
+        "he" => "חיבור קווי",
+        "hi" => "वायर्ड कनेक्शन",
+        "bn" => "তারযুক্ত সংযোগ",
+        "ur" => "وائرڈ کنکشن",
+        "id" => "Koneksi kabel",
+        "ms" => "Sambungan berwayar",
+        "vi" => "Kết nối có dây",
+        "th" => "การเชื่อมต่อแบบใช้สาย",
+        "ko" => "유선 연결",
+        "ja" => "有線接続",
+        "zh_CN" => "有线连接",
+        "zh_TW" => "有線連線",
+        _ => return out,
+    };
+    out.insert("wired_connection".into(), wired.into());
     out
 }
 

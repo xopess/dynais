@@ -9,7 +9,18 @@ Item {
     readonly property color col2: hostWindow.mediaColor2
     property real cornerRadius: height * 0.5
     readonly property bool playing: Bridge.isPlaying && effectKind !== "none"
-    readonly property bool activeAnim: hostWindow.effectsVisible && playing && visible && !Bridge.reduceMotion
+    readonly property bool activeAnim: Live.exposed && hostWindow.effectsVisible && playing && visible && !Bridge.reduceMotion
+    readonly property bool monitoring: activeAnim && effectKind === "spectrum" && !hostWindow.isSearching &&
+        ((hostWindow.mode === "media_expanded" && !Bridge.expandedShowClock && !hostWindow.progressInFront && !hostWindow.timerInFront)
+         || (hostWindow.mode === "control_center" && hostWindow.subMenu === "" && hostWindow.activeTabId === "controls"))
+    readonly property bool realBands: monitoring && Live.spectrum.length === Bridge.visualizerBars
+    onMonitoringChanged: Live.requestSpectrum(mfx, monitoring)
+    Component.onCompleted: Live.requestSpectrum(mfx, monitoring)
+    Connections {
+        target: Live
+        enabled: mfx.monitoring
+        function onSpectrumChanged() { if (mfx.realBands) artCanvas.requestPaint() }
+    }
 
     anchors.fill: parent
     opacity: playing ? 1 : 0
@@ -26,6 +37,12 @@ Item {
     onCol2Changed: repaintActive()
     onCornerRadiusChanged: repaintActive()
 
+    SpectrumPainter {
+        id: expandedPainter
+        live: mfx.realBands
+        smooth: mfx.monitoring
+        onMixChanged: if (mfx.monitoring) artCanvas.requestPaint()
+    }
     Canvas {
         id: artCanvas
         width: visible ? parent.width : 0
@@ -40,11 +57,9 @@ Item {
         // require rebuilding the color stops.
         property var brushes: ({})
         readonly property int bandCount: Bridge.visualizerBars
-        onBandCountChanged: {
-            // The spectrum gradient at each index depends on the band count.
-            brushes = ({});
-            if (visible && mfx.effectKind === "spectrum") requestPaint();
-        }
+        readonly property var options: Bridge.spectrumOptions
+        onOptionsChanged: if (visible && mfx.effectKind === "spectrum") requestPaint()
+        onBandCountChanged: if (visible && mfx.effectKind === "spectrum") requestPaint()
         onPrimaryChanged: brushes = ({})
         onSecondaryChanged: brushes = ({})
         onAvailableChanged: brushes = ({})
@@ -55,15 +70,9 @@ Item {
             if (row[index]) return row[index];
             const color = mix(start, end, index / (count - 1));
             const brush = ctx.createLinearGradient(0, 0, 0, 1);
-            if (family === "spectrum") {
-                brush.addColorStop(0, tint(mix(color, frost, 0.40), 0.73));
-                brush.addColorStop(0.24, color);
-                brush.addColorStop(0.67, tint(color, 0.44));
-            } else {
-                brush.addColorStop(0, tint(color, 0));
-                brush.addColorStop(0.55, tint(color, 0.33));
-                brush.addColorStop(0.86, color);
-            }
+            brush.addColorStop(0, tint(color, 0));
+            brush.addColorStop(0.55, tint(color, 0.33));
+            brush.addColorStop(0.86, color);
             brush.addColorStop(1, tint(color, 0));
             row[index] = brush;
             return brush;
@@ -78,7 +87,7 @@ Item {
         ]
 
         FrameAnimation {
-            running: mfx.activeAnim && artCanvas.visible
+            running: mfx.activeAnim && artCanvas.visible && (mfx.effectKind !== "spectrum" || mfx.monitoring)
             onTriggered: {
                 artCanvas.time += Math.min(frameTime, 0.05);
                 artCanvas.requestPaint();
@@ -236,35 +245,15 @@ Item {
             const center = width * (0.68 + 0.13 * Math.sin(time * 0.51));
             glow(ctx, center, height * 0.52, height * 1.34, primary, 0.26);
             const left = width * 0.15;
-            const span = width - left;
-            const count = bandCount;
-            const pitch = span / count;
-            const baseline = height * 0.84;
-
-            // Several slow envelopes keep the bands moving together without a flashing peak.
-            for (let i = 0; i < count; i++) {
-                const u = i / (count - 1);
-                const x = left + (i + 0.5) * pitch;
-                const carrier = 0.47 + 0.27 * Math.sin(u * 10 - time * 1.54)
-                                     + 0.14 * Math.cos(u * 21 + time * 1.18);
-                const level = 0.19 + carrier * (0.65 + 0.35 * Math.sin(Math.PI * u));
-                const light = Math.max(0, 1 - Math.abs(x - center) / (width * 0.41));
-                const length = (0.18 + 0.71 * level) * height;
-                const top = baseline - length;
-                const opacity = (0.16 + 0.49 * light) * Math.sin(Math.PI * (0.1 + 0.88 * u));
-                const widthOfBand = pitch * (i % 3 === 0 ? 0.43 : 0.60);
-                const radius = widthOfBand / 2;
-                const bandHeight = length + height * 0.15;
-                ctx.save();
-                ctx.translate(x, top);
-                ctx.scale(1, bandHeight);
-                ctx.globalAlpha = opacity;
-                ctx.fillStyle = verticalBrush(ctx, "spectrum", i, count, primary, secondary);
-                ctx.beginPath();
-                ctx.roundedRect(-radius, 0, widthOfBand, 1, radius, radius / bandHeight);
-                ctx.fill();
-                ctx.restore();
-            }
+            const ink = ctx.createLinearGradient(left, 0, width, 0);
+            ink.addColorStop(0, tint(primary, 0.10));
+            ink.addColorStop(0.5, tint(primary, 0.53));
+            ink.addColorStop(1, tint(secondary, 0.36));
+            ctx.save();
+            ctx.translate(left, height * 0.12);
+            expandedPainter.draw(ctx, width - left, height * 0.88, bandCount, options,
+                mfx.realBands ? Live.spectrum : null, time * 0.6, ink);
+            ctx.restore();
         }
 
         function starfield(ctx) {

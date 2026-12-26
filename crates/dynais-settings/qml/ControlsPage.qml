@@ -105,6 +105,7 @@ ColumnLayout {
 
         M3ToggleRow {
             hostWindow: viewRoot.hostWindow
+            visible: !!Settings.cfg.hardware?.has_battery
             label: hostWindow.t("tgl_show_bat", "Pil Yüzdesini ve Şarj Durumunu Göster")
             checked: Settings.cfg.show_battery !== false
             onToggled: Settings.setBoolKey("show_battery", checked)

@@ -1,4 +1,7 @@
 #include "../../bridge_lifetime.h"
+#include "../../icon_provider.h"
+#include <QStyleHints>
+#include <QPalette>
 #include "settings_shim.h"
 
 #include <mutex>
@@ -43,8 +46,24 @@ static void setSettingsBridge(SettingsQtBridge *bridge) {
 
 static QPointer<QQuickWindow> g_settings_window;
 
+bool SettingsQtBridge::systemLight() const {
+#if QT_VERSION >= QT_VERSION_CHECK(6,5,0)
+    const auto scheme=QGuiApplication::styleHints()->colorScheme();
+    if(scheme!=Qt::ColorScheme::Unknown) return scheme==Qt::ColorScheme::Light;
+#endif
+    return QGuiApplication::palette().color(QPalette::Window).lightness()>127;
+}
+
 SettingsQtBridge::SettingsQtBridge(void *rustCtx, QObject *parent)
     : QObject(parent), m_rust(rustCtx) {
+    connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+        if (state == Qt::ApplicationActive) callRust("refreshLayout");
+    });
+#if QT_VERSION >= QT_VERSION_CHECK(6,5,0)
+    connect(qApp->styleHints(), &QStyleHints::colorSchemeChanged, this, &SettingsQtBridge::systemLightChanged);
+#else
+    connect(qApp, &QGuiApplication::paletteChanged, this, &SettingsQtBridge::systemLightChanged);
+#endif
     m_saveTimer.setSingleShot(true);
     m_saveTimer.setInterval(90);
     connect(&m_saveTimer, &QTimer::timeout, this, [this] { callRust("flushConfig"); });
@@ -91,6 +110,27 @@ void SettingsQtBridge::applyPatch(const QByteArray &jsonBytes) {
                         label->setTextInteractionFlags(Qt::TextSelectableByMouse);
                         rows->addWidget(label);rows->addWidget(box);boxes.append(box);
                     }
+                    const auto commands = preview.value("commands").toList();
+                    QList<QCheckBox*> slashBoxes;
+                    const auto labels = this->tr();
+                    if (!commands.isEmpty()) {
+                        rows->addWidget(new QLabel(labels.value("slash_title").toString()));
+                        for (const auto &value : commands) {
+                            const auto item = value.toMap();
+                            auto *label = new QLabel("/" + item.value("name").toString() + "\n"
+                                                     + item.value("command").toString());
+                            label->setTextFormat(Qt::PlainText);
+                            label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+                            auto *box = new QCheckBox(labels.value("slash_import").toString());
+                            rows->addWidget(label);
+                            rows->addWidget(box);
+                            slashBoxes.append(box);
+                        }
+                    }
+                    auto *clearCommands = new QCheckBox(labels.value("slash_title").toString()
+                                                        + " — " + labels.value("desk_clear").toString());
+                    clearCommands->setVisible(!preview.value("commands").isNull() && commands.isEmpty());
+                    rows->addWidget(clearCommands);
                     area->setWidget(content);area->setWidgetResizable(true);layout->addWidget(area);
                     auto *clear=new QCheckBox(tr?"Mevcut kısayolların tümünü sil":"Clear all existing shortcuts");
                     clear->setVisible(!preview.value("shortcuts").isNull() && items.isEmpty());
@@ -99,9 +139,13 @@ void SettingsQtBridge::applyPatch(const QByteArray &jsonBytes) {
                     layout->addWidget(buttons);
                     connect(buttons,&QDialogButtonBox::accepted,dlg,&QDialog::accept);
                     connect(buttons,&QDialogButtonBox::rejected,dlg,&QDialog::reject);
-                    connect(dlg,&QDialog::finished,this,[this,boxes,clear,id=preview.value("id")](int result){
+                    connect(dlg,&QDialog::finished,this,[this,boxes,clear,slashBoxes,clearCommands,id=preview.value("id")](int result){
                         QVariantList selected;
                         for(int i=0;i<boxes.size();++i) if(boxes[i]->isChecked()) selected.append(i);
+                        for (int i=0; i<slashBoxes.size(); ++i) {
+                            if (slashBoxes[i]->isChecked()) selected.append(QStringLiteral("slash:%1").arg(i));
+                        }
+                        if (clearCommands->isChecked()) selected.append(QStringLiteral("slash:clear"));
                         callRust("confirmRestore",{id,result==QDialog::Accepted,selected,clear->isChecked()});
                     });
                     dlg->resize(580,370);dlg->open();
@@ -257,8 +301,9 @@ void qt_settings_apps_ready() noexcept try {
 void qt_settings_defer_save() noexcept try {
     dynais::Lease lease;
     if (!lease.valid) return;
+    std::unique_lock lock(g_bridge_mutex);
     if (auto *b=g_settings_bridge) {
-        if (b->thread()==QThread::currentThread()) b->deferSave();
+        if (b->thread()==QThread::currentThread()) { lock.unlock(); b->deferSave(); }
         else QMetaObject::invokeMethod(b,&SettingsQtBridge::deferSave,Qt::QueuedConnection);
     }
 } catch (...) { return; }
@@ -267,6 +312,7 @@ void qt_settings_raise_window(const char *token_ptr, size_t token_len) noexcept 
     dynais::Lease lease;
     if (!lease.valid) return;
     auto copy=dynais::copyBytes(token_ptr,token_len,512);
+    std::lock_guard lock(g_bridge_mutex);
     if(!copy || !g_settings_bridge) return;
     auto token=std::move(*copy);
     QMetaObject::invokeMethod(g_settings_bridge,
@@ -297,19 +343,19 @@ int qt_run_settings_app(
     char **argv,
     const char *version_utf8,
     void *rust_ctx,
-    const char *initial_json_ptr,
-    size_t initial_json_len,
+    dynais::InitialJson snapshot,
     const unsigned char *icon_png_ptr,
     size_t icon_png_len, int wake
 ) noexcept try {
-    auto initial=dynais::copyBytes(initial_json_ptr,initial_json_len);
+    auto initial=snapshot.copy();
     if(!initial || initial->isEmpty() || argc<=0 || !argv || argv[argc] || (!icon_png_ptr && icon_png_len)
        || icon_png_len>std::numeric_limits<uint>::max()) return 1;
+    dynais::installPortalDiagnostics();
+    QGuiApplication::setDesktopFileName(QStringLiteral("dynais-settings"));
     QApplication app(argc, argv);
     dynais::observeShutdown(app,wake);
     app.setApplicationName(QStringLiteral("dynais-settings"));
-    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "4.0.0"));
-    app.setDesktopFileName(QStringLiteral("dynais-settings"));
+    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : ""));
     app.setStyle(QStringLiteral("Fusion"));
 
     QIcon appIcon;
@@ -332,6 +378,7 @@ int qt_run_settings_app(
     initial.reset();
 
     QQmlApplicationEngine engine;
+    engine.addImageProvider(QStringLiteral("dynais-icon"), new dynais::IconProvider);
     struct Reset { ~Reset(){g_settings_window=nullptr; setSettingsBridge(nullptr);} } reset;
     dynais::Lifetime lifetime;
     engine.rootContext()->setContextProperty(QStringLiteral("Settings"), &bridge);
@@ -343,11 +390,18 @@ int qt_run_settings_app(
 
     if (auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst())) {
         g_settings_window = win;
+        // Startup bindings and image decoding keep temporary objects alive until the first frame.
+        QObject::connect(win, &QQuickWindow::frameSwapped, &engine, [&engine] {
+            engine.collectGarbage();
+            engine.trimComponentCache();
+            dynais::releaseStartupPages();
+        }, Qt::ConnectionType(Qt::QueuedConnection | Qt::SingleShotConnection));
         if (!appIcon.isNull()) {
             win->setIcon(appIcon);
         }
     }
 
+    dynais::releaseStartupPages();
     int code = app.exec();
     return code;
 } catch (...) { return 1; }

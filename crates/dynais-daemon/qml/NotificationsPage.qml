@@ -26,6 +26,7 @@ Column {
             }
 
             Text {
+                textFormat: Text.PlainText
                 text: (Bridge.tr.notifications_title || "Bildirimler") + " (" + Bridge.notifHistory.length + ")"
                 color: Bridge.textColor
                 font.pixelSize: 11 * hostWindow.s
@@ -42,7 +43,7 @@ Column {
             Rectangle {
                 width: 22 * hostWindow.s
                 height: 22 * hostWindow.s
-                radius: 11 * hostWindow.s
+                radius: hostWindow.look.win10 ? 0 : 11 * hostWindow.s
                 color: hostWindow.notifMutedOpen
                     ? hostWindow.accentCol
                     : (mutedBtnMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(1, 1, 1, 0.10))
@@ -52,7 +53,7 @@ Column {
                     hostWindow: viewRoot.hostWindow
                     anchors.centerIn: parent
                     kind: "mute"
-                    iconColor: hostWindow.notifMutedOpen ? "#0d0e13" : hostWindow.accentCol
+                    iconColor: hostWindow.notifMutedOpen ? hostWindow.look.inkOn(hostWindow.accentCol) : hostWindow.accentCol
                     width: 11 * hostWindow.s
                     height: 11 * hostWindow.s
                 }
@@ -71,11 +72,12 @@ Column {
             Rectangle {
                 width: 60 * hostWindow.s
                 height: 22 * hostWindow.s
-                radius: 11 * hostWindow.s
+                radius: hostWindow.look.win10 ? 0 : 11 * hostWindow.s
                 color: clearAllMouse.containsMouse ? Qt.rgba(239/255, 68/255, 68/255, 0.28) : Qt.rgba(1, 1, 1, 0.10)
                 visible: Bridge.notifHistory.length > 0
 
                 Text {
+                    textFormat: Text.PlainText
                     anchors.centerIn: parent
                     text: Bridge.tr.clear_all || "Temizle"
                     color: clearAllMouse.containsMouse ? "#f87171" : Bridge.textColor
@@ -104,7 +106,7 @@ Column {
         active: hostWindow.notifMutedOpen && Bridge.mutedNotifApps.length > 0
         sourceComponent: Rectangle {
             height: Math.min(130, Bridge.mutedNotifApps.length * 28 + 30) * hostWindow.s
-            radius: 10 * hostWindow.s
+            radius: hostWindow.look.win10 ? 0 : 10 * hostWindow.s
             color: Qt.rgba(1, 1, 1, 0.08)
             border.width: 1
             border.color: Qt.rgba(hostWindow.accentCol.r, hostWindow.accentCol.g, hostWindow.accentCol.b, 0.38)
@@ -120,6 +122,7 @@ Column {
                     height: 18 * hostWindow.s
 
                     Text {
+                        textFormat: Text.PlainText
                         anchors.left: parent.left
                         anchors.leftMargin: 4 * hostWindow.s
                         anchors.verticalCenter: parent.verticalCenter
@@ -132,7 +135,7 @@ Column {
                     Rectangle {
                         width: 16 * hostWindow.s
                         height: 16 * hostWindow.s
-                        radius: 8 * hostWindow.s
+                        radius: hostWindow.look.win10 ? 0 : 8 * hostWindow.s
                         color: Qt.rgba(1, 1, 1, 0.12)
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
@@ -163,10 +166,11 @@ Column {
                     delegate: Rectangle {
                         width: ListView.view.width
                         height: 24 * hostWindow.s
-                        radius: 6 * hostWindow.s
+                        radius: hostWindow.look.win10 ? 0 : 6 * hostWindow.s
                         color: Qt.rgba(1, 1, 1, 0.05)
 
                         Text {
+                            textFormat: Text.PlainText
                             anchors.left: parent.left
                             anchors.right: unmuteBtn.left
                             anchors.leftMargin: 8 * hostWindow.s
@@ -182,7 +186,7 @@ Column {
                             id: unmuteBtn
                             width: unmuteTxt.implicitWidth + 12 * hostWindow.s
                             height: 18 * hostWindow.s
-                            radius: 9 * hostWindow.s
+                            radius: hostWindow.look.win10 ? 0 : 9 * hostWindow.s
                             anchors.right: parent.right
                             anchors.rightMargin: 5 * hostWindow.s
                             anchors.verticalCenter: parent.verticalCenter
@@ -191,6 +195,7 @@ Column {
                                 : Qt.rgba(1, 1, 1, 0.12)
 
                             Text {
+                                textFormat: Text.PlainText
                                 id: unmuteTxt
                                 anchors.centerIn: parent
                                 text: Bridge.tr.notif_unmute_app || "Bildirimleri Yeniden Aç"
@@ -224,8 +229,8 @@ Column {
         asynchronous: false
         active: hostWindow.ctxNotifId >= 0
         sourceComponent: Rectangle {
-            height: 86 * hostWindow.s
-            radius: 10 * hostWindow.s
+            height: 114 * hostWindow.s
+            radius: hostWindow.look.win10 ? 0 : 10 * hostWindow.s
             color: Qt.rgba(1, 1, 1, 0.09)
             border.width: 1
             border.color: Qt.rgba(hostWindow.accentCol.r, hostWindow.accentCol.g, hostWindow.accentCol.b, 0.42)
@@ -261,6 +266,7 @@ Column {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             text: hostWindow.ctxNotifAppName + " — " + (Bridge.tr.notifications_title || "Bildirimler")
                             color: hostWindow.accentCol
                             font.pixelSize: 9.5 * hostWindow.s
@@ -272,7 +278,7 @@ Column {
                     Rectangle {
                         width: 16 * hostWindow.s
                         height: 16 * hostWindow.s
-                        radius: 8 * hostWindow.s
+                        radius: hostWindow.look.win10 ? 0 : 8 * hostWindow.s
                         color: Qt.rgba(1, 1, 1, 0.14)
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
@@ -291,15 +297,27 @@ Column {
                     }
                 }
 
+                LiveButton {
+                    objectName: "muteHour"
+                    hostWindow: viewRoot.hostWindow
+                    width: parent.width
+                    height: 24 * hostWindow.s
+                    label: Bridge.tr.quiet_hour
+                    onClicked: {
+                        Bridge.setAppNotifRule(hostWindow.ctxNotifAppKey,hostWindow.ctxNotifAppName,hostWindow.ctxNotifIconUrl,"hour")
+                        hostWindow.ctxNotifId = -1
+                    }
+                }
                 Rectangle {
                     width: parent.width
                     height: 24 * hostWindow.s
-                    radius: 7 * hostWindow.s
+                    radius: hostWindow.look.win10 ? 0 : 7 * hostWindow.s
                     color: muteSilentMouse.containsMouse
                         ? Qt.rgba(hostWindow.accentCol.r, hostWindow.accentCol.g, hostWindow.accentCol.b, 0.26)
                         : Qt.rgba(1, 1, 1, 0.06)
 
                     Text {
+                        textFormat: Text.PlainText
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.leftMargin: 9 * hostWindow.s
@@ -326,12 +344,13 @@ Column {
                 Rectangle {
                     width: parent.width
                     height: 24 * hostWindow.s
-                    radius: 7 * hostWindow.s
+                    radius: hostWindow.look.win10 ? 0 : 7 * hostWindow.s
                     color: muteBlockMouse.containsMouse
                         ? Qt.rgba(239/255, 68/255, 68/255, 0.28)
                         : Qt.rgba(1, 1, 1, 0.06)
 
                     Text {
+                        textFormat: Text.PlainText
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.leftMargin: 9 * hostWindow.s
@@ -377,8 +396,9 @@ Column {
             }
 
             Text {
+                textFormat: Text.PlainText
                 text: Bridge.tr.no_notifications || "Bildirim yok"
-                color: "#94a3b8"
+                color: (Bridge.autoLight ? "#43546a" : "#94a3b8")
                 font.pixelSize: 10.5 * hostWindow.s
                 anchors.horizontalCenter: parent.horizontalCenter
             }
@@ -417,12 +437,15 @@ Column {
 
         delegate: Rectangle {
             id: nCardRect
+            objectName: "noticeCard" + index
+            property string link: Bridge.notificationLink(modelData.body || modelData.title || "")
+            property bool reply: !!modelData.canReply
             property int histId: modelData.id || 0
             property var itemActions: modelData.actions || []
             property bool isCtxTarget: hostWindow.ctxNotifId === histId
             width: notifListView.width
-            height: (itemActions.length > 0 ? 64 : 40) * hostWindow.s
-            radius: 9 * hostWindow.s
+            height: (40 + (itemActions.length ? 24 : 0) + (link ? 29 : 0) + (reply ? 31 : 0)) * hostWindow.s
+            radius: hostWindow.look.win10 ? 0 : 9 * hostWindow.s
             color: isCtxTarget
                 ? Qt.rgba(hostWindow.accentCol.r, hostWindow.accentCol.g, hostWindow.accentCol.b, 0.22)
                 : (nCardClickMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.11) : Qt.rgba(1, 1, 1, 0.07))
@@ -472,7 +495,7 @@ Column {
                     id: nHistBadge
                     width: 24 * hostWindow.s
                     height: 24 * hostWindow.s
-                    radius: 12 * hostWindow.s
+                    radius: hostWindow.look.win10 ? 0 : 12 * hostWindow.s
                     color: Qt.rgba(1, 1, 1, 0.10)
                     anchors.left: parent.left
                     anchors.verticalCenter: parent.verticalCenter
@@ -523,9 +546,10 @@ Column {
                             width: Math.max(20, parent.width - nTimeTxt.implicitWidth - 5 * hostWindow.s)
                         }
                         Text {
+                            textFormat: Text.PlainText
                             id: nTimeTxt
-                            text: modelData.time || ""
-                            color: "#94a3b8"
+                            text: (modelData.groupSize > 1 ? String(modelData.appName || "").slice(0,13) + " ×" + modelData.groupSize + "  " : "") + (modelData.time || "")
+                            color: (Bridge.autoLight ? "#43546a" : "#94a3b8")
                             font.pixelSize: 8.5 * hostWindow.s
                             anchors.verticalCenter: parent.verticalCenter
                         }
@@ -535,7 +559,7 @@ Column {
                         hostWindow: viewRoot.hostWindow
                         width: parent.width
                         text: modelData.body || ""
-                        color: "#cbd5e1"
+                        color: (Bridge.autoLight ? "#43546a" : "#cbd5e1")
                         fontPixelSize: 9 * hostWindow.s
                     }
                 }
@@ -544,7 +568,7 @@ Column {
                     id: nHistDelBtn
                     width: 18 * hostWindow.s
                     height: 18 * hostWindow.s
-                    radius: 9 * hostWindow.s
+                    radius: hostWindow.look.win10 ? 0 : 9 * hostWindow.s
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
                     color: nDelMouse.containsMouse ? Qt.rgba(239/255, 68/255, 68/255, 0.30) : Qt.rgba(1, 1, 1, 0.10)
@@ -566,6 +590,58 @@ Column {
                 }
             }
 
+            Column {
+                anchors.top: parent.top
+                anchors.topMargin: 40 * hostWindow.s
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: parent.width - 18 * hostWindow.s
+                spacing: 3 * hostWindow.s
+                Row {
+                    visible: !!nCardRect.link
+                    width: parent.width
+                    spacing: 4 * hostWindow.s
+                    LiveButton {
+                        hostWindow: viewRoot.hostWindow
+                        width: (parent.width-parent.spacing)/2
+                        height: 25 * hostWindow.s
+                        label: "↗ " + (nCardRect.link.split("/")[2] || "")
+                        onClicked: Bridge.openNotificationLink(nCardRect.link)
+                    }
+                    LiveButton {
+                        objectName: "copyLink" + index
+                        hostWindow: viewRoot.hostWindow
+                        width: (parent.width-parent.spacing)/2
+                        height: 25 * hostWindow.s
+                        label: Bridge.tr.desk_copy + " · " + Bridge.tr.item_link
+                        onClicked: Bridge.copyText(nCardRect.link)
+                    }
+                }
+                Loader {
+                    active: nCardRect.reply
+                    width: parent.width
+                    sourceComponent: Row {
+                        spacing: 4 * hostWindow.s
+                        ToolSearch {
+                            id: message
+                            objectName: "reply" + index
+                            hostWindow: viewRoot.hostWindow
+                            width: parent.width - send.width - parent.spacing
+                            hint: Bridge.tr.quick_reply
+                            input.maximumLength: 1000
+                            onSubmitted: if (message.text.trim().length > 0) Bridge.replyHistory(nCardRect.histId, message.text)
+                        }
+                        LiveButton {
+                            id: send
+                            objectName: "sendReply" + index
+                            hostWindow: viewRoot.hostWindow
+                            width: parent.width * 0.35
+                            label: Bridge.tr.quick_reply
+                            enabled: message.text.trim().length > 0
+                            onClicked: Bridge.replyHistory(nCardRect.histId,message.text)
+                        }
+                    }
+                }
+            }
             Row {
                 anchors.left: parent.left
                 anchors.right: parent.right
@@ -583,7 +659,7 @@ Column {
                         property int hcnt: Math.max(1, nCardRect.itemActions.length)
                         width: (parent.width - (hcnt - 1) * 5 * hostWindow.s) / hcnt
                         height: 19 * hostWindow.s
-                        radius: 9.5 * hostWindow.s
+                        radius: hostWindow.look.win10 ? 0 : 9.5 * hostWindow.s
                         color: hActMouse.containsMouse
                             ? Qt.rgba(hostWindow.accentCol.r, hostWindow.accentCol.g, hostWindow.accentCol.b, 0.32)
                             : Qt.rgba(1, 1, 1, 0.12)

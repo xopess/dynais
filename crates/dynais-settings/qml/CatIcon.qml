@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 
@@ -27,6 +26,18 @@ Image {
         } else if (k === "controls") {
             b = "<path d='M4 7h16M4 17h16' stroke='" + colStr + "' stroke-width='2' stroke-linecap='round'/>"
               + "<circle cx='9' cy='7' r='2.5' fill='" + colStr + "'/><circle cx='15' cy='17' r='2.5' fill='" + colStr + "'/>";
+        } else if (k === "server") {
+            b = "<path d='M3 4h18v6H3zM3 14h18v6H3zM7 7h1M7 17h1' fill='none' stroke='" + colStr + "' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'/>";
+        } else if (k === "transfer") {
+            b = "<path d='M7 20V4L3 8M7 4l4 4M17 4v16l-4-4m4 4 4-4' fill='none' stroke='" + colStr + "' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'/>";
+        } else if (k === "clock") {
+            b = "<g fill='none' stroke='" + colStr + "' stroke-width='2'><circle cx='12' cy='12' r='9'/><path d='M12 6v6l4 2'/></g>";
+        } else if (k === "wifi") {
+            b = "<path d='M2 8q10-9 20 0M5 12q7-6 14 0M8 16q4-4 8 0M12 20v-1' fill='none' stroke='" + colStr + "' stroke-width='2.1' stroke-linecap='round'/>";
+        } else if (k === "bt-computer") {
+            b = "<path d='M3 4h18v12H3zM12 16v4M8 20h8' fill='none' stroke='" + colStr + "' stroke-width='2' stroke-linejoin='round'/>";
+        } else if (k === "widgets") {
+            b = "<path d='M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM17.5 14v7M14 17.5h7' stroke='" + colStr + "' fill='none' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'/>";
         } else if (k === "shortcuts") {
             b = "<rect x='3.5' y='3.5' width='7' height='7' rx='2' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>"
               + "<rect x='13.5' y='3.5' width='7' height='7' rx='2' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>"
@@ -48,7 +59,7 @@ Image {
             b = "<circle cx='12' cy='12' r='3' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>"
               + "<path d='M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2M5.8 5.8l1.4 1.4M16.8 16.8l1.4 1.4M18.2 5.8l-1.4 1.4M7.2 16.8l-1.4 1.4' stroke='" + colStr + "' stroke-width='1.9' stroke-linecap='round'/>";
         }
-        return "data:image/svg+xml;utf8," + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>" + b + "</svg>");
+        return "image://dynais-icon/" + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>" + b + "</svg>");
     }
     source: svgFor(kind, iconColor.toString())
 }

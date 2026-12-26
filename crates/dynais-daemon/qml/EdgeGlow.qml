@@ -11,9 +11,10 @@ Item {
     property real thick: Math.max(1, Math.min(10, Bridge.dndGlowThickness || 3))
     property real padPx: Math.ceil((6 + thick * 1.4) * hostWindow.s)
     x: hostWindow.islandPill.x - padPx
-    y: hostWindow.islandPill.y - padPx
+    readonly property real topPad: Math.min(padPx, Math.max(0, hostWindow.islandPill.y))
+    y: hostWindow.islandPill.y - topPad
     width: hostWindow.islandPill.width + padPx * 2
-    height: hostWindow.islandPill.height + padPx * 2
+    height: hostWindow.islandPill.height + padPx + topPad
     property color c1: Bridge.dndGlowColor1
     property color c2: Bridge.dndGlowColor2
 
@@ -25,7 +26,8 @@ Item {
         property real breath: 0.5 - 0.5 * Math.cos(hostWindow.dndGlowProg * Math.PI * 2)
         property real expand: Math.min(dndEdgeGlowOverlay.padPx * 1.2, dndEdgeGlowOverlay.thick * (0.8 + 0.55 * breath) * hostWindow.s)
         width: hostWindow.islandPill.width + expand
-        height: hostWindow.islandPill.height + expand
+        height: hostWindow.islandPill.height + expand / 2 + Math.min(expand / 2, dndEdgeGlowOverlay.topPad)
+        anchors.verticalCenterOffset: (dndEdgeGlowOverlay.topPad - dndEdgeGlowOverlay.padPx + expand / 2 - Math.min(expand / 2, dndEdgeGlowOverlay.topPad)) / 2
         radius: Math.min(width * 0.5, height * 0.5, hostWindow.islandPill.radius + expand * 0.5)
         color: "transparent"
         border.width: Math.max(1.0, dndEdgeGlowOverlay.thick * (0.55 + 0.45 * breath) * hostWindow.s)
@@ -38,7 +40,8 @@ Item {
         property real breath: 0.5 - 0.5 * Math.cos(hostWindow.dndGlowProg * Math.PI * 2)
         property real expand: Math.min(dndEdgeGlowOverlay.padPx * 1.9, (dndEdgeGlowOverlay.thick * (1.5 + 0.7 * breath) + 2.5) * hostWindow.s)
         width: hostWindow.islandPill.width + expand
-        height: hostWindow.islandPill.height + expand
+        height: hostWindow.islandPill.height + expand / 2 + Math.min(expand / 2, dndEdgeGlowOverlay.topPad)
+        anchors.verticalCenterOffset: (dndEdgeGlowOverlay.topPad - dndEdgeGlowOverlay.padPx + expand / 2 - Math.min(expand / 2, dndEdgeGlowOverlay.topPad)) / 2
         radius: Math.min(width * 0.5, height * 0.5, hostWindow.islandPill.radius + expand * 0.5)
         color: "transparent"
         border.width: Math.max(1.0, dndEdgeGlowOverlay.thick * (0.40 + 0.35 * breath) * hostWindow.s)
@@ -67,11 +70,13 @@ Item {
             var pad = dndEdgeGlowOverlay.padPx - 0.5 * hostWindow.s;
             var th = dndEdgeGlowOverlay.thick * hostWindow.s;
             var w = Math.max(8, width - pad * 2);
-            var h = Math.max(8, height - pad * 2);
+            var top = Math.max(th / 2, dndEdgeGlowOverlay.topPad - 0.5 * hostWindow.s);
+            var h = Math.max(8, height - pad - top);
             var r = Math.min(rad + 0.5 * hostWindow.s, h / 2, w / 2);
             var perim = Math.max(1, 2 * (w - 2 * r) + 2 * (h - 2 * r) + 2 * Math.PI * r);
 
             ctx.save();
+            ctx.translate(0, top - pad);
             ctx.beginPath();
             ctx.moveTo(pad + r, pad);
             ctx.lineTo(pad + w - r, pad);
@@ -147,7 +152,8 @@ Item {
             var pad = dndEdgeGlowOverlay.padPx - 0.5 * hostWindow.s;
             var th = dndEdgeGlowOverlay.thick * hostWindow.s;
             var w = Math.max(8, width - pad * 2);
-            var h = Math.max(8, height - pad * 2);
+            var top = Math.max(th / 2, dndEdgeGlowOverlay.topPad - 0.5 * hostWindow.s);
+            var h = Math.max(8, height - pad - top);
             var r = Math.min(rad + 0.5 * hostWindow.s, h / 2, w / 2);
             var c1 = dndEdgeGlowOverlay.c1;
             var c2 = dndEdgeGlowOverlay.c2;
@@ -168,6 +174,7 @@ Item {
             grad.addColorStop(1.0, Qt.rgba(c2.r, c2.g, c2.b, 0.22 * alp));
 
             ctx.save();
+            ctx.translate(0, top - pad);
             ctx.beginPath();
             ctx.moveTo(pad + r, pad);
             ctx.lineTo(pad + w - r, pad);

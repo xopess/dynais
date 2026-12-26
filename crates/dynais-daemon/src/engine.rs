@@ -22,19 +22,19 @@ use work::{persist, DESKTOP, SEARCH, WRITES};
 
 use dynais_core::calendar::{
     build_cal_days, build_cal_month_title, build_cal_selected_date_text, build_today_date_str,
-    format_cal_time_input, is_reminder_due, load_cal_events, local_now_parts, now_hm_string,
+    format_cal_time_input, load_cal_events, local_now_parts, now_hm_string,
     save_cal_events, today_ymd_string, weekday_headers, CalendarEvent,
 };
 use dynais_core::config::{
-    bin_dir, cache_dir, config_dir, load_cc_layout, load_config, load_shortcuts_raw, runtime_dir,
-    save_cc_layout, save_config, save_shortcuts_raw, translations_to_json, CcLayout, DynaisConfig,
+    bin_dir, cache_dir, config_dir, load_cc_layout_for, load_config, load_shortcuts_raw, runtime_dir,
+    update_cc_profile, save_config, CcProfile, translations_to_json, CcLayout, DynaisConfig,
     Shortcut,
 };
 use dynais_core::desktop::{
     get_app_context_actions, shared_desktop_apps, which_bin, DesktopApp, CMD_ICON_FALLBACKS,
 };
 use dynais_core::fonts::ensure_clock_font_cached;
-use dynais_core::i18n::shared_translations;
+mod translations;
 use dynais_core::math::{format_math_value, safe_eval_math};
 use dynais_core::security::{self, sanitize_cache_filename, Purpose};
 
@@ -47,7 +47,8 @@ pub const TIMER_CC_LEAVE: i32 = 2;
 pub const TIMER_PERIODIC: i32 = 3;
 pub const TIMER_FS_CURSOR: i32 = 4;
 const FS_CURSOR_POLL_MS: i32 = 80;
-const FS_PEEK_DWELL: Duration = Duration::from_millis(160);
+#[cfg(test)]
+const FS_PEEK_DWELL: Duration = Duration::from_millis(500);
 pub const TIMER_TM_DEBOUNCE: i32 = 5;
 pub const TIMER_TM_WARMUP: i32 = 6;
 pub const TIMER_TM_LIVE: i32 = 7;
@@ -58,6 +59,7 @@ pub const TIMER_INIT: i32 = 11;
 pub const TIMER_MPRIS_QUICK: i32 = 13;
 pub const TIMER_OSD_HIDE: i32 = 14;
 pub const TIMER_X11_OUTSIDE: i32 = 15;
+const TIMER_MEDIA_SLEEP:i32=18;
 const TIMER_REAP: i32 = 17;
 pub const TIMER_DISPLAY_REVERT: i32 = 16;
 mod calendar;
@@ -71,10 +73,14 @@ mod network;
 mod notifications;
 mod osd;
 mod process;
+mod palette;
 mod search;
 mod slots;
 mod state;
 mod tasks;
+mod tools;
+mod capture;
+mod timing;
 
 pub(crate) use controls::get_system_volume;
 use controls::*;
@@ -156,6 +162,7 @@ impl DynaisEngine {
                     self.on_collapse_timeout();
                 }
             }
+            TIMER_MEDIA_SLEEP => self.sleep_due(),
             TIMER_REAP => {
                 let mut children = BACKGROUND_CHILDREN.state_guard();
                 reap_finished_children(&mut children);
@@ -173,10 +180,6 @@ impl DynaisEngine {
                     self.poll_mpris_async(true);
                 } else if tick % 2 == 0 {
                     self.poll_mpris_async(false);
-                }
-                if tick % 5 == 0 {
-                    let eng = self.clone();
-                    DESKTOP.run(move || eng.check_due_calendar_reminders());
                 }
                 self.check_timed_toggles();
                 if mode == "control_center" {
@@ -249,6 +252,7 @@ impl DynaisEngine {
     }
     fn open_cc_tab(self: &Arc<Self>, tab_id: &str) {
         let valid_tab = match tab_id {
+            "widgets" => "apps",
             "controls" | "calendar" | "tasks" | "apps" | "notifications" => tab_id,
             _ => "controls",
         };
@@ -258,8 +262,9 @@ impl DynaisEngine {
             let mut st = self.state.state_guard();
             st.collapse_timer_running = false;
             st.search_forced = false;
+            st.external_search = false;
             st.clear_search_results();
-            st.cc_sub_menu.clear();
+            st.cc_sub_menu = if tab_id == "widgets" { "widgets".into() } else { String::new() };
             st.wifi_password_ssid.clear();
             st.mode = "control_center".to_string();
             st.update_secondary_bubble_info();
@@ -298,11 +303,7 @@ impl DynaisEngine {
             st.wifi_password_ssid.clear();
             if st.cc_edit_snapshot.is_some() || st.cc_edit_active {
                 if let Some(snap) = st.cc_edit_snapshot.take() {
-                    st.cc_layout = snap.layout;
-                    st.shortcuts_raw = snap.shortcuts;
-                    st.cfg.show_shortcut_labels = snap.show_labels;
-                    st.cfg.show_cc_tile_labels = snap.show_tile_labels;
-                    st.rebuild_shortcuts_val();
+                    *st.active_layout_mut() = snap.layout;
                     mask |= SIG_CC_LAYOUT | SIG_SHORTCUTS | SIG_CONFIG;
                 }
                 st.cc_edit_active = false;
@@ -348,16 +349,15 @@ impl DynaisEngine {
                 return;
             }
             if hovered {
-                if (st.has_media || !st.progress_tasks.is_empty())
-                    && (st.mode == "idle"
-                        || st.mode == "media_compact"
-                        || st.mode == "media_expanded")
+                // Only the visible task can request expansion. A player behind the clock stays compact.
+                if (st.has_media || st.has_activity())
+                    && (st.mode == "media_expanded"
+                        || (st.mode == "media_compact" && st.primary_task_key != "clock"))
                 {
                     stop_qt_timer(TIMER_COLLAPSE);
                     st.collapse_timer_running = false;
                     if st.mode != "media_expanded" {
-                        st.expanded_show_clock =
-                            !st.progress_tasks.is_empty() && st.primary_task_key == "clock";
+                        st.expanded_show_clock = false;
                         st.mode = "media_expanded".to_string();
                         st.update_secondary_bubble_info();
                         mask |= SIG_MEDIA;
@@ -383,6 +383,26 @@ impl DynaisEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_only_expands_foreground_media() {
+        let eng = DynaisEngine::new();
+        for (mode, task, expected) in [
+            ("idle", "clock", "idle"),
+            ("media_compact", "clock", "media_compact"),
+            ("media_compact", "player", "media_expanded"),
+        ] {
+            {
+                let mut st = eng.state.state_guard();
+                st.cfg.hover_expand = true;
+                st.has_media = true;
+                st.mode = mode.into();
+                st.primary_task_key = task.into();
+            }
+            eng.set_hovered(true);
+            assert_eq!(eng.state.state_guard().mode, expected);
+        }
+    }
 
     #[test]
     fn progress_coexists_with_clock_and_restores_hidden_mode() {
@@ -443,6 +463,10 @@ mod tests {
                 track_id: String::new(),
                 len_sec: 120,
                 pos_sec: 1,
+                album: String::new(),
+                pos_us: 0,
+                stamp: 0,
+                rate: 1.0,
                 pos_fetched: true,
                 owner: String::new(),
             });
@@ -506,6 +530,33 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         }
+    }
+
+    #[test]
+    fn fullscreen_peek_waits_for_the_selected_delay_and_resets_on_leave() {
+        let engine = DynaisEngine::new();
+        {
+            let mut st = engine.state.state_guard();
+            st.cfg.hide_in_fullscreen = true;
+            st.kwin_cursor_active = true;
+            st.cfg.fullscreen_peek_ms = 2200;
+        }
+        engine.update_fullscreen_window(true, "player", "video", 1, Some(true));
+        let sample = || {
+            let mut st = engine.state.state_guard();
+            st.apply_fullscreen_cursor_sample(CursorSample::default(), ScreenGeometry::default());
+            st.cursor_peek
+        };
+        engine.state.state_guard().cursor_zone_since = Some(Instant::now() - Duration::from_secs(1));
+        assert!(!sample());
+        engine.state.state_guard().cursor_zone_since = Some(Instant::now() - Duration::from_secs(3));
+        assert!(sample());
+        engine.set_cursor_peek(false);
+        assert!(!sample());
+        engine.set_cursor_peek(true);
+        assert!(!sample());
+        engine.state.state_guard().cfg.fullscreen_peek_ms = 0;
+        assert!(sample());
     }
 
     #[test]
@@ -631,6 +682,10 @@ mod boundary_tests {
             art_url: String::new(),
             icon_url: String::new(),
             pos_sec: 0,
+            album: String::new(),
+            pos_us: 0,
+            stamp: 0,
+            rate: 1.0,
             pos_fetched: false,
             owner: ":1.5".into(),
         };

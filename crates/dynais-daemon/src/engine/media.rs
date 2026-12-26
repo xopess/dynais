@@ -11,6 +11,10 @@ pub struct MprisPlayer {
     pub track_id: String,
     pub len_sec: i32,
     pub pos_sec: i32,
+    pub album: String,
+    pub pos_us: i64,
+    pub stamp: i64,
+    pub rate: f64,
     pub pos_fetched: bool,
     pub owner: String,
 }
@@ -28,7 +32,7 @@ impl DynaisEngine {
         let mut art_job: Option<MediaArtRequest> = None;
         let switched = {
             let mut st = self.state.state_guard();
-            if st.progress_tasks.is_empty() && (!st.has_media || st.all_players.len() <= 1) {
+            if !st.has_activity() && (!st.has_media || st.all_players.len() <= 1) {
                 return;
             }
             st.update_secondary_bubble_info();
@@ -36,7 +40,7 @@ impl DynaisEngine {
                 return;
             }
             let mut q = if st.mode == "media_expanded" {
-                let cur_front = if st.front_progress().is_some() {
+                let cur_front = if st.front_progress().is_some() || st.front_timer() {
                     st.primary_task_key.clone()
                 } else if st.expanded_show_clock {
                     "clock".to_string()
@@ -71,7 +75,7 @@ impl DynaisEngine {
             st.task_queue = q;
             st.primary_task_key = nxt.clone();
 
-            if st.front_progress().is_some() {
+            if st.front_progress().is_some() || st.front_timer() {
                 st.expanded_show_clock = false;
             } else if nxt == "clock" {
                 st.expanded_show_clock = st.mode == "media_expanded";
@@ -107,12 +111,13 @@ impl DynaisEngine {
         let mut art_job: Option<MediaArtRequest> = None;
         let switched = {
             let mut st = self.state.state_guard();
-            if st.progress_tasks.is_empty() && (!st.has_media || st.all_players.len() <= 1) {
+            if !st.has_activity() && (!st.has_media || st.all_players.len() <= 1) {
                 return;
             }
             if key != "clock"
                 && !st.all_players.iter().any(|p| p.service == key)
                 && !st.progress_tasks.iter().any(|t| t.key == key)
+                && !st.timing.keys().any(|k| k == key)
             {
                 return;
             }
@@ -131,7 +136,7 @@ impl DynaisEngine {
                 st.task_queue.push(old_primary);
             }
 
-            if st.progress_tasks.iter().any(|t| t.key == key) {
+            if st.progress_tasks.iter().any(|t| t.key == key) || st.timing.keys().any(|k| k == key) {
                 st.primary_task_key = key.to_string();
                 st.expanded_show_clock = false;
             } else if key == "clock" {
@@ -177,15 +182,15 @@ impl DynaisEngine {
                         .any(|old| old.key == task.key && old.restart_notice)
             }) {
                 restart = Some((
-                    st.tr["distro_upd_done_title"].clone(),
-                    st.tr["update_restart"].clone(),
+                    st.tr.get("distro_upd_done_title").cloned().unwrap_or_default(),
+                    st.tr.get("update_restart").cloned().unwrap_or_default(),
                 ));
             }
             let was_empty = st.progress_tasks.is_empty();
             let front_removed = st.front_progress().is_some()
                 && !tasks.iter().any(|t| t.key == st.primary_task_key);
             let new_foreground = tasks.iter().find(|task| {
-                (task.key == "progress:preview" || task.manager.is_some())
+                (task.key == "progress:preview" || task.key.starts_with("managed:") || task.manager.is_some())
                     && !st.progress_tasks.iter().any(|old| old.key == task.key)
             });
             if let Some(task) = new_foreground.or_else(|| {
@@ -326,6 +331,10 @@ impl DynaisEngine {
                 track_id,
                 len_sec,
                 pos_sec,
+                album: item["album"].as_str().unwrap_or_default().to_owned(),
+                pos_us,
+                stamp: item["stamp"].as_i64().unwrap_or_default(),
+                rate: item["rate"].as_f64().unwrap_or(1.0),
                 pos_fetched: fetch_pos,
                 owner: owner.to_owned(),
             });
@@ -350,8 +359,13 @@ impl DynaisEngine {
                 let prev_sec = st.secondary_tasks.clone();
                 let prev_back = st.expanded_back_tasks.clone();
 
+                let anchor_changed = st.cfg.synced_lyrics && (prev_player_count != active_list.len() ||
+                    st.all_players.iter().zip(&active_list).any(|(a,b)|
+                        a.owner != b.owner || a.service != b.service || a.track_id != b.track_id ||
+                        a.rate != b.rate || a.album != b.album || a.playing != b.playing ||
+                        (fetch_pos && (a.pos_us != b.pos_us || a.stamp != b.stamp))));
                 st.all_players = active_list;
-                if st.progress_tasks.is_empty()
+                if !st.has_activity()
                     && prev_player_count <= 1
                     && st.all_players.len() >= 2
                     && st.primary_task_key == "clock"
@@ -367,6 +381,7 @@ impl DynaisEngine {
                 st.update_secondary_bubble_info();
 
                 if st.media_snapshot_tuple() != prev_snap
+                    || anchor_changed
                     || st.secondary_tasks != prev_sec
                     || st.expanded_back_tasks != prev_back
                 {
@@ -380,6 +395,7 @@ impl DynaisEngine {
                 if track_changed
                     && st.is_playing
                     && st.front_progress().is_none()
+                    && !st.front_timer()
                     && st.cfg.expand_on_track_change
                     && !game_cursor_hidden
                     && !matches!(
@@ -409,7 +425,7 @@ impl DynaisEngine {
                 st.update_secondary_bubble_info();
                 mask |= SIG_MEDIA;
                 if (st.mode == "media_compact" || st.mode == "media_expanded")
-                    && st.progress_tasks.is_empty()
+                    && !st.has_activity()
                 {
                     st.mode = st.resting_mode();
                     mask |= SIG_STATE;
@@ -439,11 +455,14 @@ impl DynaisEngine {
             let mut local_url = String::new();
 
             if let Some(p) = art_url.strip_prefix("file://") {
+                let path = percent_encoding::percent_decode_str(p).decode_utf8();
+                if let Ok(p) = path.as_deref() {
                 if Path::new(p).is_absolute()
                     && fs::symlink_metadata(p)
                         .is_ok_and(|m| m.is_file() && m.len() <= 4 * 1024 * 1024)
                 {
                     local_url = art_url.clone();
+                }
                 }
             } else if art_url.starts_with("http://") || art_url.starts_with("https://") {
                 let h = short_hash(&art_url);
@@ -622,7 +641,7 @@ impl DynaisState {
                 generation: self.media_art_generation,
                 art_url: sel.art_url,
                 fallback_icon: sel.icon_url,
-                accent_hex: self.cfg.accent_color.clone(),
+                accent_hex: self.cfg.active_palette()[1].to_owned(),
             })
         } else {
             None
@@ -630,7 +649,7 @@ impl DynaisState {
     }
 
     pub(super) fn update_secondary_bubble_info(&mut self) {
-        if self.progress_tasks.is_empty() && (!self.has_media || self.all_players.len() <= 1) {
+        if !self.has_activity() && (!self.has_media || self.all_players.len() <= 1) {
             self.task_queue = vec!["clock".to_string()];
             if let Some(p) = self.all_players.first() {
                 self.task_queue.push(p.service.clone());
@@ -649,6 +668,7 @@ impl DynaisState {
         }
 
         valid_keys.extend(self.progress_tasks.iter().map(|task| task.key.clone()));
+        valid_keys.extend(self.timing.keys().map(String::from));
 
         let mut cleaned_q: Vec<String> = self
             .task_queue
@@ -683,6 +703,9 @@ impl DynaisState {
                     "label": clock_label,
                 }))
             } else {
+                if timing::KEYS.contains(&k) {
+                    return Some(json!({"key":k,"kind":"timer","iconUrl":"","isClock":false,"label":self.tr.get(k).cloned().unwrap_or_default()}));
+                }
                 if let Some(task) = self.progress_tasks.iter().find(|t| t.key == k) {
                     return Some(
                         json!({"key": k, "kind":task.kind, "iconUrl":"", "isClock":false, "label":task.name}),
@@ -729,7 +752,7 @@ impl DynaisState {
             .unwrap_or(false);
         self.secondary_tasks = tasks;
 
-        let front_exp_key = if self.front_progress().is_some() {
+        let front_exp_key = if self.front_progress().is_some() || self.front_timer() {
             self.primary_task_key.clone()
         } else if self.expanded_show_clock {
             "clock".to_string()

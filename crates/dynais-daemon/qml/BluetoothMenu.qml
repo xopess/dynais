@@ -12,7 +12,7 @@ Column {
         height: 26 * hostWindow.s
 
         Rectangle {
-            width: 58 * hostWindow.s; height: 24 * hostWindow.s; radius: 12 * hostWindow.s
+            width: 58 * hostWindow.s; height: 24 * hostWindow.s; radius: hostWindow.look.win10 ? 0 : 12 * hostWindow.s
             color: Qt.rgba(1, 1, 1, 0.10)
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
@@ -20,12 +20,14 @@ Column {
                 anchors.centerIn: parent
                 spacing: 3 * hostWindow.s
                 SysIcon {  hostWindow: viewRoot.hostWindow; kind: "back"; iconColor: Bridge.textColor; width: 11 * hostWindow.s; height: 11 * hostWindow.s; anchors.verticalCenter: parent.verticalCenter }
-                Text { text: Bridge.tr.back || "Geri"; color: Bridge.textColor; font.pixelSize: 10 * hostWindow.s; font.bold: true; anchors.verticalCenter: parent.verticalCenter }
+                Text { textFormat: Text.PlainText; text: Bridge.tr.back || "Geri"; color: Bridge.textColor; font.pixelSize: 10 * hostWindow.s; font.bold: true; anchors.verticalCenter: parent.verticalCenter }
             }
+            PointerReveal { shell: hostWindow }
             MouseArea { anchors.fill: parent; onClicked: Bridge.closeSubMenu() }
         }
 
         Text {
+            textFormat: Text.PlainText
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.horizontalCenterOffset: -20 * hostWindow.s
             anchors.verticalCenter: parent.verticalCenter
@@ -42,16 +44,17 @@ Column {
 
             // In-Island Bluetooth Settings Gear Button
             Rectangle {
-                width: 24 * hostWindow.s; height: 24 * hostWindow.s; radius: 12 * hostWindow.s
+                width: 24 * hostWindow.s; height: 24 * hostWindow.s; radius: hostWindow.look.win10 ? 0 : 12 * hostWindow.s
                 color: hostWindow.btSettingsOpen ? hostWindow.accentCol : Qt.rgba(1, 1, 1, 0.10)
                 SysIcon {
                     hostWindow: viewRoot.hostWindow
                     anchors.centerIn: parent
                     kind: "settings"
-                    iconColor: hostWindow.btSettingsOpen ? "#0d0e13" : Bridge.textColor
+                    iconColor: hostWindow.btSettingsOpen ? hostWindow.look.inkOn(hostWindow.accentCol) : Bridge.textColor
                     width: 12 * hostWindow.s
                     height: 12 * hostWindow.s
                 }
+                PointerReveal { shell: hostWindow }
                 MouseArea {
                     anchors.fill: parent
                     onClicked: hostWindow.btSettingsOpen = !hostWindow.btSettingsOpen
@@ -59,22 +62,25 @@ Column {
             }
 
             Rectangle {
-                width: 44 * hostWindow.s; height: 24 * hostWindow.s; radius: 12 * hostWindow.s
+                width: 44 * hostWindow.s; height: 24 * hostWindow.s; radius: hostWindow.look.win10 ? 0 : 12 * hostWindow.s
                 color: Qt.rgba(1, 1, 1, 0.10)
-                Text { anchors.centerIn: parent; text: Bridge.tr.scan || "Tara"; color: hostWindow.accentCol; font.pixelSize: 10 * hostWindow.s; font.bold: true }
+                Text { textFormat: Text.PlainText; anchors.centerIn: parent; text: Bridge.tr.scan || "Tara"; color: hostWindow.accentCol; font.pixelSize: 10 * hostWindow.s; font.bold: true }
+                PointerReveal { shell: hostWindow }
                 MouseArea { anchors.fill: parent; onClicked: Bridge.scanBluetooth(true) }
             }
 
             Rectangle {
-                width: 46 * hostWindow.s; height: 24 * hostWindow.s; radius: 12 * hostWindow.s
+                width: 46 * hostWindow.s; height: 24 * hostWindow.s; radius: hostWindow.look.win10 ? 0 : 12 * hostWindow.s
                 color: Bridge.btOn ? hostWindow.accentCol : Qt.rgba(1, 1, 1, 0.12)
                 Text {
+                    textFormat: Text.PlainText
                     anchors.centerIn: parent
                     text: Bridge.btOn ? (Bridge.tr.on || "Açık") : (Bridge.tr.off || "Kapalı")
-                    color: Bridge.btOn ? "#0d0e13" : Bridge.textColor
+                    color: Bridge.btOn ? hostWindow.look.inkOn(hostWindow.accentCol) : Bridge.textColor
                     font.pixelSize: 10 * hostWindow.s
                     font.bold: true
                 }
+                PointerReveal { shell: hostWindow }
                 MouseArea { anchors.fill: parent; onClicked: Bridge.toggleBluetooth() }
             }
         }
@@ -84,7 +90,7 @@ Column {
     Rectangle {
         width: parent.width
         height: 30 * hostWindow.s
-        radius: 9 * hostWindow.s
+        radius: hostWindow.look.win10 ? 0 : 9 * hostWindow.s
         color: Qt.rgba(1, 1, 1, 0.10)
         border.width: 1
         border.color: Qt.rgba(1, 1, 1, 0.16)
@@ -96,6 +102,7 @@ Column {
             anchors.rightMargin: 10 * hostWindow.s
 
             Text {
+                textFormat: Text.PlainText
                 anchors.left: parent.left
                 anchors.verticalCenter: parent.verticalCenter
                 text: Bridge.tr.bt_hide_unnamed || "İsmi görünmeyen cihazları gizle"
@@ -108,6 +115,7 @@ Column {
                 hostWindow: viewRoot.hostWindow
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
+                Accessible.name: Bridge.tr.bt_hide_unnamed
                 checked: Bridge.btHideUnnamed
                 onToggled: Bridge.toggleBtHideUnnamed()
             }
@@ -124,7 +132,7 @@ Column {
         delegate: Rectangle {
             width: ListView.view.width
             height: 34 * hostWindow.s
-            radius: 9 * hostWindow.s
+            radius: hostWindow.look.win10 ? 0 : 9 * hostWindow.s
             color: modelData.connected ? Qt.rgba(hostWindow.accentCol.r, hostWindow.accentCol.g, hostWindow.accentCol.b, 0.22) : Qt.rgba(1, 1, 1, 0.07)
             border.width: modelData.connected ? 1 : 0
             border.color: hostWindow.accentCol
@@ -159,6 +167,7 @@ Column {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     id: btdStatus
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
@@ -171,6 +180,7 @@ Column {
                 }
             }
 
+            PointerReveal { shell: hostWindow }
             MouseArea {
                 anchors.fill: parent
                 onClicked: Bridge.toggleBtDevice(modelData.mac, Boolean(modelData.connected))

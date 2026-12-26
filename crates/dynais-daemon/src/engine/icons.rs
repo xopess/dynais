@@ -100,7 +100,9 @@ pub fn extract_colors_cached(img_url: &str, fallback_hex: &str) -> (String, Stri
             return res.clone();
         }
     }
-    let local_path = img_url.strip_prefix("file://").unwrap_or(img_url);
+    let decoded = img_url.strip_prefix("file://").and_then(|s|
+        percent_encoding::percent_decode_str(s).decode_utf8().ok());
+    let local_path = decoded.as_deref().unwrap_or(img_url);
     if local_path.is_empty() || !Path::new(local_path).is_file() {
         return (fallback_hex.to_string(), "#cba6f7".to_string());
     }

@@ -4,6 +4,7 @@ import QtQuick.Window
 Image {
     required property var hostWindow
     id: sic
+    mirror: kind === "back" && LayoutMirroring.enabled
     property string kind: "wifi"
     property color iconColor: "#f8fafc"
     width: 14 * hostWindow.s
@@ -65,7 +66,7 @@ Image {
         } else if (k === "bt-mouse") {
             body = "<rect x='6.5' y='3' width='11' height='18' rx='5.5' fill='none' stroke='" + colStr + "' stroke-width='1.9'/>"
                  + "<path d='M12 7v3.2' fill='none' stroke='" + colStr + "' stroke-width='2' stroke-linecap='round'/>";
-        } else if (k === "bt-computer") {
+        } else if (k === "bt-computer" || k === "server") {
             body = "<rect x='4' y='4.5' width='16' height='11' rx='1.6' fill='none' stroke='" + colStr + "' stroke-width='1.8'/>"
                  + "<path d='M2 18.5h20' fill='none' stroke='" + colStr + "' stroke-width='2' stroke-linecap='round'/>";
         } else if (k === "bt-watch") {
@@ -103,6 +104,12 @@ Image {
             }
         } else if (k === "power") {
             body = "<path d='M12 3v8M17.5 6.5a8 8 0 1 1-11 0' fill='none' stroke='" + colStr + "' stroke-width='2.2' stroke-linecap='round'/>";
+        } else if (k === "widgets") {
+            body = "<path d='M3 3h7v10H3zM14 3h7v5h-7zM3 17h7v4H3zM14 12h7v9h-7z' fill='none' stroke='" + colStr + "' stroke-width='1.8' stroke-linejoin='round'/>"
+        } else if (k === "clipboard") {
+            body = "<path d='M8 5H5v16h14V5h-3M9 3h6v4H9zM9 12h6M9 16h4' fill='none' stroke='" + colStr + "' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/>"
+        } else if (k === "vpn") {
+            body = "<path d='M12 2 3 6v5q0 7 9 11 9-4 9-11V6zM8 12l3 3 5-6' fill='none' stroke='" + colStr + "' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/>"
         } else if (k === "lock") {
             body = "<rect x='5' y='11' width='14' height='10' rx='2' fill='" + colStr + "'/>"
                  + "<path d='M8 11V7a4 4 0 0 1 8 0v4' fill='none' stroke='" + colStr + "' stroke-width='2.1' stroke-linecap='round'/>";
@@ -162,13 +169,16 @@ Image {
                  + "<circle cx='12' cy='13.8' r='1.9' fill='" + colStr + "'/>";
         } else if (k === "power-perf") {
             body = "<path d='M13.2 2.2L5.8 13.2h5.4L9.8 21.8l8.6-11.2h-5.4z' fill='" + colStr + "'/>";
+        } else if (k === "refresh") {
+            body = "<path d='M20 10a8 8 0 1 0-.65 5M20 4v6h-6' fill='none' stroke='" + colStr + "' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/>"
         } else if (k === "rotate") {
             body = "<rect x='5' y='4.5' width='10.5' height='15' rx='2' fill='none' stroke='" + colStr + "' stroke-width='2.0'/>"
                  + "<path d='M18.8 8.5a5 5 0 0 1 0 7m0 0l-2-1.8m2 1.8l1.8-2' fill='none' stroke='" + colStr + "' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/>";
         }
         var svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>" + body + "</svg>";
-        return "data:image/svg+xml;utf8," + encodeURIComponent(svg);
+        return "image://dynais-icon/" + encodeURIComponent(svg);
     }
 
-    source: svgFor(sic.kind, String(sic.iconColor))
+    // Hidden panels and OSDs have no image request until first shown.
+    source: visible ? svgFor(sic.kind, String(sic.iconColor)) : ""
 }

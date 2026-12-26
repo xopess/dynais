@@ -5,6 +5,10 @@ use std::{
 };
 use serde::Serialize;
 use serde_json::Value;
+mod managed;
+mod copy;
+pub(crate) use managed::{Action, Job};
+pub(crate) use copy::copy_from_shelf;
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize)]
 pub struct Task {
@@ -15,6 +19,10 @@ pub struct Task {
     pub manager: Option<String>,
     #[serde(skip)]
     pub restart_notice: bool,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub control: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<u32>,
     pub destination: Option<String>,
     pub phase: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -30,7 +38,17 @@ pub struct Task {
 
 const DISPLAY_DELAY: Duration = Duration::from_millis(2500);
 const RESULT_TIME: Duration = Duration::from_secs(3);
-enum Event { Stop, Bus(Value), Processes(Vec<Task>), Preview }
+enum Event {
+    Stop, Bus(Value), Processes(Vec<Task>), Preview,
+    Publish(Box<Task>, Option<mpsc::SyncSender<Action>>),
+    Control(String, u32, String),
+}
+
+pub(crate) fn control(key: String, ticket: u32, action: String) {
+    if let Some(tx) = INPUT.get() {
+        let _ = tx.try_send(Event::Control(key, ticket, action));
+    }
+}
 static INPUT: OnceLock<mpsc::SyncSender<Event>> = OnceLock::new();
 extern "C" {
     fn qt_progress_observe(kde: bool);
@@ -48,6 +66,7 @@ pub fn stop() {
     for worker in workers {
         let _ = worker.join();
     }
+    copy::stop();
 }
 
 pub fn start(engine: Arc<crate::engine::DynaisEngine>) {
@@ -96,11 +115,12 @@ struct Entry {
     job_verb: Option<String>,
     pk_restart: bool,
     pk_flags: u64,
+    controller: Option<mpsc::SyncSender<Action>>,
 }
 impl Entry {
     fn new(key: String, kind: &str, phase: &str, now: Instant) -> Self {
         Self { task: Task {key, kind: kind.into(), phase: phase.into(), ..Task::default()},
-            visible: now + DISPLAY_DELAY, expires: None, local_file: None, confirmed:false, source_location: Location::Unknown, job_verb: None, pk_restart: false, pk_flags: 0 }
+            visible: now + DISPLAY_DELAY, expires: None, local_file: None, confirmed:false, source_location: Location::Unknown, job_verb: None, pk_restart: false, pk_flags: 0, controller: None }
     }
     fn finish(&mut self, phase: &str, now: Instant) {
         self.task.phase = phase.into();
@@ -190,6 +210,12 @@ fn run(engine: Arc<crate::engine::DynaisEngine>, rx: mpsc::Receiver<Event>) {
         match event {
             Event::Stop => break,
             Event::Processes(new) => processes = new,
+            Event::Publish(task, controller) => managed::publish(&mut jobs, *task, controller, now),
+            Event::Control(key, ticket, action) => {
+                if let Some(entry) = jobs.get_mut(&key) {
+                    managed::dispatch(entry, ticket, &action);
+                }
+            }
             Event::Bus(v) => bus_event(&mut jobs, &v, now),
             Event::Preview => {
                 let key = "progress:preview";

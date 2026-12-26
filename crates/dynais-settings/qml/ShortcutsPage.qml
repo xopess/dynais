@@ -24,7 +24,7 @@ ColumnLayout {
         Rectangle {
             Layout.fillWidth: true
             implicitHeight: 12 + Math.max(1, Math.min(3, Settings.shortcuts.length)) * 49
-            radius: 14
+            radius: Math.min(height / 2, hostWindow.design.controlRadius)
             color: hostWindow.sidebarColor
             border.width: 1
             border.color: hostWindow.lineColor
@@ -70,6 +70,7 @@ ColumnLayout {
                         spacing: 2
 
                         Text {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             text: shortcutRow.text
                             color: shortcutRow.highlighted ? hostWindow.accentColor : hostWindow.textColor
@@ -78,6 +79,7 @@ ColumnLayout {
                             elide: Text.ElideRight
                         }
                         Text {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             text: shortcutRow.modelData.cmd
                             color: hostWindow.mutedColor
@@ -87,7 +89,7 @@ ColumnLayout {
                     }
 
                     background: Rectangle {
-                        radius: 8
+                        radius: Math.min(height / 2, hostWindow.design.controlRadius)
                         color: shortcutRow.highlighted ? hostWindow.selectionColor
                               : shortcutRow.hovered ? hostWindow.hoverColor : "transparent"
                         border.width: shortcutRow.visualFocus ? 1 : 0
@@ -98,6 +100,7 @@ ColumnLayout {
         }
 
         ActionGrid {
+            hostWindow: viewRoot.hostWindow
             ActionButton {
                 hostWindow: viewRoot.hostWindow
                 text: hostWindow.t("btn_move_up", "Yukarı Taşı")
@@ -148,6 +151,7 @@ ColumnLayout {
         }
 
         ActionGrid {
+            hostWindow: viewRoot.hostWindow
             ShortcutField {
                 hostWindow: viewRoot.hostWindow
                 label: hostWindow.t("sc_name_ph", "Kısayol Adı")
@@ -170,6 +174,7 @@ ColumnLayout {
         }
 
         ActionGrid {
+            hostWindow: viewRoot.hostWindow
             ActionButton {
                 hostWindow: viewRoot.hostWindow
                 text: hostWindow.t("btn_update_sel", "Seçiliyi Güncelle")

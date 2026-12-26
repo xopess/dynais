@@ -13,6 +13,9 @@ mod ffi;
 mod proc_monitor;
 mod progress;
 mod progress_proc;
+mod lyrics;
+mod activities;
+mod cards;
 
 use serde_json::{json, Value};
 use std::env;
@@ -30,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use dynais_core::config::{config_dir, runtime_dir, socket_path};
 use dynais_core::desktop::which_bin;
 use dynais_core::updater::{check_github_update, install_github_update};
-use dynais_core::{APP_VERSION, DEFAULT_GITHUB_REPO};
+use dynais_core::{APP_DISPLAY_VERSION, APP_VERSION, DEFAULT_GITHUB_REPO};
 
 use crate::engine::{get_system_volume, DynaisEngine};
 use crate::ffi::{qt_kde_register_notif_watcher, qt_run_daemon_app};
@@ -89,6 +92,7 @@ unsafe extern "C" fn on_qt_app_ready(rust_ctx: *mut c_void) {
         eng.on_qt_ready();
         progress::start(eng.clone());
 
+        cards::start();
         start_ipc_server(Arc::clone(eng));
         start_inotify_config_watcher(Arc::clone(eng));
         start_volume_watcher(Arc::clone(eng));
@@ -140,7 +144,7 @@ static LISTENER:std::sync::OnceLock<UnixListener>=std::sync::OnceLock::new();
 fn start_ipc_server(eng:Arc<DynaisEngine>){
     let Some(listener)=LISTENER.get().and_then(|v|v.try_clone().ok()) else{return;};
     let id=format!("{} {}",APP_VERSION,SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
-    let handle=thread::spawn(move||ipc::serve(listener,|line|{
+    let handle=thread::spawn(move||ipc::serve_with_watches(listener,|line|{
         let parts:Vec<&str>=if !line.contains('\t') && line.contains(' '){line.splitn(3,' ').collect()}else{line.split('\t').collect()};
         let parts = if parts.first() == Some(&"PREVIEW") {
             let id = *parts.get(1)?;
@@ -158,18 +162,32 @@ fn start_ipc_server(eng:Arc<DynaisEngine>){
         let a=parts.get(1).copied().unwrap_or("");
         let b=parts.get(2).copied().unwrap_or("");
         match (cmd.as_str(),parts.len()){
+            ("ACTIVITY",_) if a=="1"=>return activities::handle(&parts[2..]),
+            ("WIDGET_FEED",5) if a=="1"=>return cards::feed(b,parts[3],parts[4]),
+            ("WIDGETS_RELOAD",1)=>cards::reload(),
             ("PING",1)=>return Some("PONG".into()),
             ("VERSION",1)=>return Some(id.clone()),
             ("RESTART",1)=>{},
             ("PROGRESS_PREVIEW",1)=>progress::preview(),
-            ("OPEN_SUDO_UPDATE",1)=>eng.open_sudo_update_prompt(),
+            ("OPEN_SUDO_UPDATE",1)=>return Some(eng.open_sudo_update_prompt().into()),
             ("VOLUME"|"BRIGHTNESS",2)|("BATTERY",3) if a.parse::<u16>().is_ok_and(|n|n<=150)=>eng.handle_ipc_command(&cmd.to_ascii_lowercase(),a,b),
             ("TOGGLE",1)|("DND_GLOW",1..=3)|("SEARCH",1..=2)|("NOTIFY",3)=>eng.handle_ipc_command(&cmd.to_ascii_lowercase(),a,b),
-            ("OPEN_TAB",2) if matches!(a,"controls"|"calendar"|"tasks"|"apps"|"notifications")=>eng.handle_ipc_command("open_tab",a,b),
+            ("OPEN_TAB",2) if matches!(a,"controls"|"calendar"|"tasks"|"apps"|"notifications"|"widgets")=>eng.handle_ipc_command("open_tab",a,b),
             _=>return None
         }
         Some("OK".into())
-    },||unsafe{qt_restart_daemon()}));
+    },||unsafe{qt_restart_daemon()},|event| {
+        use ipc::WatchResult::*;
+        let (kind, code) = match event.result {
+            None => (0, 0),
+            Some(Exit(code)) => (1, code),
+            Some(Signal(sig)) => (2, sig),
+            Some(Failed(code)) => (3, code),
+            Some(Lost) => (4, 0),
+        };
+        // The receiving side takes a bounded copy before queueing to Qt.
+        unsafe { ffi::qt_watch_event(event.id, event.name.as_ptr(), event.name.len(), kind, code, event.elapsed_ms) };
+    }));
     SESSION_WORKERS.state_guard().push(handle);
 }
 
@@ -255,6 +273,7 @@ fn start_inotify_config_watcher(eng: Arc<DynaisEngine>) {
 }
 
 fn start_power_watcher(eng: Arc<DynaisEngine>) {
+    if !dynais_core::hardware::hardware().has_battery { return; }
     session_worker(move || {
         let mut last = crate::proc_monitor::read_battery_power_state();
         let mut changed = || {
@@ -355,6 +374,7 @@ fn start_volume_watcher(eng: Arc<DynaisEngine>) {
             };
             if let Ok(mut child) = spawned {
                 if let Some(stdout) = child.stdout.take() {
+                    eng.capture_action("refresh", "");
                     // Resync after (re)connect in case volume changed while disconnected.
                     let cur = get_system_volume();
                     if cur != last_val {
@@ -389,6 +409,10 @@ fn start_volume_watcher(eng: Arc<DynaisEngine>) {
                         }
                         line.clear();
                         if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) { break; }
+                        if line.contains(" on sink-input ") {eng.mixer_event();}
+                        if line.contains(" on source-output ") || line.contains(" on source #") {
+                            eng.capture_action("refresh", "");
+                        }
                         if line.contains("'change'") && (line.contains("sink") || line.contains("server")) {
                             deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(30));
                         }
@@ -397,6 +421,7 @@ fn start_volume_watcher(eng: Arc<DynaisEngine>) {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            eng.capture_action("disconnect", "");
             let mut wake=libc::pollfd{fd:boundary::stop_fd(),events:libc::POLLIN,revents:0};
             // Avoid a permanent fork storm on ALSA-only hosts with pactl
             // installed. A live subscription resets the reconnect delay.
@@ -450,6 +475,7 @@ extern "C" fn rust_shutdown() {
     for worker in workers {
         let _ = worker.join();
     }
+    activities::clear();
     let _ = std::panic::catch_unwind(session::stop);
     let _ = std::panic::catch_unwind(progress::stop);
 }
@@ -478,6 +504,9 @@ fn start_notification_watcher(eng: Arc<DynaisEngine>) {
             let mut c = Command::new(dbus_mon);
             c.env("LC_ALL", "C")
                 .args(["--session", "--binary", match_expr])
+                .arg("type='method_call',interface='org.freedesktop.portal.Notification',member='AddNotification'")
+                .arg("type='method_call',interface='org.freedesktop.portal.Notification',member='RemoveNotification'")
+                .arg("type='method_call',interface='org.gtk.Notifications',member='AddNotification',arg0='org.gnome.Shell.Extensions.GSConnect'")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
             unsafe {
@@ -504,7 +533,12 @@ fn start_notification_watcher(eng: Arc<DynaisEngine>) {
                 session::watcher(true);
                 live = true;
             }
-            if let Some(n) = notifications::decode(&frame, watch) {
+            if let Some((owner, device, call)) = notifications::phone_event(&frame) {
+                // The Qt bridge copies these bounded slices before returning.
+                unsafe { ffi::qt_phone_event(owner.as_ptr(), owner.len(), device.as_ptr(), device.len(), call) };
+            } else if let Some(p)=notifications::portal(&frame) {
+                eng.portal_notification(p);
+            } else if let Some(n) = notifications::decode(&frame, watch) {
                 if !n.app.eq_ignore_ascii_case("dynais") {
                     let has_default = n.actions.iter().any(|(k,_)| *k=="default");
                     let actions = n.actions.iter().filter(|(k,l)| *k!="default" && !l.is_empty())
@@ -632,10 +666,12 @@ fn configure_runtime() {
         libc::mallopt(-3 /* M_MMAP_THRESHOLD */, 65536);
     }
 
-    // Force Qt Quick's threaded VSync render loop so QAnimationDriver runs locked to the
-    // monitor's native high refresh rate (e.g. 144Hz / 165Hz / 240Hz).
+    // Keep threaded VSync on hardware. Qt's threaded software renderer can
+    // wait for a frame after the window is gone during Wayland shutdown.
     if env::var_os("QSG_RENDER_LOOP").is_none() {
-        env::set_var("QSG_RENDER_LOOP", "threaded");
+        let software = env::var_os("DYNAIS_SOFTWARE").is_some()
+            || env::var("QT_QUICK_BACKEND").as_deref() == Ok("software");
+        env::set_var("QSG_RENDER_LOOP", if software { "basic" } else { "threaded" });
     }
 }
 
@@ -689,7 +725,7 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--version" || a == "-v") {
-        println!("dynais v{} (Rust Wayland/X11 Engine)", APP_VERSION);
+        println!("dynais {} (Rust Wayland/X11 Engine)", APP_DISPLAY_VERSION);
         return;
     }
     if args.iter().any(|a| a == "--dump-fallback-qml") {
@@ -719,6 +755,7 @@ fn main() {
     .any(|d| current_desktop.contains(d));
 
     let use_layer_shell = session_type == "wayland" && !is_non_layershell_de && !standard_window;
+    let render_loop_override = env::var_os("QSG_RENDER_LOOP").is_some();
     configure_runtime();
     if use_layer_shell {
         if env::var_os("QT_WAYLAND_SHELL_INTEGRATION").is_none() {
@@ -743,13 +780,14 @@ fn main() {
         return;
     };
     let engine = DynaisEngine::new();
+    engine.restore_timing();
     engine.state.state_guard().use_layer_shell = use_layer_shell;
-    let initial_json = engine.build_full_json();
+    let mut initial_json = engine.build_full_json();
 
     let Ok(mut qt_args) = boundary::QtArgs::new() else {
         return;
     };
-    let ver_c = CString::new(APP_VERSION).unwrap();
+    let ver_c = CString::new(APP_DISPLAY_VERSION).unwrap();
 
     let mut boxed = Box::new(engine);
     let ctx_ptr = std::ptr::from_mut(&mut *boxed).cast::<c_void>();
@@ -759,8 +797,7 @@ fn main() {
             qt_args.argv.as_mut_ptr(),
             ver_c.as_ptr(),
             ctx_ptr,
-            initial_json.as_ptr() as *const c_char,
-            initial_json.len(),
+            boundary::InitialJson::borrow(&mut initial_json),
             use_layer_shell,
             wake,
             on_qt_app_ready,
@@ -776,6 +813,9 @@ fn main() {
         if let Ok(exe) = env::current_exe() {
             use std::os::unix::process::CommandExt;
             let mut cmd = Command::new(exe);
+            if !render_loop_override {
+                cmd.env_remove("QSG_RENDER_LOOP");
+            }
             cmd.args(&args[1..]).env("DYNAIS_FORCE_XDG", "1");
             if env::var_os("DISPLAY").is_some() {
                 cmd.env("DYNAIS_FORCE_XCB", "1")
@@ -797,6 +837,9 @@ fn main() {
             }
             let mut cmd = Command::new(exe);
             cmd.args(&args[1..]);
+            if !render_loop_override {
+                cmd.env_remove("QSG_RENDER_LOOP");
+            }
             if code == 44 {
                 cmd.env("DYNAIS_SOFTWARE", "1").env("QT_QUICK_BACKEND", "software");
             }
@@ -837,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn test_all_95_qml_properties_and_fallback_qml() {
+    fn test_qml_properties_and_fallback_qml() {
         let fb = include_str!(concat!(env!("OUT_DIR"), "/fallback.qml"));
         assert!(!fb.contains("LayerShell"));
         assert!(fb.contains("Qt.BypassWindowManagerHint"));
@@ -895,6 +938,9 @@ mod tests {
             "hasSystemStats",
             "hotspotOn",
             "hoverExpand",
+            "hoverTypeSearch",
+            "islandStyle",
+            "spectrumOptions",
             "idleHeight",
             "idleWidth",
             "isPlaying",
@@ -904,6 +950,7 @@ mod tests {
             "mode",
             "mutedNotifApps",
             "netTotalText",
+            "gpuText",
             "nightLightOn",
             "notifActions",
             "notifBody",
@@ -914,6 +961,8 @@ mod tests {
             "powerButtons",
             "powerCompact",
             "primaryTaskKind",
+            "autoTheme",
+            "gameMode",
             "reduceMotion",
             "scaleFactor",
             "searchQuery",
@@ -956,6 +1005,7 @@ mod tests {
             "ccBtnAnim",
             "ccBtnAnimSpeedMs",
             "displayOutputs",
+            "monitorProfiles",
             "displayScanning",
             "displayConfirmSec",
             "osdStyle",
@@ -1011,6 +1061,10 @@ mod tests {
                     track_id: String::new(),
                     len_sec: 180,
                     pos_sec: 42,
+                    album: String::new(),
+                    pos_us: 0,
+                    stamp: 0,
+                    rate: 1.0,
                     pos_fetched: true,
                     owner: String::new(),
                 },
@@ -1024,6 +1078,10 @@ mod tests {
                     track_id: String::new(),
                     len_sec: 300,
                     pos_sec: 10,
+                    album: String::new(),
+                    pos_us: 0,
+                    stamp: 0,
+                    rate: 1.0,
                     pos_fetched: true,
                     owner: String::new(),
                 },
@@ -1047,10 +1105,10 @@ mod tests {
 
         // 4. Native Rust /proc Task Manager two-pass CPU% sampling
         let mut sampler = crate::proc_monitor::TaskManagerSampler::default();
-        let (rows1, _) = sampler.sample("cpu", "en");
+        let (rows1, _,_) = sampler.sample("cpu", "en","");
         assert!(!rows1.is_empty(), "Task Manager must find current user processes");
         std::thread::sleep(Duration::from_millis(60));
-        let (rows2, _) = sampler.sample("mem", "en");
+        let (rows2, _,_) = sampler.sample("mem", "en","");
         assert!(!rows2.is_empty());
 
         // 5. Verify display backend collects resolutions & refresh rates cleanly

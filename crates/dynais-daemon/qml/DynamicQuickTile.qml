@@ -14,11 +14,17 @@ Rectangle {
     property int gridCols: 4
     property real cellW: 72 * hostWindow.s
 
-    readonly property bool showLabel: Bridge.showCcTileLabels || hostWindow.ccEditMode
+    property bool hero: false
+    readonly property var look: hostWindow.look
+    readonly property real unit: hostWindow.s
+    readonly property bool split: look.win11 && (tileId !== "wifi" || Bridge.wifiPresent || wiredTile)
+    readonly property bool menuAvailable: usable || tileId === "kdeconnect" || tileId === "bluetooth" || tileId === "wifi"
+    objectName: "tile-" + tileId
+    readonly property bool showLabel: Bridge.showCcTileLabels
     readonly property bool wiredTile: tileId === "wifi" && (Bridge.wiredConnected || (!Bridge.wifiPresent && Bridge.wiredAvailable))
-    readonly property bool usable: tileId === "bluetooth" ? Bridge.btPresent : tileId !== "wifi" || Bridge.wifiPresent || Bridge.wiredAvailable
+    readonly property bool usable: tileId === "kdeconnect" ? Links.phones.length > 0 : tileId === "bluetooth" ? Bridge.btPresent : tileId !== "wifi" || Bridge.wifiPresent || Bridge.wiredAvailable
     readonly property bool tileHidden: Bridge.ccHiddenTiles.indexOf(tileId) >= 0
-    opacity: tileHidden || !usable ? 0.52 : 1
+    opacity: tileHidden ? 0.6 : !usable && look.classic ? 0.52 : 1
     readonly property bool hasBtBat: tileId === "bluetooth" && Bridge.btOn && Bridge.btConnectedCount > 0 && Bridge.btBatteryPct >= 0
     readonly property int animMs: Math.max(80, Math.min(800, Bridge.ccBtnAnimSpeedMs || 240))
     readonly property string animStyle: Bridge.reduceMotion ? "none" : (Bridge.ccBtnAnim || "bounce")
@@ -33,6 +39,10 @@ Rectangle {
     property real iconOffsetY: 0.0
 
     readonly property bool isActive: {
+        if (tileId === "clipboard") return Clips.available && !Clips.paused
+        if (tileId === "vpn") return Links.tunnels.some(t => t.active)
+        if (tileId === "kdeconnect") return !!Links.phone.online
+        if (tileId === "timer") return Bridge.timing.counters[Bridge.timing.selected].start != null;
         if (tileId === "wifi") return wiredTile ? Bridge.wiredConnected : Bridge.wifiOn;
         if (tileId === "bluetooth") return Bridge.btOn;
         if (tileId === "powerprofile") return Bridge.powerProfile === "performance" || Bridge.powerProfile === "power-saver";
@@ -44,15 +54,19 @@ Rectangle {
         return false;
     }
 
-    property bool initialized: false
-    Component.onCompleted: initialized = true
-    onIsActiveChanged: {
-        if (initialized && !Bridge.reduceMotion && hostWindow.mode === "control_center") {
-            playIcon();
-        }
+    onAnimStyleChanged: if (animStyle === "none") {
+        if (buttonMotion) buttonMotion.stop()
+        if (iconMotion) iconMotion.stop()
+        iconScale = 1
+        iconRot = 0
+        resetMotionState()
     }
 
     readonly property string iconKind: {
+        if (tileId === "clipboard") return "clipboard"
+        if (tileId === "vpn") return "vpn"
+        if (tileId === "kdeconnect") return "bt-phone"
+        if (tileId === "timer") return "clock";
         if (tileId === "wifi") {
             if (wiredTile) return "ethernet";
             if (!Bridge.wifiOn) return "wifi-off";
@@ -76,8 +90,12 @@ Rectangle {
     }
 
     readonly property string tileLabel: {
+        if (tileId === "clipboard") return Bridge.tr.desk_clip + " ▾"
+        if (tileId === "vpn") return Bridge.tr.desk_vpn + " ▾"
+        if (tileId === "kdeconnect") return (Links.phone.gs ? Bridge.tr.desk_gsconnect : Bridge.tr.desk_kdeconnect) + " ▾"
+        if (tileId === "timer") return Bridge.tr.live_timer + " ▾";
         if (tileId === "wifi") {
-            if (wiredTile) return Bridge.tr.wired_connection + (Bridge.wifiPresent ? " ▾" : "");
+            if (wiredTile) return Bridge.tr.wired_connection + " ▾";
             var wLbl = (Bridge.wifiOn && Bridge.wifiSsid !== "") ? Bridge.wifiSsid : (Bridge.tr.wifi || "Wi-Fi");
             return wLbl + " ▾";
         }
@@ -109,30 +127,52 @@ Rectangle {
 
     readonly property color fgColor: {
         if (tileId === "powerprofile" && Bridge.powerProfile === "balanced") return Bridge.textColor;
-        return isActive ? "#0d0e13" : Bridge.textColor;
+        return isActive ? dqt.look.inkOn(dqt.tileColor) : Bridge.textColor;
     }
 
     readonly property color icColor: {
         if (tileId === "powerprofile" && Bridge.powerProfile === "balanced") return hostWindow.accentCol;
-        return isActive ? "#0d0e13" : Bridge.textColor;
+        return isActive ? dqt.look.inkOn(dqt.tileColor) : Bridge.textColor;
     }
 
-    width: Math.max(40 * hostWindow.s, dqt.cellW)
-    height: (dqt.showLabel
-        ? (tileStyle === "compact" ? 34 : (tileStyle === "large" ? 40 : 44))
-        : (tileStyle === "compact" ? 30 : 36)) * hostWindow.s + (hostWindow.ccEditMode ? 16 * hostWindow.s : 0)
-    radius: 11 * hostWindow.s
-    color: {
+    readonly property string cleanLabel: tileLabel.replace(/ ▾$/, "")
+    readonly property string title: {
+        if (tileId === "wifi") return wiredTile ? Bridge.tr.wired_connection : Bridge.tr.wifi
+        if (tileId === "bluetooth") return Bridge.tr.bluetooth
+        if (tileId === "caffeine" && hero) return Bridge.tr.caffeine
+        if (tileId === "dnd" && hero) return Bridge.tr.dnd
+        return cleanLabel
+    }
+    readonly property string status: {
+        if (hasBtBat) return cleanLabel + " · " + hostWindow.percent(Bridge.btBatteryPct)
+        if (wiredTile && Bridge.wiredConnected) return Bridge.tr.connected
+        if (cleanLabel !== title) return cleanLabel
+        return isActive ? Bridge.tr.on : Bridge.tr.off
+    }
+    readonly property real tileHeight: look.cellHeight(tileStyle, hero, showLabel) * unit
+    width: cellW
+    implicitHeight: tileHeight + (hostWindow.ccEditMode ? (look.classic ? 16 : 22) * unit : 0)
+    height: implicitHeight
+    radius: look.corner(11) * unit
+    color: look.classic ? tileColor : "transparent"
+    readonly property color tileColor: {
         if (tileId === "powerprofile") {
-            if (Bridge.powerProfile === "power-saver") return "#10b981";
-            if (Bridge.powerProfile === "performance") return hostWindow.accentCol;
-            return Qt.rgba(1, 1, 1, 0.08);
+            if (Bridge.powerProfile === "power-saver") return look.glassTint("#10b981");
+            if (Bridge.powerProfile === "performance") return look.glassTint(hostWindow.accentCol);
+            return look.tile;
         }
-        return isActive ? hostWindow.accentCol : Qt.rgba(1, 1, 1, 0.08);
+        return isActive ? look.glassTint(hostWindow.accentCol) : look.tile;
     }
     Behavior on color { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 170 } }
-    border.width: hostWindow.ccEditMode ? 1 : 0
+    border.width: look.classic && hostWindow.ccEditMode ? unit : 0
     border.color: Qt.rgba(hostWindow.accentCol.r, hostWindow.accentCol.g, hostWindow.accentCol.b, 0.45)
+    activeFocusOnTab: !hostWindow.ccEditMode
+    Accessible.role: Accessible.Button
+    Accessible.name: title + " · " + status
+    Accessible.onPressAction: triggerTile(!usable)
+    Keys.onReturnPressed: triggerTile(!usable)
+    Keys.onSpacePressed: triggerTile(!usable)
+    Keys.onMenuPressed: triggerTile(true)
 
     transform: [
         Scale {
@@ -170,7 +210,6 @@ Rectangle {
 
     function playClickAnim() {
         if (Bridge.reduceMotion) return;
-        playIcon();
         const effect = hostWindow.tileAnimations[dqt.animStyle];
         if (!effect) {
             if (buttonMotion) {
@@ -192,11 +231,14 @@ Rectangle {
             buttonMotion = effect.createObject(dqt, {tile: dqt});
             buttonMotionStyle = dqt.animStyle;
         }
+        if (animStyle !== "bounce" && animStyle !== "press") playIcon();
         buttonMotion.restart();
     }
 
-    // Visual overlay for Glow & Pulse animations
+    // Parent both effects to the actual face, excluding labels and editor controls.
     Rectangle {
+        parent: dqt.buttonSurface || dqt
+        z: 2
         anchors.fill: parent
         radius: parent.radius
         color: "#ffffff"
@@ -204,6 +246,8 @@ Rectangle {
         visible: opacity > 0.01
     }
     Rectangle {
+        parent: dqt.buttonSurface || dqt
+        z: 2
         anchors.centerIn: parent
         width: parent.width * (0.72 + 0.42 * dqt.animPulseProg)
         height: parent.height * (0.72 + 0.42 * dqt.animPulseProg)
@@ -218,10 +262,28 @@ Rectangle {
     function triggerTile(isRightOrHold) {
         if (hostWindow.ccEditMode) return;
         dqt.playClickAnim();
+        if (tileId === "clipboard") {
+            if (isRightOrHold || !Bridge.clipboardHistory) Bridge.openSubMenu("clipboard")
+            else Clips.togglePause()
+            return
+        }
+        if (tileId === "vpn") {
+            if (isRightOrHold || !Links.vpn) Bridge.openSubMenu("vpn")
+            else Links.toggleVpn(Links.vpn)
+            return
+        }
+        if (tileId === "kdeconnect") {
+            if (isRightOrHold) Bridge.openSubMenu("kdeconnect")
+            else Links.toggleCard()
+            return
+        }
+        if (tileId === "timer") {
+            if (isRightOrHold) Bridge.openSubMenu("timer");
+            else Bridge.timerAction("toggle", 0);
+            return;
+        }
         if (tileId === "wifi") {
-            if (isRightOrHold) {
-                if (Bridge.wifiPresent) Bridge.openSubMenu("wifi");
-            } else if (wiredTile) Bridge.toggleWired();
+            if (wiredTile || isRightOrHold) Bridge.openSubMenu("wifi");
             else Bridge.toggleWifi();
         } else if (tileId === "bluetooth") {
             if (isRightOrHold) Bridge.openSubMenu("bluetooth");
@@ -247,17 +309,45 @@ Rectangle {
         }
     }
 
-    // Wide Android 2-Column Pill Layout
+    Loader {
+        id: faceLoader
+        width: parent.width
+        height: dqt.tileHeight
+        active: !dqt.look.classic
+        sourceComponent: QuickTileFace {
+            look: dqt.look
+            unit: dqt.unit
+            hero: dqt.hero
+            columns: dqt.gridCols
+            density: dqt.tileStyle
+            checked: dqt.isActive
+            labels: dqt.showLabel
+            title: dqt.title
+            detail: dqt.status
+            badge: dqt.hasBtBat ? hostWindow.percent(Bridge.btBatteryPct) : ""
+            icon: dqt.iconKind
+            reduceMotion: Bridge.reduceMotion
+            motion: dqt
+            split: dqt.split
+            rtl: Bridge.rtl
+            hovered: mainArea.containsMouse || menuArea.containsMouse
+            focused: dqt.activeFocus || menuArea.activeFocus
+            accent: dqt.look.activeColor(dqt.hostWindow.accentCol, dqt.tileId, Bridge.powerProfile)
+            ink: Bridge.textColor
+        }
+    }
+
+    // Original DynaIS wide and standard tile bodies.
     Loader {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.leftMargin: 10 * hostWindow.s
         anchors.rightMargin: 8 * hostWindow.s
-        height: (dqt.showLabel ? 40 : 36) * hostWindow.s
+        height: dqt.tileHeight
         visible: active
         asynchronous: false
-        active: dqt.tileStyle === "large"
+        active: dqt.look.classic && dqt.tileStyle === "large"
         sourceComponent: Item {
 
             SysIcon {
@@ -286,9 +376,10 @@ Rectangle {
                 color: dqt.isActive ? Qt.rgba(0, 0, 0, 0.22) : Qt.rgba(1, 1, 1, 0.14)
 
                 Text {
+                    textFormat: Text.PlainText
                     id: lgBtBatTxt
                     anchors.centerIn: parent
-                    text: Bridge.btBatteryPct + "%"
+                    text: hostWindow.percent(Bridge.btBatteryPct)
                     color: dqt.fgColor
                     font.pixelSize: 8.2 * hostWindow.s
                     font.bold: true
@@ -316,10 +407,10 @@ Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        height: parent.height - (hostWindow.ccEditMode ? 16 * hostWindow.s : 0)
+        height: dqt.tileHeight
         visible: active
         asynchronous: false
-        active: dqt.tileStyle !== "large"
+        active: dqt.look.classic && dqt.tileStyle !== "large"
         sourceComponent: Item {
 
             // Connected Bluetooth battery badge on right side
@@ -335,9 +426,10 @@ Rectangle {
                 color: dqt.isActive ? Qt.rgba(0, 0, 0, 0.22) : Qt.rgba(1, 1, 1, 0.16)
 
                 Text {
+                    textFormat: Text.PlainText
                     id: smBtBatTxt
                     anchors.centerIn: parent
-                    text: Bridge.btBatteryPct + "%"
+                    text: hostWindow.percent(Bridge.btBatteryPct)
                     color: dqt.fgColor
                     font.pixelSize: 7.2 * hostWindow.s
                     font.bold: true
@@ -374,46 +466,129 @@ Rectangle {
         }
     }
 
+    // Only the painted button is interactive. Test both halves of a split
+    // button against the same outer corners, including in mirrored layouts.
+    readonly property Item buttonSurface: (look.mobile || look.win11) && faceLoader.item
+        ? faceLoader.item.buttonSurface : null
+    function insideButton(area, point) {
+        if (point.x < 0 || point.y < 0 || point.x >= area.width || point.y >= area.height)
+            return false
+        const surface = buttonSurface
+        if (!surface) return true
+        const p = surface.mapFromItem(area, point.x, point.y)
+        return look.insideSurface(surface, p)
+    }
+
+    PointerReveal {
+        shell: dqt.hostWindow
+        surface: dqt.buttonSurface || dqt
+        enabled: !dqt.hostWindow.ccEditMode && dqt.menuAvailable
+    }
+
+    // Inert cell padding must not fall through to the island's close action.
     MouseArea {
         anchors.fill: parent
-        enabled: !hostWindow.ccEditMode && dqt.usable
+        enabled: dqt.buttonSurface !== null && !hostWindow.ccEditMode
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+    }
+
+    MouseArea {
+        id: mainArea
+        objectName: "primary-" + dqt.tileId
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.leftMargin: dqt.buttonSurface ? dqt.buttonSurface.x : 0
+        width: dqt.buttonSurface ? dqt.buttonSurface.width - menuArea.width : parent.width
+        height: dqt.buttonSurface ? dqt.buttonSurface.height : parent.height
+        containmentMask: dqt.buttonSurface ? primaryMask : null
+        QtObject {
+            id: primaryMask
+            function contains(p: point): bool { return dqt.insideButton(mainArea, p) }
+        }
+        hoverEnabled: true
+        enabled: !hostWindow.ccEditMode && dqt.menuAvailable
+        cursorShape: Qt.PointingHandCursor
         acceptedButtons: Qt.LeftButton | Qt.RightButton
         pressAndHoldInterval: 320
         property bool _held: false
         onPressed: _held = false
+        onCanceled: _held = false
         onClicked: function(mouse) {
             if (_held) {
                 _held = false;
                 return;
             }
-            dqt.triggerTile(mouse.button === Qt.RightButton);
+            dqt.triggerTile(!dqt.usable || mouse.button === Qt.RightButton);
         }
         onPressAndHold: {
             _held = true;
-            dqt.triggerTile(true);
+            if (!dqt.buttonSurface || containsMouse) dqt.triggerTile(true);
         }
     }
 
-    // Edit Mode Action Strip: Clean Left ‹ and Right › Buttons (Zero Overlap!)
+    MouseArea {
+        id: menuArea
+        objectName: "menu-" + dqt.tileId
+        visible: dqt.split
+        enabled: visible && !hostWindow.ccEditMode && dqt.menuAvailable
+        hoverEnabled: true
+        activeFocusOnTab: enabled
+        anchors.right: parent.right
+        anchors.top: parent.top
+        width: faceLoader.item ? faceLoader.item.splitWidth : 0
+        height: faceLoader.item ? faceLoader.item.faceH : 0
+        containmentMask: dqt.buttonSurface ? arrowMask : null
+        QtObject {
+            id: arrowMask
+            function contains(p: point): bool { return dqt.insideButton(menuArea, p) }
+        }
+        cursorShape: Qt.PointingHandCursor
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        Accessible.role: Accessible.Button
+        Accessible.name: dqt.title + " · " + Bridge.tr.settings
+        Accessible.onPressAction: dqt.triggerTile(true)
+        Keys.onReturnPressed: dqt.triggerTile(true)
+        Keys.onSpacePressed: dqt.triggerTile(true)
+        pressAndHoldInterval: 320
+        property bool held: false
+        onPressed: held = false
+        onCanceled: held = false
+        onPressAndHold: { held = true; if (containsMouse) dqt.triggerTile(true) }
+        onClicked: if (!held) dqt.triggerTile(true)
+        Rectangle {
+            anchors.fill: parent
+            radius: dqt.buttonSurface ? dqt.buttonSurface.radius : 0
+            Rectangle {
+                anchors.left: parent.left
+                width: parent.radius
+                height: parent.height
+                color: parent.color
+            }
+            color: menuArea.containsMouse ? Qt.rgba(1,1,1,0.12) : "transparent"
+        }
+    }
+
+    // Edit actions sit below the native surface, outside either click target.
     Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        height: 16 * hostWindow.s
-        radius: 6 * hostWindow.s
+        height: (dqt.look.classic ? 16 : 20) * hostWindow.s
+        radius: hostWindow.look.corner(6) * hostWindow.s
         color: Qt.rgba(0, 0, 0, 0.58)
         visible: hostWindow.ccEditMode
 
         Row {
             anchors.centerIn: parent
-            spacing: 3 * hostWindow.s
+            spacing: Math.max(0,Math.min(3 * hostWindow.s,(dqt.width - 56 * hostWindow.s)/2))
 
             Rectangle {
                 width: 17 * hostWindow.s
                 height: 13 * hostWindow.s
-                radius: 4 * hostWindow.s
+                radius: hostWindow.look.corner(4) * hostWindow.s
                 color: dqt.tileIndex > 0 ? Qt.rgba(1, 1, 1, 0.16) : "transparent"
                 Text {
+                    textFormat: Text.PlainText
                     anchors.centerIn: parent
                     text: Bridge.rtl ? "›" : "‹"
                     color: dqt.tileIndex > 0 ? "#ffffff" : "#64748b"
@@ -429,20 +604,21 @@ Rectangle {
             Rectangle {
                 width: 22 * hostWindow.s
                 height: 13 * hostWindow.s
-                radius: 4 * hostWindow.s
+                radius: hostWindow.look.corner(4) * hostWindow.s
                 color: Qt.rgba(1, 1, 1, 0.14)
                 SysIcon {  hostWindow: dqt.hostWindow; anchors.centerIn: parent; kind: dqt.tileHidden ? "eye-off" : "eye"; width: 12 * hostWindow.s; height: width }
                 Accessible.role: Accessible.Button
-                Accessible.name: dqt.tileLabel + " · " + (dqt.tileHidden ? Bridge.tr.sec_hide : Bridge.tr.sec_show)
+                Accessible.name: dqt.tileLabel + " · " + (dqt.tileHidden ? Bridge.tr.sec_show : Bridge.tr.sec_hide)
                 MouseArea { anchors.fill: parent; onClicked: Bridge.toggleCcTileVisibility(dqt.tileId) }
             }
 
             Rectangle {
                 width: 17 * hostWindow.s
                 height: 13 * hostWindow.s
-                radius: 4 * hostWindow.s
+                radius: hostWindow.look.corner(4) * hostWindow.s
                 color: dqt.tileIndex < dqt.tileCount - 1 ? Qt.rgba(1, 1, 1, 0.16) : "transparent"
                 Text {
+                    textFormat: Text.PlainText
                     anchors.centerIn: parent
                     text: Bridge.rtl ? "‹" : "›"
                     color: dqt.tileIndex < dqt.tileCount - 1 ? "#ffffff" : "#64748b"

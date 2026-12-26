@@ -4,14 +4,16 @@ import QtQuick.Window
 Column {
     required property var hostWindow
     id: viewRoot
-    spacing: 8 * hostWindow.s
+    spacing: hostWindow.look.sectionGap * hostWindow.s
 
     Repeater {
-        model: Bridge.ccControlsSections
+        model: viewRoot.hostWindow.look.sections(Bridge.ccControlsSections, viewRoot.hostWindow.ccEditMode)
         Column {
             id: ctrlSecCol
             readonly property string secId: modelData.id
-            readonly property bool secVis: Boolean(modelData.visible)
+            readonly property var entries: modelData.items
+            readonly property bool customSliders: modelData.sliders && !hostWindow.look.classic
+            readonly property bool secVis: customSliders || entries[0].visible
             width: viewRoot.parent.width
             spacing: 4 * hostWindow.s
             opacity: (!secVis && hostWindow.ccEditMode) ? 0.48 : 1.0
@@ -21,9 +23,10 @@ Column {
                 hostWindow: viewRoot.hostWindow
                 pageKey: "controls"
                 secId: ctrlSecCol.secId
-                secLabel: modelData.label || ""
+                visible: hostWindow.ccEditMode && !ctrlSecCol.customSliders
+                secLabel: ctrlSecCol.entries[0].label || ""
                 secVisible: ctrlSecCol.secVis
-                secIndex: index
+                secIndex: ctrlSecCol.entries[0].pos
                 secCount: Bridge.ccControlsSections.length
             }
 
@@ -33,38 +36,105 @@ Column {
                 visible: active
                 asynchronous: false
                 active: (ctrlSecCol.secVis || hostWindow.ccEditMode) && ctrlSecCol.secId === "tiles" && hostWindow.visibleControlsTiles.length > 0
-                sourceComponent: Grid {
-                    id: ctrlTilesGrid
-                    readonly property int tCount: Math.max(1, hostWindow.visibleControlsTiles.length)
-                    columns: Bridge.ccControlsTileStyle === "large" ? Math.min(2, tCount) : Math.min(4, tCount)
-                    columnSpacing: 8 * hostWindow.s
-                    rowSpacing: 8 * hostWindow.s
+                sourceComponent: QuickGrid {
+                    look: viewRoot.hostWindow.look
+                    unit: viewRoot.hostWindow.s
+                    tiles: viewRoot.hostWindow.visibleControlsTiles
+                    density: Bridge.ccControlsTileStyle
+                    cell: DynamicQuickTile {
+                        hostWindow: viewRoot.hostWindow
+                        index: parent.slotIndex
+                        modelData: parent.entry || ""
+                        hero: parent.hero
+                        tileStyle: Bridge.ccControlsTileStyle
+                        pageKey: "controls"
+                        tileCount: Bridge.ccControlsTiles.length
+                        gridCols: parent.cols
+                        cellW: parent.width
+                    }
+                }
+            }
 
-                    Repeater {
-                        model: hostWindow.visibleControlsTiles
-                        DynamicQuickTile {
-                            hostWindow: viewRoot.hostWindow
-                            tileStyle: Bridge.ccControlsTileStyle
-                            pageKey: "controls"
-                            tileCount: Bridge.ccControlsTiles.length
-                            gridCols: ctrlTilesGrid.columns
-                            cellW: (ctrlTilesGrid.width - (ctrlTilesGrid.columns - 1) * 8 * hostWindow.s) / Math.max(1, ctrlTilesGrid.columns)
+            Loader {
+                width: parent.width
+                visible: active
+                active: ctrlSecCol.customSliders
+                sourceComponent: Rectangle {
+                    id: sliderGroup
+                    objectName: "slider-group"
+                    readonly property real pad: hostWindow.look.one ? 12 * hostWindow.s : 0
+                    height: levels.implicitHeight + pad * 2
+                    color: hostWindow.look.one ? hostWindow.look.card : "transparent"
+                    radius: hostWindow.look.cardRadius * hostWindow.s
+                    border.width: hostWindow.look.one && hostWindow.look.glass ? hostWindow.s : 0
+                    border.color: hostWindow.look.glassRim
+                    Rectangle {
+                        anchors.fill: parent
+                        visible: hostWindow.look.one && hostWindow.look.glass
+                        radius: parent.radius
+                        gradient: Gradient {
+                            GradientStop { position: 0.0; color: hostWindow.look.glassTopSheen }
+                            GradientStop { position: 0.36; color: hostWindow.look.glassMidSheen }
+                            GradientStop { position: 0.68; color: "transparent" }
+                            GradientStop { position: 1.0; color: hostWindow.look.glassBottomSheen }
+                        }
+                    }
+                    Column {
+                        id: levels
+                        anchors.centerIn: parent
+                        width: parent.width - 2*sliderGroup.pad
+                        spacing: 10 * hostWindow.s
+                        Repeater {
+                            model: ctrlSecCol.entries
+                            Column {
+                                required property var modelData
+                                width: levels.width
+                                spacing: 4 * hostWindow.s
+                                SectionEditHeader {
+                                    hostWindow: viewRoot.hostWindow
+                                    pageKey: "controls"
+                                    secId: modelData.id
+                                    secLabel: modelData.label
+                                    secVisible: modelData.visible
+                                    secIndex: modelData.pos
+                                    secCount: Bridge.ccControlsSections.length
+                                }
+                                PanelSlider {
+                                    hostWindow: viewRoot.hostWindow
+                                    width: parent.width
+                                    volume: modelData.id === "volume"
+                                    opacity: modelData.visible ? 1 : 0.5
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            // 2. Interactive Volume Slider + Audio Devices Button
+            // Preserve the classic fill and thin-track options.
             Loader {
                 width: parent.width
                 visible: active
                 asynchronous: false
-                active: (ctrlSecCol.secVis || hostWindow.ccEditMode) && ctrlSecCol.secId === "volume"
+                active: (ctrlSecCol.secVis || hostWindow.ccEditMode) && hostWindow.look.classic && ctrlSecCol.secId === "volume"
                 sourceComponent: Rectangle {
                     id: ccVolCard
                     height: 30 * hostWindow.s
-                    radius: 10 * hostWindow.s
-                    color: Qt.rgba(1, 1, 1, 0.07)
+                    radius: hostWindow.look.corner(10) * hostWindow.s
+                    color: hostWindow.look.glass ? hostWindow.look.glassFill : Qt.rgba(1, 1, 1, 0.07)
+                    border.width: hostWindow.look.glass ? hostWindow.s : 0
+                    border.color: hostWindow.look.glassRim
+                    Rectangle {
+                        anchors.fill: parent
+                        visible: hostWindow.look.glass
+                        radius: parent.radius
+                        gradient: Gradient {
+                            GradientStop { position: 0.0; color: hostWindow.look.glassTopSheen }
+                            GradientStop { position: 0.40; color: hostWindow.look.glassMidSheen }
+                            GradientStop { position: 0.68; color: "transparent" }
+                            GradientStop { position: 1.0; color: hostWindow.look.glassBottomSheen }
+                        }
+                    }
                     readonly property bool isFill: Bridge.osdStyle === "fill"
                     property bool dragging: false
                     property real animFrac: Bridge.volMuted ? 0.0 : Math.max(0.0, Math.min(1.0, Bridge.volPct / 100.0))
@@ -118,7 +188,7 @@ Column {
                                 kind: Bridge.volMuted ? "mute" : "volume"
                                 iconColor: Bridge.volMuted
                                     ? "#f43f5e"
-                                    : (ccVolCard.isFill && ccVolCard.animFrac > 0.08 ? "#0d0e13" : hostWindow.accentCol)
+                                    : (ccVolCard.isFill && ccVolCard.animFrac > 0.08 ? hostWindow.look.inkOn(hostWindow.accentCol) : hostWindow.accentCol)
                                 Behavior on iconColor { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 90 } }
                                 width: 14 * hostWindow.s
                                 height: 14 * hostWindow.s
@@ -133,7 +203,7 @@ Column {
                         }
 
                         Item {
-                            width: parent.width - 96 * hostWindow.s
+                            width: Math.max(0, ccVolCard.width - (hostWindow.look.classicTrackStart + hostWindow.look.classicTrackEnd) * hostWindow.s)
                             height: parent.height
                             anchors.verticalCenter: parent.verticalCenter
 
@@ -141,16 +211,18 @@ Column {
                                 visible: !ccVolCard.isFill
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: parent.width
-                                height: 6 * hostWindow.s
-                                radius: 3 * hostWindow.s
-                                color: Qt.rgba(1, 1, 1, 0.16)
+                                height: (hostWindow.look.one ? 10 : hostWindow.look.win11 ? 4 : 6) * hostWindow.s
+                                radius: (hostWindow.look.win10 ? 0 : 3) * hostWindow.s
+                                color: hostWindow.look.glass ? hostWindow.look.glassTrack : Qt.rgba(1, 1, 1, 0.16)
+                                border.width: hostWindow.look.glass ? Math.max(0.75, 0.75 * hostWindow.s) : 0
+                                border.color: hostWindow.look.glassRim
 
                                 Rectangle {
                                     anchors.left: parent.left
                                     width: parent.width * ccVolCard.animFrac
                                     height: parent.height
                                     radius: parent.radius
-                                    color: hostWindow.accentCol
+                                    color: hostWindow.look.glassTint(hostWindow.accentCol, 0.88)
                                 }
                             }
 
@@ -178,8 +250,9 @@ Column {
                         }
 
                         Text {
-                            text: Bridge.volMuted ? "0%" : (Bridge.volPct + "%")
-                            color: (ccVolCard.isFill && ccVolCard.animFrac > 0.80) ? "#0d0e13" : Bridge.textColor
+                            textFormat: Text.PlainText
+                            text: Bridge.volMuted ? hostWindow.percent(0) : (hostWindow.percent(Bridge.volPct))
+                            color: (ccVolCard.isFill && ccVolCard.animFrac > 0.80) ? hostWindow.look.inkOn(hostWindow.accentCol) : Bridge.textColor
                             Behavior on color { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 90 } }
                             font.pixelSize: 10.5 * hostWindow.s
                             font.bold: true
@@ -198,11 +271,12 @@ Column {
                                 : ((ccVolCard.isFill && ccVolCard.animFrac > 0.90) ? Qt.rgba(0, 0, 0, 0.22) : Qt.rgba(1, 1, 1, 0.10))
 
                             Text {
+                                textFormat: Text.PlainText
                                 anchors.centerIn: parent
                                 text: Bridge.rtl ? "‹" : "›"
                                 color: audioBtnMa.containsMouse
                                     ? hostWindow.accentCol
-                                    : ((ccVolCard.isFill && ccVolCard.animFrac > 0.90) ? "#0d0e13" : Bridge.textColor)
+                                    : ((ccVolCard.isFill && ccVolCard.animFrac > 0.90) ? hostWindow.look.inkOn(hostWindow.accentCol) : Bridge.textColor)
                                 font.pixelSize: 14 * hostWindow.s
                                 font.bold: true
                             }
@@ -225,12 +299,26 @@ Column {
                 width: parent.width
                 visible: active
                 asynchronous: false
-                active: (ctrlSecCol.secVis || hostWindow.ccEditMode) && ctrlSecCol.secId === "brightness"
+                active: (ctrlSecCol.secVis || hostWindow.ccEditMode) && hostWindow.look.classic && ctrlSecCol.secId === "brightness"
                 sourceComponent: Rectangle {
                     id: ccBriCard
+                    readonly property color fillTint: (Bridge.autoLight ? "#885400" : "#fbbf24")
                     height: 30 * hostWindow.s
-                    radius: 10 * hostWindow.s
-                    color: Qt.rgba(1, 1, 1, 0.07)
+                    radius: hostWindow.look.corner(10) * hostWindow.s
+                    color: hostWindow.look.glass ? hostWindow.look.glassFill : Qt.rgba(1, 1, 1, 0.07)
+                    border.width: hostWindow.look.glass ? hostWindow.s : 0
+                    border.color: hostWindow.look.glassRim
+                    Rectangle {
+                        anchors.fill: parent
+                        visible: hostWindow.look.glass
+                        radius: parent.radius
+                        gradient: Gradient {
+                            GradientStop { position: 0.0; color: hostWindow.look.glassTopSheen }
+                            GradientStop { position: 0.40; color: hostWindow.look.glassMidSheen }
+                            GradientStop { position: 0.68; color: "transparent" }
+                            GradientStop { position: 1.0; color: hostWindow.look.glassBottomSheen }
+                        }
+                    }
                     readonly property bool isFill: Bridge.osdStyle === "fill"
                     property bool dragging: false
                     property real animFrac: Math.max(0.0, Math.min(1.0, Bridge.briPct / 100.0))
@@ -244,7 +332,7 @@ Column {
                         anchors.fill: parent
                         visible: ccBriCard.isFill
                         frac: ccBriCard.animFrac
-                        fillColor: "#fbbf24"
+                        fillColor: ccBriCard.fillTint
                         cornerRadius: ccBriCard.radius
                     }
 
@@ -269,9 +357,9 @@ Column {
 
                     Row {
                         anchors.fill: parent
-                        anchors.leftMargin: 10 * hostWindow.s
-                        anchors.rightMargin: 10 * hostWindow.s
-                        spacing: 8 * hostWindow.s
+                        anchors.leftMargin: 8 * hostWindow.s
+                        anchors.rightMargin: 6 * hostWindow.s
+                        spacing: 6 * hostWindow.s
 
                         Item {
                             width: 22 * hostWindow.s
@@ -283,8 +371,8 @@ Column {
                                 anchors.centerIn: parent
                                 kind: Bridge.nightLightOn ? "nightlight" : "brightness"
                                 iconColor: (ccBriCard.isFill && ccBriCard.animFrac > 0.08)
-                                    ? "#0d0e13"
-                                    : (Bridge.nightLightOn ? "#f59e0b" : "#fbbf24")
+                                    ? hostWindow.look.inkOn(ccBriCard.fillTint)
+                                    : (Bridge.nightLightOn ? "#f59e0b" : (Bridge.autoLight ? "#885400" : "#fbbf24"))
                                 Behavior on iconColor { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 90 } }
                                 width: 14 * hostWindow.s
                                 height: 14 * hostWindow.s
@@ -299,7 +387,7 @@ Column {
                         }
 
                         Item {
-                            width: parent.width - 96 * hostWindow.s
+                            width: Math.max(0, ccBriCard.width - (hostWindow.look.classicTrackStart + hostWindow.look.classicTrackEnd) * hostWindow.s)
                             height: parent.height
                             anchors.verticalCenter: parent.verticalCenter
 
@@ -307,16 +395,18 @@ Column {
                                 visible: !ccBriCard.isFill
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: parent.width
-                                height: 6 * hostWindow.s
-                                radius: 3 * hostWindow.s
-                                color: Qt.rgba(1, 1, 1, 0.16)
+                                height: (hostWindow.look.one ? 10 : hostWindow.look.win11 ? 4 : 6) * hostWindow.s
+                                radius: (hostWindow.look.win10 ? 0 : 3) * hostWindow.s
+                                color: hostWindow.look.glass ? hostWindow.look.glassTrack : Qt.rgba(1, 1, 1, 0.16)
+                                border.width: hostWindow.look.glass ? Math.max(0.75, 0.75 * hostWindow.s) : 0
+                                border.color: hostWindow.look.glassRim
 
                                 Rectangle {
                                     anchors.left: parent.left
                                     width: parent.width * ccBriCard.animFrac
                                     height: parent.height
                                     radius: parent.radius
-                                    color: "#fbbf24"
+                                    color: hostWindow.look.glassTint(Bridge.autoLight ? "#885400" : "#fbbf24", 0.88)
                                 }
                             }
 
@@ -344,8 +434,9 @@ Column {
                         }
 
                         Text {
-                            text: Bridge.briPct + "%"
-                            color: (ccBriCard.isFill && ccBriCard.animFrac > 0.80) ? "#0d0e13" : Bridge.textColor
+                            textFormat: Text.PlainText
+                            text: hostWindow.percent(Bridge.briPct)
+                            color: (ccBriCard.isFill && ccBriCard.animFrac > 0.80) ? hostWindow.look.inkOn(ccBriCard.fillTint) : Bridge.textColor
                             Behavior on color { enabled: !Bridge.reduceMotion; ColorAnimation { duration: 90 } }
                             font.pixelSize: 10.5 * hostWindow.s
                             font.bold: true
@@ -364,11 +455,12 @@ Column {
                                 : ((ccBriCard.isFill && ccBriCard.animFrac > 0.90) ? Qt.rgba(0, 0, 0, 0.22) : Qt.rgba(1, 1, 1, 0.10))
 
                             Text {
+                                textFormat: Text.PlainText
                                 anchors.centerIn: parent
                                 text: Bridge.rtl ? "‹" : "›"
                                 color: dispBtnMa.containsMouse
                                     ? hostWindow.accentCol
-                                    : ((ccBriCard.isFill && ccBriCard.animFrac > 0.90) ? "#0d0e13" : Bridge.textColor)
+                                    : ((ccBriCard.isFill && ccBriCard.animFrac > 0.90) ? hostWindow.look.inkOn(ccBriCard.fillTint) : Bridge.textColor)
                                 font.pixelSize: 14 * hostWindow.s
                                 font.bold: true
                             }
@@ -393,21 +485,39 @@ Column {
                 asynchronous: false
                 active: (ctrlSecCol.secVis || hostWindow.ccEditMode) && ctrlSecCol.secId === "media" && (Bridge.hasMedia || hostWindow.ccEditMode)
                 sourceComponent: Rectangle {
-                    height: Bridge.hasMedia ? ((Bridge.trackLenSec > 0 ? 68 : 48) * hostWindow.s) : (32 * hostWindow.s)
-                    radius: 11 * hostWindow.s
-                    color: Qt.rgba(1, 1, 1, 0.07)
+                    id: mediaCard
+                    objectName: "panel-media"
+                    readonly property real art: (hostWindow.look.hyper ? 42 : hostWindow.look.one ? 36 : 30) * hostWindow.s
+                    height: Bridge.hasMedia ? art + (Bridge.trackLenSec > 0 ? 38 : 18) * hostWindow.s : 32 * hostWindow.s
+                    radius: hostWindow.look.cardRadius * hostWindow.s
+                    border.width: hostWindow.look.glass || hostWindow.look.hyper || hostWindow.look.win11 ? hostWindow.s : 0
+                    border.color: hostWindow.look.glass ? hostWindow.look.glassRim : hostWindow.look.hairline
+                    color: hostWindow.look.glass ? hostWindow.look.card : (hostWindow.look.classic ? Qt.rgba(1,1,1,0.07) : hostWindow.look.card)
                     clip: true
+
+                    Rectangle {
+                        anchors.fill: parent
+                        visible: hostWindow.look.glass
+                        radius: parent.radius
+                        gradient: Gradient {
+                            GradientStop { position: 0.0; color: hostWindow.look.glassTopSheen }
+                            GradientStop { position: 0.36; color: hostWindow.look.glassMidSheen }
+                            GradientStop { position: 0.68; color: "transparent" }
+                            GradientStop { position: 1.0; color: hostWindow.look.glassBottomSheen }
+                        }
+                    }
 
                     MediaBgEffect {
                         hostWindow: viewRoot.hostWindow
-                        cornerRadius: 11 * hostWindow.s
+                        cornerRadius: mediaCard.radius
                         visible: Bridge.hasMedia
                     }
 
                     Text {
+                        textFormat: Text.PlainText
                         anchors.centerIn: parent
                         text: Bridge.tr.media_edit_placeholder || "Medya Oynatıcı (Müzik çaldığında görünür)"
-                        color: "#94a3b8"
+                        color: (Bridge.autoLight ? "#43546a" : "#94a3b8")
                         font.pixelSize: 9 * hostWindow.s
                         visible: !Bridge.hasMedia && hostWindow.ccEditMode
                     }
@@ -419,13 +529,13 @@ Column {
                         anchors.topMargin: Bridge.trackLenSec > 0 ? (7 * hostWindow.s) : (9 * hostWindow.s)
                         anchors.leftMargin: 10 * hostWindow.s
                         anchors.rightMargin: 10 * hostWindow.s
-                        height: 30 * hostWindow.s
+                        height: mediaCard.art
                         visible: Bridge.hasMedia
 
                         MediaCover {
                             hostWindow: viewRoot.hostWindow
                             id: ccMusicIcon
-                            width: 30 * hostWindow.s
+                            width: mediaCard.art
                             height: width
                             anchors.left: parent.left
                             anchors.verticalCenter: parent.verticalCenter
@@ -439,20 +549,20 @@ Column {
                             anchors.verticalCenter: parent.verticalCenter
 
                             Rectangle {
-                                width: 24 * hostWindow.s; height: 24 * hostWindow.s; radius: 12 * hostWindow.s
+                                width: 24 * hostWindow.s; height: 24 * hostWindow.s; radius: hostWindow.look.win10 ? 0 : 12 * hostWindow.s
                                 color: Qt.rgba(0, 0, 0, 0.35)
                                 border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.15)
                                 MediaIcon {  hostWindow: viewRoot.hostWindow; kind: "prev"; iconColor: Bridge.textColor; width: 10.5 * hostWindow.s; height: 10.5 * hostWindow.s }
                                 MouseArea { anchors.fill: parent; enabled: !hostWindow.ccEditMode; onClicked: Bridge.mediaPrev() }
                             }
                             Rectangle {
-                                width: 26 * hostWindow.s; height: 26 * hostWindow.s; radius: 13 * hostWindow.s
-                                color: hostWindow.mediaColor1
-                                MediaIcon {  hostWindow: viewRoot.hostWindow; kind: Bridge.isPlaying ? "pause" : "play"; iconColor: "#0d0e13"; width: 11.5 * hostWindow.s; height: 11.5 * hostWindow.s }
+                                width: 26 * hostWindow.s; height: 26 * hostWindow.s; radius: hostWindow.look.win10 ? 0 : 13 * hostWindow.s
+                                color: hostWindow.look.hyper ? Qt.rgba(1,1,1,0.18) : hostWindow.mediaColor1
+                                MediaIcon {  hostWindow: viewRoot.hostWindow; kind: Bridge.isPlaying ? "pause" : "play"; iconColor: hostWindow.look.hyper ? "#ffffff" : hostWindow.look.inkOn(hostWindow.mediaColor1); width: 11.5 * hostWindow.s; height: 11.5 * hostWindow.s }
                                 MouseArea { anchors.fill: parent; enabled: !hostWindow.ccEditMode; onClicked: Bridge.mediaPlayPause() }
                             }
                             Rectangle {
-                                width: 24 * hostWindow.s; height: 24 * hostWindow.s; radius: 12 * hostWindow.s
+                                width: 24 * hostWindow.s; height: 24 * hostWindow.s; radius: hostWindow.look.win10 ? 0 : 12 * hostWindow.s
                                 color: Qt.rgba(0, 0, 0, 0.35)
                                 border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.15)
                                 MediaIcon {  hostWindow: viewRoot.hostWindow; kind: "next"; iconColor: Bridge.textColor; width: 10.5 * hostWindow.s; height: 10.5 * hostWindow.s }
@@ -472,13 +582,13 @@ Column {
                                 text: Bridge.trackTitle || "Medya"
                                 color: Bridge.textColor
                                 fontPixelSize: 11 * hostWindow.s
-                                fontBold: true
+                                fontBold: !hostWindow.look.win11
                                 width: parent.width
                             }
                             MarqueeText {
                                 hostWindow: viewRoot.hostWindow
                                 text: Bridge.trackArtist
-                                color: "#cbd5e1"
+                                color: (Bridge.autoLight ? "#43546a" : "#cbd5e1")
                                 fontPixelSize: 9.5 * hostWindow.s
                                 width: parent.width
                             }

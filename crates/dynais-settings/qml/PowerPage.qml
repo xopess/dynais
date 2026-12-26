@@ -7,6 +7,8 @@ ColumnLayout {
     required property var hostWindow
     id: viewRoot
     spacing: 16
+    readonly property bool backlight: !!Settings.cfg.hardware?.has_backlight
+    readonly property bool battery: !!Settings.cfg.hardware?.has_battery
 
     M3Card {
         hostWindow: viewRoot.hostWindow
@@ -57,18 +59,19 @@ ColumnLayout {
 
     M3Card {
         hostWindow: viewRoot.hostWindow
-        cardTitle: hostWindow.t("settings_osd", "Ses, Parlaklık ve Şarj")
+        cardTitle: viewRoot.backlight && viewRoot.battery ? Settings.tr.settings_osd
+            : [Settings.tr.sec_volume, viewRoot.backlight ? Settings.tr.sec_brightness : ""].filter(Boolean).join(" · ")
 
         M3ToggleRow {
             hostWindow: viewRoot.hostWindow
-            label: hostWindow.t("tgl_show_osd", "Ses ve parlaklığı adada göster")
+            label: viewRoot.backlight ? Settings.tr.tgl_show_osd : Settings.tr.tgl_show_volume
             checked: Settings.cfg.show_osd !== false
             onToggled: Settings.setBoolKey("show_osd", checked)
         }
 
         M3ComboRow {
             hostWindow: viewRoot.hostWindow
-            label: hostWindow.t("lbl_osd_style", "Ses ve Parlaklık Bar Şekli")
+            label: viewRoot.backlight ? Settings.tr.lbl_osd_style : Settings.tr.lbl_volume_style
             modelList: [
                 { label: hostWindow.t("osd_style_classic", "Klasik"), value: "classic" },
                 { label: hostWindow.t("osd_style_fill", "Tam Dolgu"), value: "fill" }
@@ -82,7 +85,7 @@ ColumnLayout {
 
         M3SpinRow {
             hostWindow: viewRoot.hostWindow
-            label: hostWindow.t("lbl_slider_timeout", "Ses ve Parlaklık Barı Kapanma Süresi")
+            label: viewRoot.backlight ? Settings.tr.lbl_slider_timeout : Settings.tr.lbl_volume_timeout
             fromVal: 600; toVal: 6000; stepVal: 200
             curVal: Settings.cfg.slider_timeout_ms || 1400
             suffix: " ms"
@@ -90,6 +93,7 @@ ColumnLayout {
         }
 
         ActionGrid {
+            hostWindow: viewRoot.hostWindow
             ActionButton {
                 hostWindow: viewRoot.hostWindow
                 text: hostWindow.t("test_vol", "Ses Testi %75")
@@ -98,12 +102,14 @@ ColumnLayout {
             }
             ActionButton {
                 hostWindow: viewRoot.hostWindow
+                visible: viewRoot.backlight
                 text: hostWindow.t("test_bri", "Parlaklık Testi %85")
                 kind: "tonal"
                 onClicked: Settings.sendPreviewCmd("brightness", "85", "")
             }
             ActionButton {
                 hostWindow: viewRoot.hostWindow
+                visible: viewRoot.battery
                 text: hostWindow.t("test_bat", "Şarj Testi %92")
                 kind: "tonal"
                 onClicked: Settings.sendPreviewCmd("battery", "92", "charging")

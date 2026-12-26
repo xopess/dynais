@@ -232,10 +232,14 @@ fn discover(active: &mut Active, now: Instant) {
     for (pid, c) in candidates {
         let Some(info) = table.get(&pid) else { continue };
         if active.contains_key(&(pid,info.start)) { continue; }
+        if c.kind == "update" && crate::distro_update::owns_process(pid) { continue; }
         // A top-level yay/paru owns its pacman transaction and a local rsync owns its receiver.
         let mut parent = info.ppid;
         let mut nested = false;
         for _ in 0..32 {
+            // A daemon-owned update already publishes its own authenticated
+            // stage. Do not duplicate it via the passive /proc observer.
+            if c.kind == "update" && crate::distro_update::owns_process(parent) { nested = true; break; }
             if groups.get(&parent) == Some(&c.kind) { nested = true; break; }
             let Some(i) = table.get(&parent) else {break};
             if parent <= 1 {break;}

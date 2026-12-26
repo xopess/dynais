@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use dynais_core::desktop::which_bin;
 
 mod mutter;
+pub mod profiles;
 use crate::ffi::qt_mutter_apply;
 
 fn cmd_c(bin: &std::path::Path) -> Command {
@@ -340,6 +341,13 @@ fn kscreen_outputs(outs: &[Value]) -> Option<Vec<Value>> {
             obj["mirrorId"] = o["replicationSource"].clone();
             obj["position"] = o["pos"].clone();
             obj["logicalWidth"] = json!((f64::from(panel_width) / cur_scale.max(0.1)).round() as i64);
+            let panel_height=if matches!(rot_num,2|8|32|128){active_mode.width}else{active_mode.height};
+            obj["logicalHeight"]=json!((f64::from(panel_height)/cur_scale.max(0.1)).round() as i64);
+            if o["capabilities"].as_u64().is_none_or(|flags|flags & 2 != 0){
+                if let Some(n)=o["vrrPolicy"].as_u64().filter(|n|*n<=2){
+                    obj["vrr"]=json!(n);
+                }
+            }
             // KScreen serializes hdr (including false) only on HDR-capable outputs.
             obj["hdr"] = o["hdr"].clone();
             res.push(obj);
@@ -830,11 +838,22 @@ impl DisplayChange {
 // Build both halves from the same configuration; the compositor receives one atomic command.
 pub fn output_change(outputs: &[Value], name: &str, action: &str) -> Option<(DisplayChange, DisplayChange)> {
     let target = outputs.iter().find(|o| o["name"] == name)?;
+    if let Some(pos)=action.strip_prefix("move:"){
+        let plan=profiles::moved(outputs,name,pos)?;
+        return profiles::plan(outputs,&plan);
+    }
     if target["backend"] == "mutter" { return mutter::plan(name, action); }
     if target["backend"] != "kscreen" { return None; }
     let mut apply = Vec::new();
     let mut undo = Vec::new();
     match action {
+        "vrr-on" | "vrr-off" | "vrr-auto" if target["enabled"]==true=>{
+            let old=target["vrr"].as_u64()? as usize;
+            let desired=match action {"vrr-on"=>1,"vrr-auto"=>2,_=>0};
+            if old==desired{return None;}
+            apply.push(profiles::vrr(name,desired)?);
+            undo.push(profiles::vrr(name,old)?);
+        }
         "hdr-on" | "hdr-off" => {
             let old = target["hdr"].as_bool()?;
             let on = action == "hdr-on";
@@ -910,6 +929,26 @@ mod output_option_tests {
             DisplayChange::KScreen(args) => args,
             _ => panic!("expected a KScreen output option"),
         }
+    }
+
+    #[test]
+    fn monitor_drag_vrr_and_layout_restore(){
+        let mut left=connector(1,"panel");
+        left["vrrPolicy"]=json!(2);
+        left["capabilities"]=json!(2);
+        let rows=kscreen_outputs(&[left,connector(2,"ext")]).unwrap();
+        assert_eq!(rows[0]["logicalHeight"],540);
+        let (apply,undo)=output_change(&rows,"panel","vrr-on").unwrap();
+        assert_eq!(commands(apply),["output.panel.vrrpolicy.always"]);
+        assert_eq!(commands(undo),["output.panel.vrrpolicy.automatic"]);
+        assert!(output_change(&rows,"ext","vrr-on").is_none());
+        assert!(output_change(&rows,"ext","move:30,0").is_none());
+        assert!(output_change(&rows,"ext","move:1300,0").is_none());
+        let (apply,undo)=output_change(&rows,"ext","move:0,-540").unwrap();
+        assert_eq!(commands(apply),["output.panel.position.0,540","output.ext.position.0,0"]);
+        assert_eq!(commands(undo),["output.panel.position.0,0","output.ext.position.960,0"]);
+        let current=profiles::current(&rows).unwrap();
+        assert!(profiles::plan(&rows[..1],&current).is_none());
     }
 
     #[test]

@@ -8,15 +8,34 @@ ColumnLayout {
     id: viewRoot
     spacing: 16
 
+    IslandStylePicker { hostWindow: viewRoot.hostWindow }
+
     M3Card {
         hostWindow: viewRoot.hostWindow
         cardTitle: hostWindow.t("settings_theme_preset", "Hazır Tema")
+
+        M3ToggleRow {
+            hostWindow: viewRoot.hostWindow
+            objectName: "auto_theme"
+            label: hostWindow.t("auto_theme", "Otomatik tema")
+            checked: Boolean(Settings.cfg.auto_theme)
+            onToggled: Settings.setBoolKey("auto_theme", checked)
+        }
+
+        M3ToggleRow {
+            hostWindow: viewRoot.hostWindow
+            objectName: "liquid_glass"
+            label: Settings.tr.liquid_glass
+            checked: !!Settings.cfg.liquid_glass
+            onToggled: Settings.setBoolKey("liquid_glass", checked)
+        }
 
         M3ComboRow {
             hostWindow: viewRoot.hostWindow
             label: hostWindow.t("lbl_theme_select", "Tema Seçimi")
             modelList: Settings.themes
-            currentIdx: Math.max(0, Settings.selectedThemeIdx)
+            currentIdx: Settings.selectedThemeIdx
+            emptyText: hostWindow.t("progress_custom", "Özel renk")
             onPicked: function(idx, _) { Settings.selectTheme(idx); }
         }
 

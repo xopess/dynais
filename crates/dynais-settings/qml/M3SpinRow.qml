@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 
@@ -15,57 +14,59 @@ Rectangle {
     signal changedTo(int val)
 
     Layout.fillWidth: true
-    implicitHeight: Math.max(46, stepLayout.implicitHeight + 8)
-    radius: 8
+    implicitHeight: Math.max(hostWindow.design.rowHeight, stepLayout.implicitHeight + 8)
+    radius: Math.min(height / 2, hostWindow.design.controlRadius)
     color: "transparent"
 
     RowLayout {
         id: stepLayout
         anchors.fill: parent
-        anchors.leftMargin: 16
-        anchors.rightMargin: 10
-        spacing: 8
+        anchors.leftMargin: 16 * hostWindow.s
+        anchors.rightMargin: 10 * hostWindow.s
+        spacing: 8 * hostWindow.s
 
         Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
             text: spBox.label
             color: hostWindow.textColor
-            font.pixelSize: 13
+            font.pixelSize: hostWindow.design.body
             wrapMode: Text.WordWrap
         }
 
         Rectangle {
-            radius: 10
+            radius: Math.min(height / 2, hostWindow.design.controlRadius)
             color: hostWindow.fieldColor
-            border.width: 1
+            border.width: 1 * hostWindow.s
             border.color: hostWindow.lineColor
             implicitWidth: stepPillRow.implicitWidth + 8
-            implicitHeight: 34
+            implicitHeight: hostWindow.design.controlHeight
 
             RowLayout {
                 id: stepPillRow
                 anchors.centerIn: parent
-                spacing: 2
+                spacing: 2 * hostWindow.s
 
                 M3Btn {
                     hostWindow: spBox.hostWindow
                     text: "−"
                     kind: "ghost"
-                    implicitHeight: 28
-                    leftPadding: 10
-                    rightPadding: 10
+                    implicitHeight: 28 * hostWindow.s
+                    leftPadding: 10 * hostWindow.s
+                    rightPadding: 10 * hostWindow.s
                     enabledBtn: spBox.curVal > spBox.fromVal
                     Accessible.name: spBox.label + " −"
                     onClicked: spBox.changedTo(Math.max(spBox.fromVal, spBox.curVal - spBox.stepVal))
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     id: spValTxt
-                    Layout.minimumWidth: 64
+                    Layout.minimumWidth: 64 * hostWindow.s
                     horizontalAlignment: Text.AlignHCenter
                     text: spBox.curVal + spBox.suffix
-                    color: hostWindow.accentColor
-                    font.pixelSize: 12
+                    color: hostWindow.design.accentText
+                    font.pixelSize: 12 * hostWindow.s
                     font.weight: Font.DemiBold
                 }
 
@@ -73,9 +74,9 @@ Rectangle {
                     hostWindow: spBox.hostWindow
                     text: "+"
                     kind: "ghost"
-                    implicitHeight: 28
-                    leftPadding: 10
-                    rightPadding: 10
+                    implicitHeight: 28 * hostWindow.s
+                    leftPadding: 10 * hostWindow.s
+                    rightPadding: 10 * hostWindow.s
                     enabledBtn: spBox.curVal < spBox.toVal
                     Accessible.name: spBox.label + " +"
                     onClicked: spBox.changedTo(Math.min(spBox.toVal, spBox.curVal + spBox.stepVal))

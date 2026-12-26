@@ -293,6 +293,15 @@ pub(crate) fn timed_output(
     args: &[&str],
     timeout: Duration,
 ) -> io::Result<Vec<u8>> {
+    limited_output(program, args, timeout, usize::MAX)
+}
+
+pub(super) fn limited_output(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
     let (mut reader, writer) = UnixStream::pair()?;
     let mut child = cmd_c(program)
         .args(args)
@@ -314,6 +323,7 @@ pub(crate) fn timed_output(
             reader.set_read_timeout(Some(remaining()?))?;
             match reader.read(&mut buf) {
                 Ok(0) => break,
+                Ok(n) if n > limit - output.len() => return Err(io::ErrorKind::InvalidData.into()),
                 Ok(n) => output.extend_from_slice(&buf[..n]),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {

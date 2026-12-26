@@ -8,10 +8,12 @@ Loader {
     property bool initialized: false
 
     function updatePanel() {
-        if (active)
-            setSource(panel, { "hostWindow": hostWindow })
-        else
+        if (active) {
+            if (source.toString() === "")
+                setSource(panel, { "hostWindow": hostWindow })
+        } else if (source.toString() !== "") {
             source = ""
+        }
     }
 
     Component.onCompleted: {

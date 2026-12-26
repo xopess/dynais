@@ -9,7 +9,7 @@ IslandWindow {
     LayerShell.Window.exclusionZone: -1
     LayerShell.Window.keyboardInteractivity: (Bridge.fullscreenActive || root.gamePointerGrabbed)
         ? LayerShell.Window.KeyboardInteractivityNone
-        : ((Bridge.searchFocusAllowed || root.mode === "sudo_prompt")
+        : ((root.explicitSearchFocus || root.mode === "sudo_prompt")
             ? LayerShell.Window.KeyboardInteractivityExclusive
             : ((root.mode === "control_center" || root.isSearching) ? LayerShell.Window.KeyboardInteractivityOnDemand : LayerShell.Window.KeyboardInteractivityNone))
     LayerShell.Window.scope: "dock"

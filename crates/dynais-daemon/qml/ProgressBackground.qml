@@ -7,7 +7,7 @@ Item {
     readonly property var task: Bridge.progressTask
     readonly property real percent: hostWindow.progressPercentage(task)
     readonly property bool terminal: ["completed", "failed", "cancelled", "ended"].indexOf(task.phase) >= 0
-    readonly property bool animate: hostWindow.effectsVisible && !Bridge.reduceMotion && !terminal && percent !== 0
+    readonly property bool animate: hostWindow.effectsVisible && !Bridge.reduceMotion && !terminal && task.phase !== "paused" && percent !== 0
     readonly property int effectIndex: hostWindow.mode === "control_center" ? -1
         : ["gradient", "wave", "shimmer", "neon", "particles"].indexOf(Bridge.progressEffect)
     readonly property int rimIndex: Math.max(0, ["none", "orbit", "neon", "spectrum"].indexOf(Bridge.progressEdgeEffect))

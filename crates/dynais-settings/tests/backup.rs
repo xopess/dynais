@@ -9,6 +9,7 @@ fn confirmed_v2_restores_layout_themes_and_an_explicit_empty_list() {
     let cfg = DynaisConfig {
         monitor_follow: "primary".into(),
         visualizer_bars: 25,
+        liquid_glass: true,
         ..Default::default()
     };
     let mut layout = CcLayout::default();

@@ -142,10 +142,11 @@ impl DynaisEngine {
             let position = !st.compositor_cursor_active();
             let sample = if st.gnome_cursor_active && pid.is_none() {
                 if let Some(since) = st.cursor_zone_since {
-                    if since.elapsed() < FS_PEEK_DWELL {
+                    let dwell = st.peek_dwell();
+                    if since.elapsed() < dwell {
                         arm_qt_timer(
                             TIMER_FS_CURSOR,
-                            FS_PEEK_DWELL.saturating_sub(since.elapsed()).as_millis() as i32 + 1,
+                            dwell.saturating_sub(since.elapsed()).as_millis() as i32 + 1,
                             true,
                         );
                         return;
@@ -470,6 +471,10 @@ impl DynaisState {
         self.kwin_cursor_active || self.gnome_cursor_active
     }
 
+    fn peek_dwell(&self) -> Duration {
+        Duration::from_millis(self.cfg.fullscreen_peek_ms as u64)
+    }
+
     fn needs_fullscreen_cursor(&self) -> bool {
         self.gamescope_pid.is_some() || self.is_effectively_fs_hidden()
     }
@@ -482,7 +487,9 @@ impl DynaisState {
                     stop_qt_timer(TIMER_FS_CURSOR);
                 } else if self.gnome_cursor_active {
                     // Shell sends crossings. Only the dwell deadline needs a wakeup.
-                    arm_qt_timer(TIMER_FS_CURSOR, FS_PEEK_DWELL.as_millis() as i32 + 1, true);
+                    let elapsed = self.cursor_zone_since.map(|start| start.elapsed()).unwrap_or_default();
+                    let remaining = self.peek_dwell().saturating_sub(elapsed);
+                    arm_qt_timer(TIMER_FS_CURSOR, remaining.as_millis() as i32 + 1, true);
                 } else {
                     arm_qt_timer(TIMER_FS_CURSOR, FS_CURSOR_POLL_MS, false);
                 }
@@ -545,7 +552,7 @@ impl DynaisState {
             && (captured
                 || self
                     .cursor_zone_since
-                    .is_some_and(|since| since.elapsed() >= FS_PEEK_DWELL));
+                    .is_some_and(|since| since.elapsed() >= self.peek_dwell()));
         let peek_changed = self.cursor_peek != peek;
         self.cursor_peek = peek;
         let collapse = !visible && peek_changed && self.mode != "control_center";

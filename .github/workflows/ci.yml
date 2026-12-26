@@ -21,7 +21,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed git rustup clang compiler-rt python dbus openssl \
             glib2 qt6-base qt6-declarative qt6-shadertools qt6-svg wayland \
-            libx11 libxcb libxfixes desktop-file-utils procps-ng
+            libx11 libxcb libxfixes libpipewire desktop-file-utils procps-ng
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
       - uses: actions/checkout@v4
@@ -36,7 +36,9 @@ jobs:
         run: |
           cargo build --locked --workspace --release
           bash scripts/check-qml.sh target/release/dynais
+          QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software "$(pkg-config --variable=bindir Qt6Core)/qmltestrunner" -input tests
           dbus-run-session -- python3 scripts/p3-install-smoke.py
+          dbus-run-session -- python3 scripts/p4-smoke.py target/release
       - name: Verify an ephemeral signed release offline
         run: |
           tmp=$(mktemp -d)
@@ -51,6 +53,7 @@ jobs:
         env:
           DYNAIS_NO_X11: "1"
           DYNAIS_NO_GIO: "1"
+          DYNAIS_NO_PIPEWIRE: "1"
           QT_QSB: /missing/qsb
           CARGO_TARGET_DIR: target/wayland
         run: |
@@ -59,8 +62,10 @@ jobs:
             echo '#error unexpected X11 dependency' > "target/exclude/$header"
           done
           CXXFLAGS="-I$PWD/target/exclude" cargo build --locked --workspace
-          staged=$(find target/wayland/debug/build -name progress.frag.qsb -print -quit)
-          cmp crates/dynais-daemon/qml/progress.frag.qsb "$staged"
+          for shader in progress weather liquid_glass; do
+            staged=$(find target/wayland/debug/build -name "$shader.frag.qsb" -print -quit)
+            cmp "crates/dynais-daemon/qml/$shader.frag.qsb" "$staged"
+          done
           readelf -d target/wayland/debug/{dynais,dynais-settings} > target/needed
           if grep -Ei 'NEEDED.*lib(X11|xcb|Xfixes)' target/needed; then exit 1; fi
           dbus-run-session -- python3 scripts/p0-smoke.py target/wayland/debug
@@ -78,5 +83,10 @@ jobs:
           clang++ -std=c++17 $CXXFLAGS -fPIC tests/bridge_safety.cpp \
             $(pkg-config --cflags --libs Qt6Core) -o target/bridge_safety
           target/bridge_safety
+          clang++ -std=c++17 $CXXFLAGS -fPIC tests/capture_graph.cpp \
+            $(pkg-config --cflags Qt6Core libpipewire-0.3) $(pkg-config --libs Qt6Core) -o target/capture_graph
+          target/capture_graph
+          CXX=clang++ scripts/test-media.sh
+          scripts/test-productivity.sh
           dbus-run-session -- python3 scripts/p0-smoke.py target/san/debug
           dbus-run-session -- python3 scripts/p1-smoke.py target/san/debug/dynais

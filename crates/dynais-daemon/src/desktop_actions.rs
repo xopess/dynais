@@ -79,6 +79,24 @@ pub fn hypr_socket(events: bool) -> Option<std::os::unix::net::UnixStream> {
         .find_map(|dir| connect(&dir.join("hypr").join(&id).join(file)))
 }
 
+pub fn power(action: &str) {
+    // Use the session's own authorization policy. Never elevate or retry a denied action.
+    let (program, args) = match action {
+        "lock" if which_bin("loginctl").is_some() => ("loginctl", vec!["lock-session"]),
+        "lock" => ("xdg-screensaver", vec!["lock"]),
+        "poweroff" | "reboot" | "suspend" if std::path::Path::new("/run/systemd/system").is_dir()
+            && which_bin("systemctl").is_some() => ("systemctl", vec![action]),
+        "poweroff" | "reboot" | "suspend" if which_bin("loginctl").is_some() =>
+            ("loginctl", vec![action]),
+        "poweroff" | "reboot" => (action, Vec::new()),
+        "suspend" => ("zzz", Vec::new()),
+        _ => return,
+    };
+    if let Some(binary) = which_bin(program) {
+        let _ = Command::new(binary).args(args).stdin(Stdio::null()).status();
+    }
+}
+
 pub fn logout(de: &str) {
     let choice = logout_command(
         de,

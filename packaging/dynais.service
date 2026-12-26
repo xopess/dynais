@@ -1,5 +1,8 @@
 [Unit]
 Description=DynaIS Dynamic Island / Floating Media HUD for Wayland
+# On Plasma, check the display environment only after the workspace is ready.
+# Ordering alone leaves other desktops independent of Plasma.
+After=graphical-session-pre.target plasma-workspace.target
 ConditionEnvironment=|WAYLAND_DISPLAY
 ConditionEnvironment=|DISPLAY
 StartLimitIntervalSec=60

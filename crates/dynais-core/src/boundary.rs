@@ -7,6 +7,33 @@ use std::{
         Mutex, MutexGuard,
     },
 };
+/// The Qt runner blocks until shutdown. Allow it to drop the transient
+/// JSON allocation as soon as it has copied the bytes. The String itself
+/// remains owned by the calling stack even if Qt fails before the copy.
+#[repr(C)]
+pub struct InitialJson<'a> {
+    data: *const c_char,
+    len: usize,
+    owner: *mut std::ffi::c_void,
+    borrow: std::marker::PhantomData<&'a mut String>,
+    release: unsafe extern "C" fn(*mut std::ffi::c_void),
+}
+impl<'a> InitialJson<'a> {
+    pub fn borrow(value: &'a mut String) -> Self {
+        unsafe extern "C" fn release(owner: *mut std::ffi::c_void) {
+            // The bridge invokes this synchronously, on the calling thread.
+            unsafe { *owner.cast::<String>() = String::new() };
+        }
+        Self {
+            data: value.as_ptr().cast(),
+            len: value.len(),
+            owner: std::ptr::from_mut(value).cast(),
+            borrow: std::marker::PhantomData,
+            release,
+        }
+    }
+}
+
 pub struct QtArgs {
     _storage: Vec<Vec<u8>>,
     pub argc: c_int,

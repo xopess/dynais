@@ -1,8 +1,10 @@
 use serde_json::Value;
 dynais_core::qt_commands! {
     Slot {
+        "widgetCommand" => WidgetCommand {op: String, first: String, second: String, digest: String},
         "loadInstalledApps" => LoadInstalledApps {},
         "publishInstalledApps" => PublishInstalledApps {},
+        "refreshLayout" => RefreshLayout {},
         "flushConfig" => FlushConfig {},
         "setIntKey" => SetIntKey {key: String, value: i32},
         "setBoolKey" => SetBoolKey {key: String, value: bool},
@@ -13,6 +15,7 @@ dynais_core::qt_commands! {
         "selectTheme" => SelectTheme {index: i32},
         "saveCustomTheme" => SaveCustomTheme {name: String, background: String, accent: String, text: String},
         "applyCustomColors" => ApplyCustomColors {background: String, accent: String, text: String},
+        "editSlash" => EditSlash {original: String, entry: Value},
         "addShortcut" => AddShortcut {name: String, icon: String, command: String},
         "updateShortcut" => UpdateShortcut {row: i32, name: String, icon: String, command: String},
         "deleteShortcut" => DeleteShortcut {row: i32},

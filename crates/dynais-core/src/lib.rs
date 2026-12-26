@@ -1,15 +1,23 @@
+pub mod activity;
 pub mod ipc;
 pub mod boundary;
 pub mod calendar;
 pub mod config;
+pub mod convert;
 pub mod desktop;
 pub mod fonts;
+pub mod hardware;
 pub mod i18n;
 pub mod math;
+pub mod palette;
 pub mod security;
+pub mod lyrics;
 pub mod updater;
+pub mod widgets;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Human-facing release label. IPC, backups and update checks use SemVer.
+pub const APP_DISPLAY_VERSION: &str = "DynaIS Horizon Beta 1";
 pub const DEFAULT_GITHUB_REPO: &str = "xopess/dynais";
 
 #[cfg(test)]
@@ -45,6 +53,7 @@ mod tests {
             done: false,
             remind_before_min: 15,
             reminded: false,
+            schedule: Default::default(),
         }];
         let days = calendar::build_cal_days(2026, 11, "2026-11-29", &evs);
         assert_eq!(days.len(), 42);

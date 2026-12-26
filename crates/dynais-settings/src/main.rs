@@ -1,3 +1,5 @@
+mod widgets;
+mod palette;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
@@ -11,15 +13,15 @@ use std::time::Duration;
 use dynais_core::config::{
     create_quick_backup, default_shortcuts, export_backup_to_file, get_latest_quick_backup_path,
     preview_backup, ImportPreview, load_config, load_custom_themes, load_shortcuts_raw,
-    normalize_media_effect, progress_effect, progress_edge_effect, progress_color_mode, progress_custom_color,
+    island_style, spectrum_shape, normalize_media_effect, progress_effect, progress_edge_effect, progress_color_mode, progress_custom_color,
     save_custom_themes, save_shortcuts_raw, socket_path, translations_to_json,
-    CustomTheme, DynaisConfig, Shortcut, BUILTIN_THEMES,
+    CustomTheme, DynaisConfig, Shortcut, BUILTIN_THEMES, CcLayout, load_cc_layout_for, update_cc_profile,
 };
 use dynais_core::desktop::{shared_desktop_apps, DesktopApp};
 use dynais_core::fonts::{ensure_clock_font_cached, CLOCK_FONTS};
 use dynais_core::i18n::{shared_translations, LANGUAGES};
 use dynais_core::updater::{check_github_update, install_github_update, ReleaseInfo};
-use dynais_core::{APP_VERSION, DEFAULT_GITHUB_REPO};
+use dynais_core::{APP_DISPLAY_VERSION, APP_VERSION, DEFAULT_GITHUB_REPO};
 
 const SETTINGS_ICON_PNG: &[u8] = include_bytes!("../assets/dynais-settings.png");
 
@@ -33,21 +35,44 @@ extern "C" {
         argv: *mut *mut c_char,
         version_utf8: *const c_char,
         rust_ctx: *mut c_void,
-        initial_json_ptr: *const c_char,
-        initial_json_len: usize,
+        initial: dynais_core::boundary::InitialJson<'_>,
         icon_png_ptr: *const u8,
         icon_png_len: usize,
         wake: c_int,
     ) -> c_int;
 }
 
-fn config_snapshot(cfg:&DynaisConfig)->Value{
+fn config_snapshot(cfg:&DynaisConfig, layout:&CcLayout)->Value{
     let mut v=serde_json::to_value(cfg).unwrap_or(json!({}));
+    let [bg,accent,text] = cfg.active_palette();
+    v["bg_color"]=json!(bg);
+    v["accent_color"]=json!(accent);
+    v["text_color"]=json!(text);
+    v["bg_opacity"]=json!(cfg.active_opacity());
+    v["cc_icon_navigation"]=json!(cfg.icon_navigation());
+    let hardware = dynais_core::hardware::hardware();
+    v["hardware"] = json!(hardware);
+    let active = layout.profile(&cfg.island_style);
+    v["reserved_commands"] = json!(dynais_core::palette::BUILTINS);
+    v["command_limit"] = json!(dynais_core::palette::LIMIT);
+    v["show_cc_tile_labels"]=json!(active.show_tile_labels);
+    v["show_shortcut_labels"]=json!(active.show_shortcut_labels);
+    v["style_layouts"]=json!(["classic","hyper","one","win11","win10"].map(|key|{
+        let p=layout.profile(key);
+        json!({
+            "tiles":p.controls_tiles.iter().filter(|id| hardware.supports(id) && !p.hidden_tiles.contains(id)).collect::<Vec<_>>(),
+            "sections":p.controls_sections.iter().filter(|id| hardware.supports(id) && !p.controls_hidden.contains(id)).collect::<Vec<_>>(),
+            "size":p.controls_tile_style, "labels":p.show_tile_labels, "nav":cfg.navigation_for(key), "opacity":cfg.opacity_for(key), "tabs":p.tab_order,
+        })
+    }));
+    v["style_palettes"]=json!(["classic","hyper","one","win11","win10"]
+        .map(|key| cfg.island_palette(key)));
     v["rtl"]=json!(dynais_core::i18n::is_rtl(&cfg.language));
     v
 }
 
 struct SettingsState {
+    layout: CcLayout,
     cfg: DynaisConfig,
     tr: Arc<BTreeMap<String, String>>,
     shortcuts: Vec<Shortcut>,
@@ -121,6 +146,7 @@ impl SettingsApp {
         Arc::new(Self {
             writer: writer::Writer::new(),
             state: Mutex::new(SettingsState {
+                layout: load_cc_layout_for(&cfg),
                 cfg,
                 tr,
                 shortcuts,
@@ -184,9 +210,7 @@ impl SettingsApp {
 
         let mut themes: Vec<Value> = Vec::new();
         let mut sel_theme_idx: i32 = -1;
-        let cur_bg = st.cfg.bg_color.to_lowercase();
-        let cur_acc = st.cfg.accent_color.to_lowercase();
-        let cur_txt = st.cfg.text_color.to_lowercase();
+        let [cur_bg, cur_acc, cur_txt] = st.cfg.active_palette().map(str::to_lowercase);
 
         for &(name, bg, acc, txt, op) in BUILTIN_THEMES {
             let idx = themes.len() as i32;
@@ -217,14 +241,28 @@ impl SettingsApp {
             }));
         }
 
+        let style = st.cfg.island_style.as_str();
+        if style != "classic" {
+            let name = match style {
+                "hyper" => "HyperOS 4",
+                "one" => "One UI",
+                "win11" => "Windows 11",
+                _ => "Windows 10",
+            };
+            let colors = st.cfg.original_palette(style);
+            if sel_theme_idx == -1 && colors == st.cfg.active_palette() {
+                sel_theme_idx = themes.len() as i32;
+            }
+            themes.push(json!({"label":name, "bg":colors[0], "accent":colors[1], "text":colors[2]}));
+        }
         let mut map = serde_json::Map::new();
-        map.insert("cfg".into(), config_snapshot(&st.cfg));
+        map.insert("cfg".into(), config_snapshot(&st.cfg, &st.layout));
         if include_static_lists { map.insert("tr".into(), translations_to_json(&st.tr)); }
         map.insert("shortcuts".into(), serde_json::to_value(&st.shortcuts).unwrap_or(json!([])));
         map.insert("clockFonts".into(), json!(clock_fonts));
         map.insert("themes".into(), json!(themes));
         map.insert("selectedThemeIdx".into(), json!(sel_theme_idx));
-        map.insert("appVersion".into(), json!(APP_VERSION));
+        map.insert("appVersion".into(), json!(APP_DISPLAY_VERSION));
         map.insert("backupStatus".into(), json!(st.backup_status));
         map.insert("updateStatus".into(), json!(st.update_status));
         map.insert("restartStatus".into(), json!(st.restart_status));
@@ -244,7 +282,10 @@ impl SettingsApp {
     }
 
     fn push_slider_config(&self) {
-        let patch = json!({"cfg":config_snapshot(&self.state.state_guard().cfg)}).to_string();
+        let patch = {
+            let st = self.state.state_guard();
+            json!({"cfg":config_snapshot(&st.cfg, &st.layout)}).to_string()
+        };
         unsafe {
             qt_settings_push_patch(patch.as_ptr().cast(), patch.len());
             qt_settings_defer_save();
@@ -262,6 +303,15 @@ impl SettingsApp {
         if boundary::failed() || self.state.state_guard().importing {return;}
         let Some(command) = Slot::decode(method,args) else {return};
         match command {
+            Slot::EditSlash { original, entry } => {
+                let mut st = self.state.state_guard();
+                if palette::edit(&mut st.cfg.slash_commands, &original, entry) {
+                    self.writer.save(&st.cfg, None);
+                    drop(st);
+                    self.push(false);
+                }
+            }
+            Slot::WidgetCommand {op,first,second,digest} => widgets::run(op,first,second,digest),
             Slot::LoadInstalledApps {} => {
                 let mut st = self.state.state_guard();
                 if st.loading_apps { return; }
@@ -301,6 +351,10 @@ impl SettingsApp {
                     let mut st = self.state.state_guard();
                     let (field, value) = match k.as_str() {
                         "visualizer_bars" => (&mut st.cfg.visualizer_bars, v.clamp(4,32)),
+                        "spectrum_height" => (&mut st.cfg.spectrum_height, v.clamp(25,100)),
+                        "spectrum_width" => (&mut st.cfg.spectrum_width, v.clamp(15,95)),
+                        "spectrum_gain" => (&mut st.cfg.spectrum_gain, v.clamp(30,200)),
+                        "fullscreen_peek_ms" => (&mut st.cfg.fullscreen_peek_ms, v.clamp(0,3000)),
                         "scale_pct" => (&mut st.cfg.scale_pct, v.clamp(60, 150)),
                         "idle_width" => (&mut st.cfg.idle_width, v.clamp(64, 180)),
                         "idle_height" => (&mut st.cfg.idle_height, v.clamp(18, 42)),
@@ -321,16 +375,40 @@ impl SettingsApp {
                 }
                 self.push_slider_config();
             }
+            Slot::RefreshLayout {} => {
+                let app = self.clone();
+                self.writer.after_saves(move || {
+                    let cfg = app.state.state_guard().cfg.clone();
+                    let layout = load_cc_layout_for(&cfg);
+                    let mut st = app.state.state_guard();
+                    if layout == st.layout { return; }
+                    st.layout = layout;
+                    drop(st);
+                    app.push(false);
+                });
+            }
+            Slot::SetBoolKey {key, value} if matches!(key.as_str(), "show_shortcut_labels" | "show_cc_tile_labels") => {
+                let mut st = self.state.state_guard();
+                let cfg = st.cfg.clone();
+                let apply = move |p:&mut dynais_core::config::CcProfile| {
+                    if key == "show_shortcut_labels" { p.show_shortcut_labels = value; }
+                    else { p.show_tile_labels = value; }
+                };
+                apply(st.layout.profile_mut(&cfg.island_style));
+                self.writer.after_saves(move || {
+                    if let Err(e) = update_cc_profile(&cfg, apply) { eprintln!("DynaIS layout save failed: {e}"); }
+                });
+                drop(st);
+                self.push(false);
+            }
             Slot::SetBoolKey {key, value} => {
                 let (k, v) = (key, value);
                 {
                     let mut st = self.state.state_guard();
                     match k.as_str() {
                         "clock_24h" => st.cfg.clock_24h = v,
-                        "show_shortcut_labels" => st.cfg.show_shortcut_labels = v,
-                        "show_cc_tile_labels" => st.cfg.show_cc_tile_labels = v,
                         "cc_close_on_outside_click" => st.cfg.cc_close_on_outside_click = v,
-                        "cc_icon_navigation" => st.cfg.cc_icon_navigation = v,
+                        "cc_icon_navigation" => st.cfg.set_icon_navigation(v),
                         "bt_hide_unnamed" => st.cfg.bt_hide_unnamed = v,
                         "power_lock" => st.cfg.power_lock = v,
                         "power_suspend" => st.cfg.power_suspend = v,
@@ -346,10 +424,24 @@ impl SettingsApp {
                         "show_osd" => st.cfg.show_osd = v,
                         "notif_click_activate" => st.cfg.notif_click_activate = v,
                         "island_sudo_prompt" => st.cfg.island_sudo_prompt = v,
+                        "timer_centiseconds" => st.cfg.timer_centiseconds = v,
+                        "timer_sound" => st.cfg.timer_sound = v,
+                        "synced_lyrics" => st.cfg.synced_lyrics = v,
+                        "clipboard_history" => {
+                            st.cfg.clipboard_history = v;
+                            if !v { st.cfg.clipboard_persist = false; }
+                        }
+                        "clipboard_persist" => st.cfg.clipboard_persist = v && st.cfg.clipboard_history,
                         "hover_expand" => st.cfg.hover_expand = v,
+                        "confirm_power_commands" => st.cfg.confirm_power_commands = v,
+                        "hover_type_search" => st.cfg.hover_type_search = v,
                         "expand_on_track_change" => st.cfg.expand_on_track_change = v,
                         "desktop_type_search" => st.cfg.desktop_type_search = v,
                         "suppress_de_search" => st.cfg.suppress_de_search = v,
+                        "auto_theme" => st.cfg.auto_theme = v,
+                        "liquid_glass" => st.cfg.liquid_glass = v,
+                        "game_mode" => st.cfg.game_mode = v,
+                        "exchange_rates" => st.cfg.exchange_rates = v,
                         "reduce_motion" => st.cfg.reduce_motion = v,
                         "auto_update" => st.cfg.auto_update = v,
                         _ => {}
@@ -360,34 +452,42 @@ impl SettingsApp {
             }
             Slot::SetStrKey {key, value} => {
                 let (k, v) = (key, value);
+                if k.starts_with("hotkey_") && (!dynais_core::config::safe_field(&v, 48)
+                    || v.contains(['"', '\\'])) { return; }
                 {
                     let mut st = self.state.state_guard();
                     match k.as_str() {
                         "monitor_follow" if matches!(v.as_str(),"primary"|"focused")=>st.cfg.monitor_follow=v,
-                        "idle_mode" => st.cfg.idle_mode = v,
+                        "idle_mode" if matches!(v.as_str(), "pill" | "hidden") => st.cfg.idle_mode = v,
                         "progress_edge_effect" => st.cfg.progress_edge_effect = progress_edge_effect(&v).to_owned(),
                         "progress_effect" => st.cfg.progress_effect = progress_effect(&v).to_owned(),
                         "progress_color_mode" => st.cfg.progress_color_mode = progress_color_mode(&v).to_owned(),
                         "progress_custom_color" => st.cfg.progress_custom_color = progress_custom_color(&v).to_owned(),
+                        "spectrum_shape" => st.cfg.spectrum_shape = spectrum_shape(&v).to_owned(),
+                        "island_style" => st.cfg.island_style = island_style(&v).to_owned(),
                         "media_effect" => {
                             if let Some(effect) = normalize_media_effect(&v) {
                                 st.cfg.media_effect = effect.to_string();
                             }
                         }
-                        "dnd_glow_effect" => st.cfg.dnd_glow_effect = v,
+                        "dnd_glow_effect" if matches!(v.as_str(), "breathe_inner" | "breathe_edge" | "orbit" | "wave_inner" | "shimmer_inner" | "shimmer_edge" | "none") => st.cfg.dnd_glow_effect = v,
                         "osd_style" => st.cfg.osd_style = if v == "fill" { "fill".into() } else { "classic".into() },
-                        "cc_btn_anim" => st.cfg.cc_btn_anim = v,
+                        "cc_btn_anim" if matches!(v.as_str(), "bounce" | "pulse" | "flip" | "glow" | "shake" | "press" | "none") => st.cfg.cc_btn_anim = v,
                         "hotkey_search" => st.cfg.hotkey_search = v,
                         "hotkey_controls" => st.cfg.hotkey_controls = v,
                         "hotkey_calendar" => st.cfg.hotkey_calendar = v,
                         "hotkey_tasks" => st.cfg.hotkey_tasks = v,
                         "hotkey_apps" => st.cfg.hotkey_apps = v,
                         "hotkey_notifications" => st.cfg.hotkey_notifications = v,
-                        "media_cc_click_mode" => st.cfg.media_cc_click_mode = v,
-                        "default_cc_tab" => st.cfg.default_cc_tab = v,
-                        "bg_color" => st.cfg.bg_color = v,
-                        "accent_color" => st.cfg.accent_color = v,
-                        "text_color" => st.cfg.text_color = v,
+                        "media_cc_click_mode" if matches!(v.as_str(), "single" | "double") => st.cfg.media_cc_click_mode = v,
+                        "default_cc_tab" if matches!(v.as_str(), "controls" | "calendar" | "tasks" | "apps" | "notifications") => st.cfg.default_cc_tab = v,
+                        "bg_color" | "accent_color" | "text_color" => {
+                            let mut colors = st.cfg.active_palette().map(str::to_owned);
+                            let index = match k.as_str() { "bg_color" => 0, "accent_color" => 1, _ => 2 };
+                            colors[index] = v;
+                            st.cfg.auto_theme = false;
+                            st.cfg.set_palette(colors);
+                        }
                         "update_check_interval_hours" => {
                             if let Ok(n) = v.parse::<i32>() {
                                 st.cfg.update_check_interval_hours = n.clamp(1, 720);
@@ -404,13 +504,14 @@ impl SettingsApp {
                 {
                     let mut st = self.state.state_guard();
                     let value = f64::from(pct) / 100.0;
-                    if st.cfg.bg_opacity == value { return; }
-                    st.cfg.bg_opacity = value;
+                    if st.cfg.active_opacity() == value { return; }
+                    st.cfg.set_active_opacity(value);
                 }
                 self.push_slider_config();
             }
             Slot::SelectClockFont {font_id} => {
                 let fid = font_id;
+                if !fid.is_empty() && fid != "original" && !dynais_core::fonts::is_known_clock_font(&fid) { return; }
                 {
                     let mut st = self.state.state_guard();
                     st.cfg.clock_font = fid.clone();
@@ -423,6 +524,7 @@ impl SettingsApp {
             }
             Slot::SelectLanguage {language} => {
                 let code = language;
+                if !LANGUAGES.iter().any(|&(id, _)| id == code) { return; }
                 {
                     let mut st = self.state.state_guard();
                     if st.cfg.language == code {
@@ -444,30 +546,35 @@ impl SettingsApp {
                     let builtin_len = BUILTIN_THEMES.len();
                     if idx < builtin_len {
                         let (_, bg, acc, txt, op) = BUILTIN_THEMES[idx];
-                        st.cfg.bg_color = bg.to_string();
-                        st.cfg.accent_color = acc.to_string();
-                        st.cfg.text_color = txt.to_string();
-                        st.cfg.bg_opacity = (op as f64) / 100.0;
-                        self.writer.save(&st.cfg, None);
+                        st.cfg.auto_theme = false;
+                        st.cfg.set_palette([bg, acc, txt].map(str::to_owned));
+                        st.cfg.set_active_opacity(f64::from(op) / 100.0);
                     } else if idx - builtin_len < st.custom_themes.len() {
                         let ct = st.custom_themes[idx - builtin_len].clone();
-                        st.cfg.bg_color = ct.bg;
-                        st.cfg.accent_color = ct.accent;
-                        st.cfg.text_color = ct.text;
-                        st.cfg.bg_opacity = (ct.opacity.clamp(30, 100) as f64) / 100.0;
-                        self.writer.save(&st.cfg, None);
+                        st.cfg.auto_theme = false;
+                        st.cfg.set_palette([ct.bg, ct.accent, ct.text]);
+                        st.cfg.set_active_opacity(f64::from(ct.opacity.clamp(30, 100)) / 100.0);
+                    } else if idx == builtin_len + st.custom_themes.len() && st.cfg.island_style != "classic" {
+                        st.cfg.auto_theme = false;
+                        st.cfg.reset_palette();
+                    } else {
+                        return;
                     }
+                    self.writer.save(&st.cfg, None);
                 }
                 self.push(false);
             }
             Slot::SaveCustomTheme {name, background, accent, text} => {
-                let (name, bg, acc, txt) = (name, background, accent, text);
+                let (name, bg, acc, txt) = (name.trim().to_owned(), background, accent, text);
+                if name.is_empty() || !dynais_core::config::safe_field(&name, 64)
+                    || [&bg, &acc, &txt].iter().any(|v| v.len() != 7 || !dynais_core::security::is_valid_hex_color(v)) {
+                    return;
+                }
                 {
                     let mut st = self.state.state_guard();
-                    st.cfg.bg_color = bg.clone();
-                    st.cfg.accent_color = acc.clone();
-                    st.cfg.text_color = txt.clone();
-                    let op = (st.cfg.bg_opacity * 100.0).round() as i32;
+                    st.cfg.auto_theme = false;
+                    st.cfg.set_palette([bg.clone(), acc.clone(), txt.clone()]);
+                    let op = (st.cfg.active_opacity() * 100.0).round() as i32;
                     st.custom_themes.retain(|c| c.name != name);
                     st.custom_themes.push(CustomTheme {
                         name,
@@ -488,17 +595,18 @@ impl SettingsApp {
                 let (bg, acc, txt) = (background, accent, text);
                 {
                     let mut st = self.state.state_guard();
-                    st.cfg.bg_color = bg;
-                    st.cfg.accent_color = acc;
-                    st.cfg.text_color = txt;
+                    st.cfg.auto_theme = false;
+                    st.cfg.set_palette([bg, acc, txt]);
                     self.writer.save(&st.cfg, None);
                 }
                 self.push(false);
             }
             Slot::AddShortcut {name, icon, command} => {
+                if !dynais_core::config::valid_shortcut(&name, &icon, &command) { return; }
                 let (nm, ic, cm) = (name, icon, command);
                 if !cm.trim().is_empty() {
                     let mut st = self.state.state_guard();
+                    if st.shortcuts.len() >= 24 { return; }
                     st.shortcuts.push(Shortcut {
                         hidden: false,
                         name: if nm.trim().is_empty() { "Uygulama".into() } else { nm.trim().into() },
@@ -513,6 +621,7 @@ impl SettingsApp {
                 self.push(false);
             }
             Slot::UpdateShortcut {row, name, icon, command} => {
+                if !dynais_core::config::valid_shortcut(&name, &icon, &command) { return; }
                 let nm = name.trim().to_string();
                 let ic = icon.trim().to_string();
                 let cm = command.trim().to_string();
@@ -604,6 +713,9 @@ impl SettingsApp {
                 if revision!=seq || !accepted{return;}
                 if st.cfg!=base || st.shortcuts!=old {st.backup_status="Ayarlar değişti. Yedeği yeniden açın.".into();drop(st);self.push(false);return;}
                 let checked=Some(&selection);
+                if let Some(commands) = palette::confirmed(preview.pending_commands.take(), &selection) {
+                    preview.cfg.slash_commands = commands;
+                }
                 preview.shortcuts=confirmed_shortcuts(preview.shortcuts,checked,clear);
                 st.importing=true;drop(st);
                 let app=self.clone();
@@ -613,6 +725,7 @@ impl SettingsApp {
                     st.importing=false;
                     match result{
                         Ok(())=>{st.tr=shared_translations(&preview.cfg.language);st.cfg=preview.cfg;
+                            if let Some(v)=preview.cc_layout{st.layout=v;}
                             if let Some(v)=preview.shortcuts{st.shortcuts=v;}
                             if let Some(themes)=preview.custom_themes {st.custom_themes=themes;}
                             st.installed_apps=Arc::from([]);
@@ -651,7 +764,7 @@ impl SettingsApp {
                 let use_island = self.state.state_guard().cfg.island_sudo_prompt;
                 let app=self.clone();
                 thread::spawn(move||{
-                    if use_island && ipc::request(&socket_path(), "OPEN_SUDO_UPDATE").is_ok() {
+                    if use_island && matches!(ipc::request(&socket_path(), "OPEN_SUDO_UPDATE").as_deref(), Ok("OK")) {
                         return;
                     }
                     let Some(daemon)=env::current_exe().ok().map(|x|x.with_file_name("dynais")) else{return};
@@ -708,7 +821,7 @@ impl SettingsApp {
                                     }
                                 } else {
                                     let up = st.tr.get("upd_status_uptodate").cloned().unwrap_or_else(|| "Güncel".into());
-                                    st.update_status = format!("{} — v{}", up, APP_VERSION);
+                                    st.update_status = format!("{} — {}", up, APP_DISPLAY_VERSION);
                                     st.update_available = false;
                                 }
                                 st.latest_release = Some(info);
@@ -803,7 +916,7 @@ impl SettingsApp {
                     if seq!=st.import_seq{return;}
                     match result{
                         Ok(preview)=>{
-                            let msg=json!({"restorePreview":{"id":seq,"shortcuts":preview.shortcuts,"themes":preview.custom_themes.is_some(),"layout":preview.cc_layout.is_some()}});
+                            let msg=json!({"restorePreview":{"id":seq,"shortcuts":preview.shortcuts,"commands":preview.pending_commands,"themes":preview.custom_themes.is_some(),"layout":preview.cc_layout.is_some()}});
                             st.pending=Some((seq,base,old,preview));
                             drop(st);
                             let data = msg.to_string();
@@ -852,7 +965,7 @@ fn main() {
         .map(|v| v.to_string_lossy().into_owned())
         .collect();
     if args.iter().any(|a| a == "--version" || a == "-v") {
-        println!("dynais-settings v{} (Rust Material 3 GUI)", APP_VERSION);
+        println!("dynais-settings {} (Rust Material 3 GUI)", APP_DISPLAY_VERSION);
         return;
     }
 
@@ -887,13 +1000,14 @@ fn main() {
         unsafe{qt_settings_raise_window(token.as_ptr().cast(),token.len());}
         Some("OK".into())
     },||{}));
+    dynais_core::hardware::hardware();
     let settings_app = SettingsApp::new();
-    let init_json = settings_app.build_snapshot(true);
+    let mut init_json = settings_app.build_snapshot(true);
 
     let Ok(mut qt_args) = boundary::QtArgs::new() else {
         return;
     };
-    let ver_c = CString::new(APP_VERSION).unwrap();
+    let ver_c = CString::new(APP_DISPLAY_VERSION).unwrap();
 
     let mut boxed = Box::new(settings_app);
     let ctx_ptr = std::ptr::from_mut(&mut *boxed).cast::<c_void>();
@@ -903,8 +1017,7 @@ fn main() {
             qt_args.argv.as_mut_ptr(),
             ver_c.as_ptr(),
             ctx_ptr,
-            init_json.as_ptr() as *const c_char,
-            init_json.len(),
+            boundary::InitialJson::borrow(&mut init_json),
             SETTINGS_ICON_PNG.as_ptr(),
             SETTINGS_ICON_PNG.len(),
             wake,
@@ -938,7 +1051,7 @@ mod tests {
 fn language_and_visualizer_propagate_through_settings_snapshots(){
     for &(lang,_) in LANGUAGES{
         let cfg=DynaisConfig{language:lang.into(),monitor_follow:"primary".into(),visualizer_bars:31,..Default::default()};
-        let view=config_snapshot(&cfg);
+        let view=config_snapshot(&cfg, &CcLayout::default());
         assert_eq!(view["rtl"],matches!(lang,"ar"|"he"|"ur"|"fa"));
         assert_eq!(view["monitor_follow"],"primary");
         assert_eq!(view["visualizer_bars"],31);

@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -20,7 +19,12 @@ pub struct CalendarEvent {
     pub remind_before_min: i32,
     #[serde(default)]
     pub reminded: bool,
+    #[serde(default, skip_serializing_if = "Schedule::is_empty")]
+    pub schedule: Schedule,
 }
+
+mod schedule;
+pub use schedule::{Frequency, Schedule, local_date, following_day};
 
 mod names;
 
@@ -54,7 +58,8 @@ pub fn event_timestamp_local(date: &str, time: &str) -> Option<i64> {
         tm.tm_sec = 0;
         tm.tm_isdst = -1;
         let ts = libc::mktime(&mut tm);
-        if ts == -1 {
+        if ts == -1 || tm.tm_year != y-1900 || tm.tm_mon != m as i32-1
+            || tm.tm_mday != d as i32 || tm.tm_hour != hh || tm.tm_min != mm {
             None
         } else {
             Some(ts as i64)
@@ -63,14 +68,8 @@ pub fn event_timestamp_local(date: &str, time: &str) -> Option<i64> {
 }
 
 pub fn is_reminder_due(ev: &CalendarEvent, now_epoch: i64) -> bool {
-    if ev.done || ev.reminded || ev.remind_before_min < 0 || ev.time.trim().is_empty() {
-        return false;
-    }
-    let Some(ev_ts) = event_timestamp_local(&ev.date, &ev.time) else {
-        return false;
-    };
-    let remind_ts = ev_ts - (ev.remind_before_min as i64) * 60;
-    now_epoch >= remind_ts && now_epoch <= ev_ts + 300
+    ev.next_reminder(now_epoch).is_some_and(|(_, at)| at <= now_epoch)
+
 }
 
 /// Returns `(year, month 1..=12, day 1..=31, hour 0..=23, min 0..=59, sec 0..=60, weekday_mon0 0..=6)`
@@ -182,11 +181,7 @@ pub fn build_cal_days(
     events: &[CalendarEvent],
 ) -> Vec<serde_json::Value> {
     let today = today_ymd_string();
-    let mut counts: HashMap<&str, i32> = HashMap::new();
-    for ev in events {
-        *counts.entry(ev.date.as_str()).or_insert(0) += 1;
-    }
-
+    let starts: Vec<_> = events.iter().filter_map(|ev| Some((ev, parse_date(&ev.date)?))).collect();
     let first_wd = weekday_mon0(year, month, 1) as i32;
     let (prev_y, prev_m) = if month == 1 {
         (year - 1, 12)
@@ -212,7 +207,7 @@ pub fn build_cal_days(
             (next_y, next_m, (offset - cur_days + 1) as u32, false)
         };
         let ds = format!("{:04}-{:02}-{:02}", cy, cm, cd);
-        let ev_cnt = counts.get(ds.as_str()).copied().unwrap_or(0);
+        let ev_cnt = starts.iter().filter(|(ev, start)| ev.matches_day(*start, (cy,cm,cd), &ds)).count();
         cells.push(serde_json::json!({
             "dateStr": ds,
             "dayNum": cd,
@@ -292,6 +287,7 @@ mod tests {
             done: false,
             remind_before_min: 15,
             reminded: false,
+            schedule: Default::default(),
         };
         let ev_ts = event_timestamp_local(&ev.date, &ev.time).unwrap();
         assert!(!is_reminder_due(&ev, ev_ts - 16 * 60));

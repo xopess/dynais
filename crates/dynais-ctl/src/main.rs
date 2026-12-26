@@ -1,3 +1,5 @@
+mod watch;
+mod widgets;
 use std::env;
 use std::path::Path;
 use std::process;
@@ -6,16 +8,20 @@ use dynais_core::config::{
     create_quick_backup, export_backup_to_file, load_config, load_shortcuts_raw, socket_path,
 };
 use dynais_core::updater::check_github_update;
-use dynais_core::APP_VERSION;
+use dynais_core::{APP_DISPLAY_VERSION, APP_VERSION};
 
 fn send_cmd(line: &str) -> Result<String, String> {
     dynais_core::ipc::request(&socket_path(), line).map_err(|e| format!("DynaIS IPC: {e}"))
 }
 
-const USAGE:&str="dynais-ctl ping | toggle | restart | search [text] | open controls|calendar|tasks|apps|notifications
+const USAGE:&str="dynais-ctl ping | toggle | restart | search [text] | open controls|calendar|tasks|apps|notifications|widgets
 dynais-ctl notify <title> <message> | show volume|brightness|battery <value> [charging|discharging]
 dynais-ctl progress-preview | dnd-glow [#RRGGBB [#RRGGBB]]
-dynais-ctl backup [file] | check-update [owner/repo] | install-update | version";
+dynais-ctl backup [file] | check-update [owner/repo] | install-update | version
+dynais-ctl watch -- <program> [args...]
+dynais-ctl activity create --title TEXT [--subtitle TEXT] [--badge TEXT] [--progress PCT|none] [--ttl SECONDS] [--icon NAME] [--color #RRGGBB]
+dynais-ctl activity update|finish ID [options] | remove ID | list
+dynais-ctl widget help";
 
 fn control_message(cmd: &str, args: &[String]) -> Option<String> {
     match cmd {
@@ -54,7 +60,7 @@ fn install_update() -> Result<String, String> {
     }
     let release = check_github_update(&cfg.github_repo, APP_VERSION)?;
     if !release.has_update {
-        return Ok(format!("DynaIS v{APP_VERSION} is current"));
+        return Ok(format!("{APP_DISPLAY_VERSION} is current"));
     }
     dynais_core::updater::installation_policy(&release)?;
     dynais_core::updater::install_github_update(&release, &cfg, &load_shortcuts_raw(), false)?;
@@ -62,6 +68,16 @@ fn install_update() -> Result<String, String> {
 }
 
 fn main() {
+    let mut raw = env::args_os().skip(1);
+    if raw.next().is_some_and(|s| s.eq_ignore_ascii_case("watch")) {
+        let mut argv = raw.peekable();
+        if argv.peek().is_some_and(|v| v == "--") { argv.next(); }
+        if let Some(program) = argv.next() {
+            watch::run(program, argv);
+        }
+        eprintln!("{USAGE}");
+        process::exit(2);
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|v| !dynais_core::ipc::field_ok(v)) {
         eprintln!("Geçersiz IPC alanı");
@@ -75,6 +91,28 @@ fn main() {
     let cmd = args[0].to_ascii_lowercase();
     match cmd.as_str() {
         "--help" | "-h" | "help" => println!("{USAGE}"),
+        "activity" | "widget" => {
+            let fields: Vec<_> = args[1..].iter().map(String::as_str).collect();
+            if cmd == "widget" {
+                if let Err(error) = widgets::run(&fields) {
+                    eprintln!("{error}");
+                    process::exit(1);
+                }
+                return;
+            }
+            let Some(line) = dynais_core::activity::command(&fields) else {
+                eprintln!("Unknown activity or missing permission. {USAGE}");
+                process::exit(2);
+            };
+            match send_cmd(&line) {
+                Ok(reply) if fields == ["list"] || dynais_core::activity::valid_id(&reply) => println!("{reply}"),
+                Ok(reply) if reply == "OK" => {}
+                _ => {
+                    eprintln!("Activity request failed. Check the daemon, activity ID and capacity.");
+                    process::exit(1);
+                }
+            }
+        }
         "install-update" if args.len() == 1 => match install_update() {
             Ok(message) => println!("{message}"),
             Err(error) => {
@@ -100,7 +138,7 @@ fn main() {
             }
         }
         "version" | "--version" | "-v" => {
-            println!("dynais-ctl v{}", APP_VERSION);
+            println!("dynais-ctl {}", APP_DISPLAY_VERSION);
         }
         "ping" => match send_cmd("PING") {
             Ok(resp) => println!("{}", resp),
@@ -191,10 +229,10 @@ fn main() {
                     if info.has_update {
                         println!(
                             "Yeni sürüm mevcut: {} (kurulu: v{})",
-                            info.tag_name, APP_VERSION
+                            info.tag_name, APP_DISPLAY_VERSION
                         );
                     } else {
-                        println!("Güncel: v{}", APP_VERSION);
+                        println!("Güncel: {}", APP_DISPLAY_VERSION);
                     }
                 }
                 Err(e) => {

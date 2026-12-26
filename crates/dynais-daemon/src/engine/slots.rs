@@ -7,6 +7,10 @@ impl DynaisEngine {
         };
         let gnome = matches!(command, Slot::SetGnomeFullscreenInfo { .. });
         match command {
+            Slot::ToolAction{op,value}=>self.tool_action(&op,&value),
+            Slot::CaptureAction { action, token } => self.capture_action(&action, &token),
+            Slot::TimerAudio { file } => self.timer_audio(file),
+            Slot::TimerAction { action, value } => self.timer_action(&action, value),
             Slot::ReleaseCenterCaches {} => {
                 {
                     let mut st = self.state.state_guard();
@@ -102,11 +106,21 @@ impl DynaisEngine {
             }
             Slot::CycleTask { delta } => self.cycle_task(delta),
             Slot::SelectTask { key } => self.select_task(&key),
+            Slot::ProgressAction { key, ticket, action } => {
+                let st = self.state.state_guard();
+                if st.mode == "media_expanded" && st.primary_task_key == key
+                    && st.front_progress().is_some_and(|t| t.ticket == Some(ticket)) {
+                    crate::progress::control(key, ticket, action);
+                }
+            }
+            Slot::CopyShelfFile { source, target, source_id, target_id } => {
+                crate::progress::copy_from_shelf(source, target, source_id, target_id);
+            }
             Slot::SetHovered { hovered } => self.set_hovered(hovered),
             Slot::OpenMediaExpanded {} => {
                 let changed = {
                     let mut st = self.state.state_guard();
-                    if st.has_media || !st.progress_tasks.is_empty() {
+                    if st.has_media || st.has_activity() {
                         stop_qt_timer(TIMER_COLLAPSE);
                         st.collapse_timer_running = false;
                         st.mode = "media_expanded".to_string();
@@ -175,6 +189,7 @@ impl DynaisEngine {
             Slot::ActivateCurrentNotification {} => self.activate_current_notif(),
             Slot::SubmitSudoPassword { password } => self.submit_sudo_password(password),
             Slot::CancelSudoPrompt {} => self.cancel_sudo_prompt(),
+            Slot::ReplyHistory{history_id,text}=>self.reply_history(i64::from(history_id),text),
             Slot::InvokeHistoryNotificationAction { history_id, key } => {
                 self.invoke_history_notif_action(history_id as i64, &key)
             }
@@ -185,6 +200,7 @@ impl DynaisEngine {
                 let nid = notification_id as i64;
                 {
                     let mut st = self.state.state_guard();
+                    st.replies.retain(|r|r.history!=Some(nid));
                     st.notif_history
                         .retain(|n| n.get("id").and_then(|x| x.as_i64()) != Some(nid));
                     persist(&st.notif_history, |snapshot| save_notif_history(snapshot));
@@ -194,6 +210,7 @@ impl DynaisEngine {
             Slot::ClearNotifications {} => {
                 {
                     let mut st = self.state.state_guard();
+                    st.replies.clear();
                     st.notif_history.clear();
                     persist(&st.notif_history, |snapshot| save_notif_history(snapshot));
                 }
@@ -225,60 +242,30 @@ impl DynaisEngine {
                     st.cal_year = y;
                     st.cal_month = m;
                     st.cal_selected_date = format!("{y:04}-{m:02}-{day:02}");
+                    st.cal_query.clear();
                     drop(st);
                     self.emit_groups(SIG_CALENDAR, 0);
                 }
             }
-            Slot::CalAddEvent {
-                time,
-                title,
-                remind_min,
-            } => {
-                let time_s = time;
-                let title = title.trim().to_string();
-                if !title.is_empty() {
-                    let clean_time = format_cal_time_input(&time_s);
-                    let clean_remind = if clean_time.is_empty() {
-                        -1
-                    } else {
-                        remind_min.clamp(-1, 1440)
-                    };
-                    {
-                        let mut st = self.state.state_guard();
-                        st.cal_seq += 1;
-                        let ev = CalendarEvent {
-                            id: st.cal_seq,
-                            date: st.cal_selected_date.clone(),
-                            time: clean_time,
-                            title,
-                            done: false,
-                            remind_before_min: clean_remind,
-                            reminded: false,
-                        };
-                        st.cal_events.push(ev);
-                        persist(&st.cal_events, |snapshot| save_cal_events(snapshot));
-                    }
-                    self.emit_groups(SIG_CALENDAR, 0);
-                }
+            Slot::CalAddEvent {time,title,remind_min} => self.add_calendar_event(time,title,remind_min,"once"),
+            Slot::CalPlan {time,title,remind_min,repeat} => self.add_calendar_event(time,title,remind_min,&repeat),
+            Slot::CalTransfer {path,write} => self.calendar_file(path,write),
+            Slot::CalFinish {accept} => self.finish_import(accept),
+            Slot::CalSearch { query } => {
+                self.state.state_guard().cal_query=query.chars().take(128).collect();
+                self.emit_groups(SIG_CALENDAR,0);
             }
-            Slot::CalToggleEventDone { event_id } => {
-                let eid = event_id as i64;
-                {
-                    let mut st = self.state.state_guard();
-                    if let Some(ev) = st.cal_events.iter_mut().find(|e| e.id == eid) {
-                        ev.done = !ev.done;
-                        persist(&st.cal_events, |snapshot| save_cal_events(snapshot));
-                    }
+            Slot::CalToggleEventDone { event_id } | Slot::CalExclude {event_id} | Slot::CalRemoveEvent {event_id} => {
+                let mut st = self.state.state_guard();
+                let date=st.cal_selected_date.clone();
+                let Some(idx)=st.cal_events.iter().position(|e| e.id == i64::from(event_id) && e.occurs(&date)) else {return};
+                match command {
+                    Slot::CalToggleEventDone {..} => st.cal_events[idx].toggle(&date),
+                    Slot::CalExclude {..} => st.cal_events[idx].exclude(&date),
+                    _ => {st.cal_events.remove(idx);}
                 }
-                self.emit_groups(SIG_CALENDAR, 0);
-            }
-            Slot::CalRemoveEvent { event_id } => {
-                let eid = event_id as i64;
-                {
-                    let mut st = self.state.state_guard();
-                    st.cal_events.retain(|e| e.id != eid);
-                    persist(&st.cal_events, |snapshot| save_cal_events(snapshot));
-                }
+                st.save_calendar();
+                drop(st);
                 self.emit_groups(SIG_CALENDAR, 0);
             }
             Slot::SetCalInputActive { active } => {
@@ -296,10 +283,7 @@ impl DynaisEngine {
                 let mut st = self.state.state_guard();
                 if st.cc_edit_snapshot.is_none() {
                     st.cc_edit_snapshot = Some(EditSnapshot {
-                        layout: st.cc_layout.clone(),
-                        shortcuts: st.shortcuts_raw.clone(),
-                        show_labels: st.cfg.show_shortcut_labels,
-                        show_tile_labels: st.cfg.show_cc_tile_labels,
+                        layout: st.active_layout().clone(),
                     });
                 }
                 st.cc_edit_active = true;
@@ -307,15 +291,12 @@ impl DynaisEngine {
             Slot::SaveCcEdit {} => {
                 {
                     let mut st = self.state.state_guard();
-                    let (layout, shortcuts, cfg) = (
-                        st.cc_layout.clone(),
-                        st.shortcuts_raw.clone(),
-                        st.cfg.clone(),
-                    );
+                    let profile = st.active_layout().clone();
+                    let cfg = st.cfg.clone();
                     WRITES.run(move || {
-                        save_cc_layout(&layout);
-                        let _ = save_shortcuts_raw(&shortcuts);
-                        let _ = save_config(&cfg);
+                        if let Err(e) = update_cc_profile(&cfg, |out| *out = profile) {
+                            eprintln!("DynaIS layout save failed: {e}");
+                        }
                     });
                     st.cc_edit_snapshot = None;
                     st.cc_edit_active = false;
@@ -327,11 +308,7 @@ impl DynaisEngine {
                     let mut st = self.state.state_guard();
                     st.cc_edit_active = false;
                     if let Some(snap) = st.cc_edit_snapshot.take() {
-                        st.cc_layout = snap.layout;
-                        st.shortcuts_raw = snap.shortcuts;
-                        st.cfg.show_shortcut_labels = snap.show_labels;
-                        st.cfg.show_cc_tile_labels = snap.show_tile_labels;
-                        st.rebuild_shortcuts_val();
+                        *st.active_layout_mut() = snap.layout;
                         true
                     } else {
                         false
@@ -346,9 +323,9 @@ impl DynaisEngine {
                 let changed = {
                     let mut st = self.state.state_guard();
                     let new_idx = idx + delta;
-                    let len = st.cc_layout.tab_order.len() as i32;
+                    let len = st.active_layout().tab_order.len() as i32;
                     if idx >= 0 && idx < len && new_idx >= 0 && new_idx < len {
-                        st.cc_layout.tab_order.swap(idx as usize, new_idx as usize);
+                        st.active_layout_mut().tab_order.swap(idx as usize, new_idx as usize);
                         true
                     } else {
                         false
@@ -362,32 +339,31 @@ impl DynaisEngine {
                 if matches!(style.as_str(), "compact" | "normal" | "large") {
                     {
                         let mut st = self.state.state_guard();
-                        if page == "controls" {
-                            st.cc_layout.controls_tile_style = style;
-                        } else {
-                            st.cc_layout.apps_tile_style = style;
-                        }
+                        let island = st.cfg.island_style.clone();
+                        st.cc_layout.set_tile_size(&island, &page, style);
                     }
                     self.emit_groups(SIG_CC_LAYOUT | SIG_STATE, 0);
                 }
             }
             Slot::SetCcShortcutSize { size } => {
                 if matches!(size.as_str(), "compact" | "normal" | "large") {
-                    self.state.state_guard().cc_layout.shortcut_size = size;
+                    self.state.state_guard().active_layout_mut().shortcut_size = size;
                     self.emit_groups(SIG_CC_LAYOUT | SIG_STATE, 0);
                 }
             }
             Slot::ToggleShortcutLabels {} => {
                 {
                     let mut st = self.state.state_guard();
-                    st.cfg.show_shortcut_labels = !st.cfg.show_shortcut_labels;
+                    let layout = st.active_layout_mut();
+                    layout.show_shortcut_labels = !layout.show_shortcut_labels;
                 }
                 self.emit_groups(SIG_CONFIG | SIG_STATE, 0);
             }
             Slot::ToggleCcTileLabels {} => {
                 {
                     let mut st = self.state.state_guard();
-                    st.cfg.show_cc_tile_labels = !st.cfg.show_cc_tile_labels;
+                    let layout = st.active_layout_mut();
+                    layout.show_tile_labels = !layout.show_tile_labels;
                 }
                 self.emit_groups(SIG_CONFIG | SIG_STATE, 0);
             }
@@ -397,7 +373,7 @@ impl DynaisEngine {
             Slot::ToggleCcTileVisibility { id } => {
                 {
                     let mut st = self.state.state_guard();
-                    let layout = &mut st.cc_layout;
+                    let layout = st.active_layout_mut();
                     if !layout.controls_tiles.contains(&id) && !layout.apps_tiles.contains(&id) {
                         return;
                     }
@@ -413,19 +389,13 @@ impl DynaisEngine {
                 let (page, idx, delta) = (page, index, delta);
                 let changed = {
                     let mut st = self.state.state_guard();
+                    let hardware = st.controls_hardware();
                     let arr = if page == "controls" {
-                        &mut st.cc_layout.controls_tiles
+                        &mut st.active_layout_mut().controls_tiles
                     } else {
-                        &mut st.cc_layout.apps_tiles
+                        &mut st.active_layout_mut().apps_tiles
                     };
-                    let new_idx = idx + delta;
-                    let len = arr.len() as i32;
-                    if idx >= 0 && idx < len && new_idx >= 0 && new_idx < len {
-                        arr.swap(idx as usize, new_idx as usize);
-                        true
-                    } else {
-                        false
-                    }
+                    move_control(arr, idx, delta, hardware)
                 };
                 if changed {
                     self.emit_groups(SIG_CC_LAYOUT, 0);
@@ -435,19 +405,13 @@ impl DynaisEngine {
                 let (page, idx, delta) = (page, index, delta);
                 let changed = {
                     let mut st = self.state.state_guard();
+                    let hardware = st.controls_hardware();
                     let arr = if page == "controls" {
-                        &mut st.cc_layout.controls_sections
+                        &mut st.active_layout_mut().controls_sections
                     } else {
-                        &mut st.cc_layout.apps_sections
+                        &mut st.active_layout_mut().apps_sections
                     };
-                    let new_idx = idx + delta;
-                    let len = arr.len() as i32;
-                    if idx >= 0 && idx < len && new_idx >= 0 && new_idx < len {
-                        arr.swap(idx as usize, new_idx as usize);
-                        true
-                    } else {
-                        false
-                    }
+                    move_control(arr, idx, delta, hardware)
                 };
                 if changed {
                     self.emit_groups(SIG_CC_LAYOUT, 0);
@@ -458,9 +422,9 @@ impl DynaisEngine {
                 {
                     let mut st = self.state.state_guard();
                     let arr = if page == "controls" {
-                        &mut st.cc_layout.controls_hidden
+                        &mut st.active_layout_mut().controls_hidden
                     } else {
-                        &mut st.cc_layout.apps_hidden
+                        &mut st.active_layout_mut().apps_hidden
                     };
                     if let Some(pos) = arr.iter().position(|x| x == &sec_id) {
                         arr.remove(pos);
@@ -473,37 +437,47 @@ impl DynaisEngine {
             Slot::ToggleShortcutVisibility { index } => {
                 {
                     let mut st = self.state.state_guard();
-                    let Some(shortcut) = st.shortcuts_raw.get_mut(index as usize) else {
-                        return;
-                    };
-                    shortcut.hidden = !shortcut.hidden;
-                    st.rebuild_shortcuts_val();
+                    let indices = st.active_layout().shortcut_indices(st.shortcuts_raw.len());
+                    let Some(&id) = indices.get(index as usize) else { return; };
+                    let list = &mut st.active_layout_mut().shortcut_toggles;
+                    if let Some(i) = list.iter().position(|&n| n == id) {
+                        list.remove(i);
+                    } else {
+                        list.push(id);
+                    }
                 }
                 self.emit_groups(SIG_SHORTCUTS, 0);
             }
             Slot::MoveAppShortcut { index, delta } => {
-                let (idx, delta) = (index, delta);
-                let changed = {
+                {
                     let mut st = self.state.state_guard();
-                    let new_idx = idx + delta;
-                    let len = st.shortcuts_raw.len() as i32;
-                    if idx >= 0 && idx < len && new_idx >= 0 && new_idx < len {
-                        st.shortcuts_raw.swap(idx as usize, new_idx as usize);
-                        st.rebuild_shortcuts_val();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if changed {
-                    self.emit_groups(SIG_SHORTCUTS, 0);
+                    let mut order = st.active_layout().shortcut_indices(st.shortcuts_raw.len());
+                    let dest = index.saturating_add(delta) as usize;
+                    if index as usize >= order.len() || dest >= order.len() { return; }
+                    order.swap(index as usize, dest);
+                    st.active_layout_mut().shortcut_order = order;
                 }
+                self.emit_groups(SIG_SHORTCUTS, 0);
             }
             Slot::ResetCcLayout {} => {
-                self.state.state_guard().cc_layout = CcLayout::default();
-                self.emit_groups(SIG_CC_LAYOUT | SIG_STATE, 0);
+                {
+                    let mut st = self.state.state_guard();
+                    let island = st.cfg.island_style.clone();
+                    st.cc_layout.reset_for_style(&island);
+                }
+                self.emit_groups(SIG_CC_LAYOUT | SIG_STATE | SIG_CONFIG | SIG_SHORTCUTS, 0);
             }
             Slot::OpenSubMenu { menu } => {
+                if !dynais_core::hardware::hardware().supports(&menu) { return; }
+                if !matches!(
+                    menu.as_str(),
+                    "wifi" | "bluetooth" | "dnd" | "audio" | "display" | "airplane"
+                        | "powerprofile" | "hotspot" | "caffeine" | "timer"
+                        | "clipboard" | "vpn" | "kdeconnect" | "widgets"
+                        | "tools" | "mixer" | "note" | "shot" | "picker" | "qr" | "focus" | "sleep" | "battery" | "weather" | "sounds"
+                ) {
+                    return;
+                }
                 stop_qt_timer(TIMER_CC_LEAVE);
                 {
                     let mut st = self.state.state_guard();
@@ -512,8 +486,10 @@ impl DynaisEngine {
                     st.wifi_password_ssid.clear();
                     st.hotspot_error = "";
                     st.hotspot_input_active = false;
+                    st.tools.clear_errors();
                 }
-                self.emit_groups(SIG_STATE | SIG_WIFI_LIST | SIG_SYSTEM, 0);
+                self.emit_groups(SIG_STATE | SIG_WIFI_LIST | SIG_SYSTEM | SIG_TOOLS, 0);
+                if menu == "mixer" { self.mixer_event(); }
                 if menu == "wifi" {
                     self.scan_wifi(true);
                 } else if menu == "bluetooth" {
@@ -582,9 +558,14 @@ impl DynaisEngine {
                 self.apply_display_config(&backend, &output, &resolution, hz, &mode_id, &rotation);
             }
             Slot::SetDisplayOption { output, option } => {
+                if option=="profile-save" || option=="profile-remove"{
+                    self.monitor_profile(output,option=="profile-remove");
+                    return;
+                }
                 let (name, option) = (output, option);
                 self.preview_display_change(move || {
                     let outputs = crate::display::collect_displays_json();
+                    if option=="profile-load"{return crate::display::profiles::restore(&outputs,&name);}
                     crate::display::output_change(&outputs, &name, &option)
                 });
             }
@@ -638,11 +619,35 @@ impl DynaisEngine {
             Slot::ToggleMute {} => self.toggle_mute(),
             Slot::SetSystemBrightness { percent } => self.set_system_brightness(percent),
             Slot::SetOsdSliderValue { percent } => self.set_osd_slider_value(percent),
-            Slot::ToggleWired {} => {
+            Slot::SetWiredConnected { connected } => {
+                let interface = {
+                    let mut st = self.state.state_guard();
+                    if st.mode != "control_center" || st.cc_sub_menu != "wifi" || st.wired_busy
+                        || st.adapters.ethernet.is_empty() || st.adapters.wired == connected
+                    {
+                        return;
+                    }
+                    st.wired_busy = true;
+                    st.wifi_error = "";
+                    st.adapters.ethernet.clone()
+                };
+                self.emit_groups(SIG_SYSTEM | SIG_WIFI_LIST, 0);
                 let eng = Arc::clone(self);
                 thread::spawn(move || {
-                    crate::network::toggle_wired();
-                    eng.refresh_system_controls();
+                    let result = crate::network::set_wired(&interface, connected);
+                    let adapters = crate::network::Adapters::read();
+                    {
+                        let mut st = eng.state.state_guard();
+                        st.adapters = adapters;
+                        st.wired_busy = false;
+                        st.wired_revision = st.wired_revision.wrapping_add(1);
+                        if let Err(error) = result {
+                            if st.cc_sub_menu == "wifi" {
+                                st.wifi_error = error;
+                            }
+                        }
+                    }
+                    eng.emit_groups(SIG_SYSTEM | SIG_WIFI_LIST, 0);
                 });
             }
             Slot::ToggleWifi {} => self.toggle_wifi(),
@@ -653,6 +658,13 @@ impl DynaisEngine {
             Slot::ToggleAirplaneMode {} => self.toggle_airplane(),
             Slot::ToggleDnd {} => self.toggle_dnd(),
             Slot::SetTaskManagerActive { active } => self.set_task_manager_active(active),
+            Slot::TaskSearch{query}=>{
+                let mut st=self.state.state_guard();
+                if st.tm_active && query.len()<=512 {
+                    st.task_query=query;
+                    arm_qt_timer(TIMER_TM_DEBOUNCE,100,true);
+                }
+            }
             Slot::SetTaskSort { key } => {
                 let k = key;
                 if matches!(k.as_str(), "cpu" | "mem" | "disk" | "net") {
@@ -703,4 +715,28 @@ impl DynaisEngine {
             Slot::SeekMediaRatio { ratio } => self.seek_media_ratio(ratio),
         }
     }
+}
+
+// The editor indexes the projected layout. Keep unavailable entries in their
+// original slots so switching machines never rewrites the saved profile.
+fn move_control(items: &mut [String], index: i32, delta: i32, hw: dynais_core::hardware::Hardware) -> bool {
+    let position = |i: i32| items.iter().enumerate().filter(|(_, key)| hw.supports(key))
+        .nth(usize::try_from(i).ok()?).map(|(pos, _)| pos);
+    let (Some(from), Some(to)) = (position(index), position(index.saturating_add(delta))) else {
+        return false;
+    };
+    items.swap(from, to);
+    true
+}
+
+#[test]
+fn edit_skips_unsupported_controls_without_deleting_them() {
+    let desktop = dynais_core::hardware::Hardware::default();
+    let mut items = ["wifi","powerprofile","timer"].map(str::to_owned);
+    assert!(move_control(&mut items, 1, -1, desktop));
+    assert_eq!(items, ["timer","powerprofile","wifi"]);
+    assert!(!move_control(&mut items, 1, 1, desktop));
+    let mut sections = ["volume","brightness","media"].map(str::to_owned);
+    assert!(move_control(&mut sections, 0, 1, desktop));
+    assert_eq!(sections, ["media","brightness","volume"]);
 }

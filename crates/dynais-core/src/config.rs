@@ -1,7 +1,9 @@
+use crate::palette::{self, SlashCommand};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -134,13 +136,69 @@ pub fn backups_dir() -> PathBuf {
     share_dir().join("backups")
 }
 
+pub fn spectrum_shape(value: &str) -> &str {
+    match value {
+        "mirror" | "dots" | "wave" => value,
+        _ => "bars",
+    }
+}
+
+const EXTRA_STYLES: [&str; 4] = ["hyper", "one", "win11", "win10"];
+
+pub fn island_style(value: &str) -> &str {
+    if EXTRA_STYLES.contains(&value) { value } else { "classic" }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StyleOverrides {
+    colors: Option<[String; 3]>,
+    opacity: Option<f64>,
+    icon_navigation: Option<bool>,
+}
+
+impl StyleOverrides {
+    fn read(raw: &Value, style: &str) -> Self {
+        // Backups use structured JSON. The config file uses flat TOML keys.
+        let mut prefs = serde_json::from_value::<Self>(raw["style_overrides"][style].clone())
+            .unwrap_or_default();
+        if let Some(colors) = raw[format!("style_{style}_colors")].as_str() {
+            prefs.colors = colors.split(',').map(|s| s.trim().to_owned()).collect::<Vec<_>>().try_into().ok();
+        }
+        if let Some(opacity) = raw[format!("style_{style}_opacity")].as_str() {
+            prefs.opacity = opacity.parse().ok();
+        }
+        if let Some(nav) = raw[format!("style_{style}_icon_navigation")].as_str() {
+            prefs.icon_navigation = nav.parse().ok();
+        }
+        prefs.colors = prefs.colors.filter(|colors| colors.iter().all(|c| c.len() == 7 && is_valid_hex_color(c)));
+        prefs.opacity = prefs.opacity.filter(|v| v.is_finite()).map(|v| v.clamp(0.2, 1.0));
+        prefs
+    }
+
+    fn append_toml(&self, style: &str, out: &mut String) {
+        if let Some(colors) = &self.colors {
+            writeln!(out, "style_{style}_colors = \"{}\"", colors.join(",")).unwrap();
+        }
+        if let Some(opacity) = self.opacity {
+            writeln!(out, "style_{style}_opacity = {opacity}").unwrap();
+        }
+        if let Some(nav) = self.icon_navigation {
+            writeln!(out, "style_{style}_icon_navigation = {nav}").unwrap();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct DynaisConfig {
     pub margin_top: i32,
     pub idle_mode: String,
     pub idle_width: i32,
     pub idle_height: i32,
     pub search_width: i32,
+    pub slash_commands: Vec<SlashCommand>,
+    pub confirm_power_commands: bool,
     pub scale_pct: i32,
     pub clock_24h: bool,
     pub show_shortcut_labels: bool,
@@ -189,8 +247,34 @@ pub struct DynaisConfig {
     pub hotkey_notifications: String,
     pub media_cc_click_mode: String,
     pub default_cc_tab: String,
+    #[serde(default)]
+    pub auto_theme: bool,
+    #[serde(default)]
+    pub liquid_glass: bool,
+    #[serde(default)]
+    pub game_mode: bool,
+    #[serde(default)]
+    pub exchange_rates: bool,
     pub reduce_motion: bool,
+    #[serde(default)]
+    pub timer_centiseconds: bool,
+    #[serde(default)]
+    pub timer_sound: bool,
+    #[serde(default)]
+    pub synced_lyrics: bool,
+    #[serde(default)]
+    pub clipboard_history: bool,
+    #[serde(default)]
+    pub clipboard_persist: bool,
     pub visualizer_bars: i32,
+    pub spectrum_shape: String,
+    pub spectrum_height: i32,
+    pub spectrum_width: i32,
+    pub spectrum_gain: i32,
+    pub fullscreen_peek_ms: i32,
+    pub hover_type_search: bool,
+    pub island_style: String,
+    pub style_overrides: BTreeMap<String, StyleOverrides>,
     pub monitor_follow: String,
     pub bg_color: String,
     pub bg_opacity: f64,
@@ -204,6 +288,97 @@ pub struct DynaisConfig {
     pub update_check_interval_hours: i32,
 }
 
+impl DynaisConfig {
+    /// Resolve a style for rendering only. Switching back restores the user's palette.
+    pub fn island_palette(&self, style: &str) -> [&str; 3] {
+        if let Some([bg, accent, text]) = self.style_overrides.get(style).and_then(|p| p.colors.as_ref()) {
+            return [bg, accent, text];
+        }
+        self.original_palette(style)
+    }
+
+    pub fn original_palette(&self, style: &str) -> [&str; 3] {
+        match style {
+            "hyper" => ["#14171f", "#3b82f6", "#ffffff"],
+            "one" => ["#111216", "#3e91ff", "#ffffff"],
+            "win11" => ["#202020", "#60cdff", "#ffffff"],
+            "win10" => ["#1f1f1f", "#0078d4", "#ffffff"],
+            _ => [&self.bg_color, &self.accent_color, &self.text_color],
+        }
+    }
+
+    pub fn active_palette(&self) -> [&str; 3] {
+        self.island_palette(&self.island_style)
+    }
+
+    pub fn set_palette(&mut self, colors: [String; 3]) {
+        if !colors.iter().all(|c| c.len() == 7 && is_valid_hex_color(c)) {
+            return;
+        }
+        if self.island_style == "classic" {
+            [self.bg_color, self.accent_color, self.text_color] = colors;
+        } else {
+            self.style_overrides.entry(self.island_style.clone()).or_default().colors = Some(colors);
+        }
+    }
+
+    pub fn reset_palette(&mut self) {
+        if self.island_style == "classic" {
+            let defaults = Self::default();
+            self.bg_color = defaults.bg_color;
+            self.accent_color = defaults.accent_color;
+            self.text_color = defaults.text_color;
+            self.bg_opacity = defaults.bg_opacity;
+        }
+        if let Some(prefs) = self.style_overrides.get_mut(&self.island_style) {
+            prefs.colors = None;
+            prefs.opacity = None;
+            if *prefs == StyleOverrides::default() {
+                self.style_overrides.remove(&self.island_style);
+            }
+        }
+    }
+
+    pub fn active_opacity(&self) -> f64 {
+        self.opacity_for(&self.island_style)
+    }
+
+    pub fn opacity_for(&self, style: &str) -> f64 {
+        self.style_overrides.get(style).and_then(|p| p.opacity).unwrap_or(match style {
+            "hyper" => 0.94,
+            "one" | "win10" | "win11" => 1.0,
+            _ => self.bg_opacity,
+        })
+    }
+
+    pub fn set_active_opacity(&mut self, value: f64) {
+        if !value.is_finite() { return; }
+        let value = value.clamp(0.20, 1.0);
+        if self.island_style == "classic" {
+            self.bg_opacity = value;
+        } else {
+            self.style_overrides.entry(self.island_style.clone()).or_default().opacity = Some(value);
+        }
+    }
+
+    pub fn icon_navigation(&self) -> bool {
+        self.navigation_for(&self.island_style)
+    }
+
+    pub fn navigation_for(&self, style: &str) -> bool {
+        self.style_overrides.get(style).and_then(|p| p.icon_navigation)
+            .unwrap_or(if style == "classic" { self.cc_icon_navigation } else { matches!(style, "hyper" | "win11") })
+    }
+
+    pub fn set_icon_navigation(&mut self, enabled: bool) {
+        if self.island_style == "classic" {
+            self.cc_icon_navigation = enabled;
+        } else {
+            self.style_overrides.entry(self.island_style.clone()).or_default().icon_navigation = Some(enabled);
+        }
+    }
+}
+
 impl Default for DynaisConfig {
     fn default() -> Self {
         Self {
@@ -212,6 +387,8 @@ impl Default for DynaisConfig {
             idle_width: 92,
             idle_height: 24,
             search_width: 260,
+            slash_commands: Vec::new(),
+            confirm_power_commands: true,
             scale_pct: 100,
             clock_24h: true,
             show_shortcut_labels: true,
@@ -260,8 +437,25 @@ impl Default for DynaisConfig {
             hotkey_notifications: String::new(),
             media_cc_click_mode: "double".to_string(),
             default_cc_tab: "controls".to_string(),
+            auto_theme: false,
+            liquid_glass: false,
+            game_mode: false,
+            exchange_rates: false,
             reduce_motion: false,
+            timer_centiseconds: false,
+            timer_sound: false,
+            synced_lyrics: false,
+            clipboard_history: false,
+            clipboard_persist: false,
             visualizer_bars: 14,
+            spectrum_shape: "bars".into(),
+            spectrum_height: 100,
+            spectrum_width: 66,
+            spectrum_gain: 100,
+            fullscreen_peek_ms: 500,
+            hover_type_search: true,
+            island_style: "classic".into(),
+            style_overrides: BTreeMap::new(),
             monitor_follow: "focused".to_string(),
             bg_color: "#0d0e13".to_string(),
             bg_opacity: 0.95,
@@ -334,6 +528,17 @@ fn parse_config(text: &str) -> DynaisConfig {
         let Some((key, raw)) = line.split_once('=') else {
             continue;
         };
+        // The flat TOML file stores the array as one escaped basic string.
+        // Decode only this key so existing legacy fields keep their semantics.
+        if key.trim() == "slash_commands" {
+            if let Some(value) = config_value(raw).and_then(|s| {
+                let text: String = serde_json::from_str(&format!("\"{s}\"")).ok()?;
+                serde_json::from_str::<Value>(&text).ok()
+            }) {
+                map.insert("slash_commands".into(), value);
+            }
+            continue;
+        }
         if let Some(v) = config_value(raw) {
             map.insert(key.trim().to_string(), Value::String(v.to_owned()));
         }
@@ -353,6 +558,8 @@ pub fn replace_config_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .unwrap_or(Path::new("."));
     // Exclusive create_new in the destination directory. Persist only after fsync.
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    use std::os::unix::fs::PermissionsExt;
+    temp.as_file().set_permissions(fs::Permissions::from_mode(0o600))?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     temp.persist(target).map_err(|e| e.error)?;
@@ -366,7 +573,7 @@ pub fn save_config(cfg: &DynaisConfig) -> std::io::Result<()> {
 pub fn save_config_revision(cfg: &DynaisConfig) -> std::io::Result<String> {
     let dir = config_dir();
     fs::create_dir_all(&dir)?;
-    let content = format!(
+    let mut content = format!(
         "# DynaIS Dynamic Island Configuration\n\
 margin_top = {}\n\
 idle_mode = \"{}\"\n\
@@ -421,8 +628,24 @@ hotkey_apps = \"{}\"\n\
 hotkey_notifications = \"{}\"\n\
 media_cc_click_mode = \"{}\"\n\
 default_cc_tab = \"{}\"\n\
+auto_theme = {}\n\
+liquid_glass = {}\n\
+game_mode = {}\n\
+exchange_rates = {}\n\
 reduce_motion = {}\n\
+timer_centiseconds = {}\n\
+timer_sound = {}\n\
+synced_lyrics = {}\n\
+clipboard_history = {}\n\
+clipboard_persist = {}\n\
 visualizer_bars = {}\n\
+spectrum_shape = \"{}\"\n\
+spectrum_height = {}\n\
+spectrum_width = {}\n\
+spectrum_gain = {}\n\
+fullscreen_peek_ms = {}\n\
+hover_type_search = {}\n\
+island_style = \"{}\"\n\
 monitor_follow = \"{}\"\n\
 bg_color = \"{}\"\n\
 bg_opacity = {:.2}\n\
@@ -491,8 +714,24 @@ update_check_interval_hours = {}\n",
         sanitize_toml_str(&cfg.hotkey_notifications, 48),
         sanitize_toml_str(&cfg.media_cc_click_mode, 16),
         sanitize_toml_str(&cfg.default_cc_tab, 24),
+        cfg.auto_theme,
+        cfg.liquid_glass,
+        cfg.game_mode,
+        cfg.exchange_rates,
         cfg.reduce_motion,
+        cfg.timer_centiseconds,
+        cfg.timer_sound,
+        cfg.synced_lyrics,
+        cfg.clipboard_history,
+        cfg.clipboard_persist,
         cfg.visualizer_bars,
+        spectrum_shape(&cfg.spectrum_shape),
+        cfg.spectrum_height,
+        cfg.spectrum_width,
+        cfg.spectrum_gain,
+        cfg.fullscreen_peek_ms,
+        cfg.hover_type_search,
+        island_style(&cfg.island_style),
         sanitize_toml_str(&cfg.monitor_follow, 24),
         sanitize_toml_str(&cfg.bg_color, 16),
         cfg.bg_opacity,
@@ -505,6 +744,17 @@ update_check_interval_hours = {}\n",
         cfg.auto_update,
         cfg.update_check_interval_hours.clamp(1, 720),
     );
+    for style in EXTRA_STYLES {
+        if let Some(prefs) = cfg.style_overrides.get(style) {
+            prefs.append_toml(style, &mut content);
+        }
+    }
+    if !palette::validate(&cfg.slash_commands) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid slash commands"));
+    }
+    let commands = serde_json::to_string(&cfg.slash_commands)?;
+    content.push_str(&format!("confirm_power_commands = {}\nslash_commands = {}\n",
+        cfg.confirm_power_commands, serde_json::to_string(&commands)?));
     let target = config_toml_path();
     replace_config_file(&target, content.as_bytes())?;
     Ok(revision(&content))
@@ -656,7 +906,6 @@ pub struct CustomTheme {
 pub const BUILTIN_THEMES: &[(&str, &str, &str, &str, i32)] = &[
     ("OLED Pure Black", "#08090c", "#89b4fa", "#f8fafc", 96),
     ("Catppuccin Mocha", "#1e1e2e", "#cba6f7", "#cdd6f4", 95),
-    ("Frosted Glass", "#0f172a", "#38bdf8", "#f1f5f9", 82),
     ("Cyberpunk Neon", "#0d0221", "#ff2a85", "#00f0ff", 94),
     ("Dracula", "#282a36", "#bd93f9", "#f8f8f2", 95),
     ("Nord Aurora", "#2e3440", "#88c0d0", "#eceff4", 94),
@@ -682,8 +931,18 @@ pub fn save_custom_themes(themes: &[CustomTheme]) -> std::io::Result<()> {
 
 // --- Control Center Layout Persistence ---
 
+// Classic stays at the root so existing layout files and v2 readers retain their fields.
+// Profiles never hold commands. Shortcut presentation refers to the configured list.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CcLayout {
+    #[serde(flatten)]
+    pub classic: CcProfile,
+    #[serde(default)]
+    profiles: BTreeMap<String, CcProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CcProfile {
     pub tab_order: Vec<String>,
     #[serde(default)]
     pub hidden_tiles: Vec<String>,
@@ -696,9 +955,88 @@ pub struct CcLayout {
     pub apps_sections: Vec<String>,
     pub apps_hidden: Vec<String>,
     pub shortcut_size: String,
+    #[serde(default = "labels_on")]
+    pub show_tile_labels: bool,
+    #[serde(default = "labels_on")]
+    pub show_shortcut_labels: bool,
+    #[serde(default)]
+    pub shortcut_order: Vec<usize>,
+    #[serde(default)]
+    pub shortcut_toggles: Vec<usize>,
+}
+
+fn labels_on() -> bool { true }
+
+impl std::ops::Deref for CcLayout {
+    type Target = CcProfile;
+    fn deref(&self) -> &Self::Target { &self.classic }
+}
+impl std::ops::DerefMut for CcLayout {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.classic }
+}
+
+impl CcProfile {
+    pub fn for_style(style: &str) -> Self {
+        let mut profile = Self::default();
+        if !EXTRA_STYLES.contains(&style) { return profile; }
+        let extra = if style == "win10" { 4 } else { 2 };
+        profile.controls_tiles.extend(profile.apps_tiles.drain(..extra));
+        let size = match style {
+            "hyper" => "large",
+            "win10" => "compact",
+            _ => "normal",
+        };
+        profile.controls_tile_style = size.into();
+        profile.apps_tile_style = size.into();
+        profile.show_tile_labels = style != "hyper";
+        if style == "win11" { profile.controls_sections.rotate_right(1); }
+        profile
+    }
+
+    pub fn shortcut_indices(&self, len: usize) -> Vec<usize> {
+        let mut indices: Vec<_> = self.shortcut_order.iter().copied().filter(|&n| n < len).collect();
+        for i in 0..len {
+            if !indices.contains(&i) { indices.push(i); }
+        }
+        indices
+    }
 }
 
 impl Default for CcLayout {
+    fn default() -> Self {
+        Self {
+            classic: CcProfile::default(),
+            profiles: EXTRA_STYLES.into_iter().map(|s| (s.into(), CcProfile::for_style(s))).collect(),
+        }
+    }
+}
+
+impl CcLayout {
+    pub fn profile(&self, style: &str) -> &CcProfile {
+        self.profiles.get(style).unwrap_or(&self.classic)
+    }
+    pub fn profile_mut(&mut self, style: &str) -> &mut CcProfile {
+        if !EXTRA_STYLES.contains(&style) { return &mut self.classic; }
+        self.profiles.entry(style.into()).or_insert_with(|| CcProfile::for_style(style))
+    }
+    pub fn tile_sizes(&self, style: &str) -> (&str, &str) {
+        let p = self.profile(style);
+        (&p.controls_tile_style, &p.apps_tile_style)
+    }
+    pub fn set_tile_size(&mut self, style: &str, page: &str, value: String) {
+        if !matches!(value.as_str(), "compact" | "normal" | "large") { return; }
+        match page {
+            "controls" => self.profile_mut(style).controls_tile_style = value,
+            "apps" => self.profile_mut(style).apps_tile_style = value,
+            _ => (),
+        }
+    }
+    pub fn reset_for_style(&mut self, style: &str) {
+        *self.profile_mut(style) = CcProfile::for_style(style);
+    }
+}
+
+impl Default for CcProfile {
     fn default() -> Self {
         Self {
             tab_order: vec![
@@ -715,9 +1053,16 @@ impl Default for CcLayout {
                 "dnd".into(),
                 "powerprofile".into(),
             ],
-            apps_tiles: vec!["hotspot".into(), "caffeine".into(), "airplane".into()],
+            apps_tiles: vec![
+                "hotspot".into(), "caffeine".into(), "airplane".into(), "timer".into(),
+                "clipboard".into(), "vpn".into(), "kdeconnect".into(),
+            ],
             controls_tile_style: "normal".into(),
             apps_tile_style: "normal".into(),
+            show_tile_labels: true,
+            show_shortcut_labels: true,
+            shortcut_order: Vec::new(),
+            shortcut_toggles: Vec::new(),
             controls_sections: vec![
                 "tiles".into(),
                 "volume".into(),
@@ -733,15 +1078,61 @@ impl Default for CcLayout {
 }
 
 pub fn load_cc_layout() -> CcLayout {
-    fs::read_to_string(config_dir().join("cc_layout.json"))
-        .ok()
-        .and_then(|txt| serde_json::from_str(&txt).ok())
-        .map(|raw| normalize_layout(&raw))
-        .unwrap_or_default()
+    load_cc_layout_for(&load_config())
 }
 
-fn normalize_layout(raw: &Value) -> CcLayout {
-    let mut base = CcLayout::default();
+pub fn load_cc_layout_for(cfg: &DynaisConfig) -> CcLayout {
+    let raw = fs::read_to_string(config_dir().join("cc_layout.json"))
+        .ok().and_then(|txt| serde_json::from_str(&txt).ok()).unwrap_or(Value::Null);
+    normalize_layout(&raw, cfg)
+}
+
+fn normalize_layout(raw: &Value, cfg: &DynaisConfig) -> CcLayout {
+    let mut layout = CcLayout { classic: normalize_profile(raw, "classic"), ..Default::default() };
+    let legacy = raw.get("profiles").is_none();
+    if legacy {
+        layout.show_tile_labels = raw["show_tile_labels"].as_bool().unwrap_or(cfg.show_cc_tile_labels);
+        layout.show_shortcut_labels = raw["show_shortcut_labels"].as_bool().unwrap_or(cfg.show_shortcut_labels);
+    }
+    for style in EXTRA_STYLES {
+        if let Some(entry) = raw["profiles"].get(style) {
+            layout.profiles.insert(style.into(), normalize_profile(entry, style));
+        } else if legacy {
+            // Only carry over customized legacy groups. Untouched installations
+            // get the new style's default grid, hero slots and section order.
+            let old = &layout.classic;
+            let standard = CcProfile::default();
+            let mut p = CcProfile::for_style(style);
+            if old.controls_tiles != standard.controls_tiles || old.apps_tiles != standard.apps_tiles {
+                p.controls_tiles.clone_from(&old.controls_tiles);
+                p.apps_tiles.clone_from(&old.apps_tiles);
+            }
+            if old.controls_sections != standard.controls_sections {
+                p.controls_sections.clone_from(&old.controls_sections);
+            }
+            p.tab_order.clone_from(&old.tab_order);
+            p.apps_sections.clone_from(&old.apps_sections);
+            p.hidden_tiles.clone_from(&old.hidden_tiles);
+            p.controls_hidden.clone_from(&old.controls_hidden);
+            p.apps_hidden.clone_from(&old.apps_hidden);
+            p.shortcut_size.clone_from(&old.shortcut_size);
+            p.shortcut_order.clone_from(&old.shortcut_order);
+            p.shortcut_toggles.clone_from(&old.shortcut_toggles);
+            p.show_tile_labels &= old.show_tile_labels;
+            p.show_shortcut_labels = old.show_shortcut_labels;
+            layout.profiles.insert(style.into(), p);
+            for page in ["controls","apps"] {
+                if let Some(size) = raw["style_tile_sizes"][style][page].as_str() {
+                    layout.set_tile_size(style, page, size.to_owned());
+                }
+            }
+        }
+    }
+    layout
+}
+
+fn normalize_profile(raw: &Value, style: &str) -> CcProfile {
+    let mut base = CcProfile::for_style(style);
     let all_tabs = ["calendar", "tasks", "controls", "apps", "notifications"];
     let all_tiles = [
         "wifi",
@@ -751,6 +1142,10 @@ fn normalize_layout(raw: &Value) -> CcLayout {
         "hotspot",
         "caffeine",
         "airplane",
+        "timer",
+        "clipboard",
+        "vpn",
+        "kdeconnect",
     ];
     fn map_legacy_tile(s: &str) -> &str {
         match s {
@@ -838,6 +1233,15 @@ fn normalize_layout(raw: &Value) -> CcLayout {
         }
     }
 
+    base.show_tile_labels = raw["show_tile_labels"].as_bool().unwrap_or(base.show_tile_labels);
+    base.show_shortcut_labels = raw["show_shortcut_labels"].as_bool().unwrap_or(base.show_shortcut_labels);
+    for (key, list) in [("shortcut_order", &mut base.shortcut_order), ("shortcut_toggles", &mut base.shortcut_toggles)] {
+        if let Some(entries) = raw[key].as_array() {
+            for n in entries.iter().filter_map(Value::as_u64).filter(|n| *n < 24) {
+                if !list.contains(&(n as usize)) { list.push(n as usize); }
+            }
+        }
+    }
     if let Some(arr) = obj.get("controls_sections").and_then(|v| v.as_array()) {
         let mut cs: Vec<String> = arr
             .iter()
@@ -898,6 +1302,27 @@ fn normalize_layout(raw: &Value) -> CcLayout {
     base
 }
 
+// Both the editor and the settings process update this file. Merge only the
+// intended profile under the same lock, including after a rapid style switch.
+pub fn update_cc_profile(cfg: &DynaisConfig, update: impl FnOnce(&mut CcProfile)) -> std::io::Result<()> {
+    let dir = config_dir();
+    fs::create_dir_all(&dir)?;
+    let lock = dir.join(".cc-layout.lock");
+    let mut retries = 20;
+    let _guard = loop {
+        match crate::ipc::lock(&lock) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && retries > 0 => {
+                retries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result => break result?,
+        }
+    };
+    let mut layout = load_cc_layout_for(cfg);
+    update(layout.profile_mut(&cfg.island_style));
+    write_layout(&layout)
+}
+
 pub fn save_cc_layout(layout: &CcLayout) {
     let _ = write_layout(layout);
 }
@@ -950,7 +1375,31 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
         30000,
         clean.notification_timeout_ms,
     );
+    clean.timer_centiseconds = get_bool("timer_centiseconds", clean.timer_centiseconds);
+    clean.timer_sound = get_bool("timer_sound", clean.timer_sound);
+    clean.synced_lyrics = get_bool("synced_lyrics", false);
+    clean.clipboard_history = get_bool("clipboard_history", false);
+    clean.clipboard_persist = clean.clipboard_history && get_bool("clipboard_persist", false);
     clean.visualizer_bars = get_i32("visualizer_bars", 4, 32, clean.visualizer_bars);
+    clean.spectrum_shape = spectrum_shape(raw.get("spectrum_shape").and_then(Value::as_str).unwrap_or_default()).to_owned();
+    clean.spectrum_height = get_i32("spectrum_height", 25, 100, clean.spectrum_height);
+    clean.spectrum_width = get_i32("spectrum_width", 15, 95, clean.spectrum_width);
+    clean.spectrum_gain = get_i32("spectrum_gain", 30, 200, clean.spectrum_gain);
+    clean.fullscreen_peek_ms = get_i32("fullscreen_peek_ms", 0, 3000, clean.fullscreen_peek_ms);
+    clean.confirm_power_commands = get_bool("confirm_power_commands", clean.confirm_power_commands);
+    if let Some(raw) = raw.get("slash_commands") {
+        if let Ok(list) = serde_json::from_value::<Vec<SlashCommand>>(raw.clone()) {
+            if palette::validate(&list) { clean.slash_commands = list; }
+        }
+    }
+    clean.hover_type_search = get_bool("hover_type_search", clean.hover_type_search);
+    for style in EXTRA_STYLES {
+        let prefs = StyleOverrides::read(raw, style);
+        if prefs != StyleOverrides::default() {
+            clean.style_overrides.insert(style.into(), prefs);
+        }
+    }
+    clean.island_style = island_style(raw.get("island_style").and_then(Value::as_str).unwrap_or_default()).to_owned();
     clean.font_size = get_i32("font_size", 8, 24, clean.font_size);
 
     clean.clock_24h = get_bool("clock_24h", clean.clock_24h);
@@ -1014,6 +1463,10 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
     {
         clean.monitor_follow = mode.into();
     }
+    clean.auto_theme = get_bool("auto_theme", clean.auto_theme);
+    clean.liquid_glass = get_bool("liquid_glass", clean.liquid_glass);
+    clean.game_mode = get_bool("game_mode", clean.game_mode);
+    clean.exchange_rates = get_bool("exchange_rates", clean.exchange_rates);
     clean.reduce_motion = get_bool("reduce_motion", clean.reduce_motion);
 
     if let Some(op) = obj
@@ -1115,6 +1568,15 @@ pub fn validate_and_sanitize_config(raw: &Value) -> DynaisConfig {
     clean
 }
 
+pub fn safe_field(value: &str, max: usize) -> bool {
+    value.chars().count() <= max && !value.chars().any(|c| c.is_control() ||
+        matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
+pub fn valid_shortcut(name: &str, icon: &str, cmd: &str) -> bool {
+    safe_field(name, 40) && safe_field(icon, 80) && safe_field(cmd, 256) && !cmd.trim().is_empty()
+}
+
 pub fn validate_and_sanitize_shortcuts(raw: &Value) -> Vec<Shortcut> {
     let Some(arr) = raw.as_array() else {
         return Vec::new();
@@ -1124,6 +1586,10 @@ pub fn validate_and_sanitize_shortcuts(raw: &Value) -> Vec<Shortcut> {
         let Some(obj) = item.as_object() else {
             continue;
         };
+        if !valid_shortcut(item["name"].as_str().unwrap_or_default(),
+            item["icon"].as_str().unwrap_or_default(), item["cmd"].as_str().unwrap_or_default()) {
+            continue;
+        }
         let name_s = sanitize_toml_str(
             obj.get("name")
                 .and_then(|v| v.as_str())
@@ -1178,7 +1644,7 @@ fn backup_payload(cfg: &DynaisConfig, shortcuts: &[Shortcut]) -> Result<Vec<u8>,
         "config": cfg,
         "shortcuts": shortcuts,
         "custom_themes":load_custom_themes(),
-        "cc_layout":load_cc_layout(),
+        "cc_layout":load_cc_layout_for(cfg),
     });
     let mut txt = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
     txt.push('\n');
@@ -1207,6 +1673,9 @@ pub fn import_backup_from_file(path: &Path) -> Result<(DynaisConfig, Vec<Shortcu
 
 #[derive(Serialize, Deserialize)]
 pub struct ImportPreview {
+    // Untrusted candidates are never part of the recovery journal.
+    #[serde(skip)]
+    pub pending_commands: Option<Vec<SlashCommand>>,
     pub custom_themes: Option<Vec<CustomTheme>>,
     pub cc_layout: Option<CcLayout>,
     pub cfg: DynaisConfig,
@@ -1232,10 +1701,28 @@ pub fn preview_backup(src_path: &Path, current: &DynaisConfig) -> Result<ImportP
         return Err("Invalid DynaIS backup file format".into());
     }
     let mut cfg = validate_and_sanitize_config(&data["config"]);
+    // Even the legacy API and a direct commit of this preview must preserve
+    // local commands and consent. Only Settings may promote checked candidates.
+    cfg.slash_commands.clone_from(&current.slash_commands);
+    cfg.confirm_power_commands = current.confirm_power_commands;
+    let pending_commands = if data["format_version"] == 2 {
+        data["config"].get("slash_commands").map(|raw| {
+            let mut list: Vec<SlashCommand> = serde_json::from_value(raw.clone())
+                .map_err(|_| "Invalid slash commands")?;
+            if !palette::validate(&list) { return Err("Invalid slash commands"); }
+            for entry in &mut list { entry.confirm = true; }
+            Ok(list)
+        }).transpose()?
+    } else { None };
     cfg.github_repo = current.github_repo.clone();
     cfg.auto_update = current.auto_update;
+    cfg.exchange_rates = current.exchange_rates;
     cfg.update_check_interval_hours = current.update_check_interval_hours;
     cfg.island_sudo_prompt = current.island_sudo_prompt;
+    // Backup imports cannot grant capture, storage or network consent.
+    cfg.synced_lyrics = current.synced_lyrics;
+    cfg.clipboard_history = current.clipboard_history;
+    cfg.clipboard_persist = current.clipboard_persist;
     if !matches!(
         data["config"]["monitor_follow"].as_str(),
         Some("primary" | "focused")
@@ -1249,10 +1736,10 @@ pub fn preview_backup(src_path: &Path, current: &DynaisConfig) -> Result<ImportP
                 serde_json::from_value(raw.clone()).map_err(|_| "Invalid themes")?;
             for theme in &themes {
                 if theme.name.trim().is_empty()
-                    || theme.name.chars().any(char::is_control)
+                    || !safe_field(&theme.name, 64)
                     || [&theme.bg, &theme.accent, &theme.text]
                         .iter()
-                        .any(|s| !is_valid_hex_color(s))
+                        .any(|s| s.len() != 7 || !is_valid_hex_color(s))
                     || !(20..=100).contains(&theme.opacity)
                 {
                     return Err("Invalid theme");
@@ -1264,27 +1751,42 @@ pub fn preview_backup(src_path: &Path, current: &DynaisConfig) -> Result<ImportP
     let cc_layout = data
         .get("cc_layout")
         .map(|raw| {
-            let layout =
+            let mut layout =
                 serde_json::from_value::<CcLayout>(raw.clone()).map_err(|_| "Invalid layout")?;
-            if normalize_layout(raw) != layout {
-                return Err("Invalid layout entries");
+            // Widgets moved from the editable grids to contextual navigation.
+            for profile in std::iter::once(&mut layout.classic).chain(layout.profiles.values_mut()) {
+                profile.controls_tiles.retain(|id| id != "widgets");
+                profile.apps_tiles.retain(|id| id != "widgets");
+                profile.hidden_tiles.retain(|id| id != "widgets");
+                for tile in ["timer", "clipboard", "vpn", "kdeconnect"] {
+                    if !profile.controls_tiles.iter().chain(&profile.apps_tiles).any(|id| id == tile) {
+                        profile.apps_tiles.push(tile.into());
+                    }
+                }
             }
-            Ok(layout)
+            let normalized = normalize_layout(raw, &cfg);
+            if raw.get("profiles").is_none() {
+                layout.show_tile_labels = normalized.show_tile_labels;
+                layout.show_shortcut_labels = normalized.show_shortcut_labels;
+                layout.profiles.clone_from(&normalized.profiles);
+                if let Some(sizes) = raw.get("style_tile_sizes") {
+                    for (style, pair) in sizes.as_object().ok_or("Invalid style sizes")? {
+                        if !EXTRA_STYLES.contains(&style.as_str()) || !["controls", "apps"].iter()
+                            .all(|key| matches!(pair[key].as_str(), Some("normal" | "compact" | "large"))) {
+                            return Err("Invalid style sizes");
+                        }
+                    }
+                }
+            }
+            if normalized != layout { return Err("Invalid layout entries"); }
+            Ok(normalized)
         })
         .transpose()?;
     let shortcuts = if let Some(raw) = data.get("shortcuts") {
         let a = raw.as_array().ok_or("Invalid shortcuts")?;
         if a.len() > 24
-            || a.iter().any(|x| {
-                x["cmd"].as_str().is_none_or(|c| {
-                    c.trim().is_empty()
-                        || c.chars().count() > 256
-                        || c.chars().any(|ch| {
-                            ch.is_control()
-                                || matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-                        })
-                })
-            })
+            || a.iter().any(|x| !valid_shortcut(x["name"].as_str().unwrap_or_default(),
+                x["icon"].as_str().unwrap_or_default(), x["cmd"].as_str().unwrap_or_default()))
         {
             return Err("Invalid shortcut command".into());
         }
@@ -1293,6 +1795,7 @@ pub fn preview_backup(src_path: &Path, current: &DynaisConfig) -> Result<ImportP
         None
     };
     Ok(ImportPreview {
+        pending_commands,
         cfg,
         shortcuts,
         custom_themes,
@@ -1413,6 +1916,7 @@ fn finish_restore() -> std::io::Result<()> {
         // Recovery of a P0/P1 journal created before an upgrade.
         let (cfg, shortcuts) = serde_json::from_slice(&bytes)?;
         ImportPreview {
+            pending_commands: None,
             cfg,
             shortcuts,
             custom_themes: None,
@@ -1436,6 +1940,7 @@ fn finish_restore() -> std::io::Result<()> {
 }
 pub fn commit_restore(cfg: &DynaisConfig, sc: Option<&[Shortcut]>) -> std::io::Result<()> {
     commit_approved(&ImportPreview {
+        pending_commands: None,
         cfg: cfg.clone(),
         shortcuts: sc.map(<[_]>::to_vec),
         custom_themes: None,
@@ -1456,6 +1961,21 @@ pub fn commit_approved(preview: &ImportPreview) -> std::io::Result<()> {
 mod restore_tests {
     use super::*;
     #[test]
+    fn lyrics_consent_stays_local_on_v2_import() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("backup.json");
+        assert!(!DynaisConfig::default().synced_lyrics);
+        for enabled in [true, false] {
+            let current = parse_config(&format!("synced_lyrics = {enabled}"));
+            assert_eq!(current.synced_lyrics, enabled);
+            let value = serde_json::json!({"app":"dynais","format_version":2,
+                "config":{"synced_lyrics":!enabled},"shortcuts":[]});
+            fs::write(&f,value.to_string()).unwrap();
+            assert_eq!(preview_backup(&f,&current).unwrap().cfg.synced_lyrics, enabled);
+        }
+    }
+
+    #[test]
     fn backup_cannot_opt_in_to_updates_or_replace_the_repo() {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("backup.json");
@@ -1464,10 +1984,11 @@ mod restore_tests {
             github_repo: "trusted/local".into(),
             ..Default::default()
         };
-        let mut value = serde_json::json!({"app":"dynais","format_version":1,"config":{"auto_update":true,"github_repo":"other/project"},"shortcuts":[]});
+        let mut value = serde_json::json!({"app":"dynais","format_version":1,"config":{"auto_update":true,"github_repo":"other/project","synced_lyrics":true},"shortcuts":[]});
         fs::write(&f, value.to_string()).unwrap();
         let preview = preview_backup(&f, &current).unwrap();
         assert!(!preview.cfg.auto_update);
+        assert!(!preview.cfg.synced_lyrics);
         assert_eq!(preview.cfg.github_repo, "trusted/local");
         assert_eq!(preview.shortcuts, Some(Vec::new()));
         value["shortcuts"] = serde_json::json!([{"cmd":"one\ntwo"}]);
@@ -1491,12 +2012,88 @@ fn atomic_replace_keeps_open_readers_and_does_not_follow_target_symlinks() {
     replace_config_file(&file, b"[1]").unwrap();
     let mut old = fs::File::open(&file).unwrap();
     replace_config_file(&file, b"[2]").unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     let mut contents = String::new();
     old.read_to_string(&mut contents).unwrap();
     assert_eq!(contents, "[1]");
     assert_eq!(fs::read(&file).unwrap(), b"[2]");
     assert_eq!(fs::read(other).unwrap(), b"preserved");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn style_overrides_are_independent_and_round_trip() {
+    let mut cfg = DynaisConfig::default();
+    let original = cfg.active_palette().map(str::to_owned);
+    let mut toml = String::new();
+    for (i, style) in EXTRA_STYLES.iter().enumerate() {
+        cfg.island_style = style.to_string();
+        let colors = [format!("#11223{i}"), "#99BBee".into(), "#fefefe".into()];
+        cfg.set_palette(colors.clone());
+        cfg.set_active_opacity(0.75);
+        cfg.set_icon_navigation(false);
+        assert_eq!(cfg.active_palette(), colors);
+        cfg.style_overrides[*style].append_toml(style, &mut toml);
+    }
+    let disk = parse_config(&toml);
+    assert_eq!(disk.style_overrides, cfg.style_overrides);
+    assert_eq!(disk.active_palette(), original);
+    let json = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(validate_and_sanitize_config(&json), cfg);
+    assert!(!cfg.icon_navigation());
+    cfg.reset_palette();
+    assert_eq!(cfg.active_palette(), cfg.original_palette("win10"));
+    assert_eq!(cfg.island_palette("hyper")[0], "#112230");
+    let bad = parse_config("style_one_colors='bad,#010203,#123456'\nstyle_one_opacity=nan");
+    assert!(bad.style_overrides.is_empty());
+}
+
+#[test]
+fn cc_editor_round_trips_sizes_by_style_and_page() {
+    let mut layout = CcLayout::default();
+    assert_eq!(layout.tile_sizes("hyper"), ("large", "large"));
+    assert_eq!(layout.tile_sizes("win10"), ("compact", "compact"));
+    layout.set_tile_size("classic", "controls", "compact".into());
+    layout.set_tile_size("one", "apps", "large".into());
+    layout.set_tile_size("hyper", "controls", "normal".into());
+    layout.set_tile_size("hyper", "apps", "bad".into());
+    assert_eq!(layout.tile_sizes("hyper"), ("normal", "large"));
+    assert_eq!(normalize_layout(&serde_json::to_value(&layout).unwrap(), &DynaisConfig::default()), layout);
+    layout.reset_for_style("hyper");
+    assert_eq!(layout.tile_sizes("hyper"), ("large", "large"));
+    assert_eq!(layout.tile_sizes("one"), ("normal", "large"));
+    assert_eq!(layout.tile_sizes("classic"), ("compact", "normal"));
+}
+
+#[test]
+fn horizon_defaults_and_preferences(){
+    let initial=DynaisConfig::default();
+    assert!(!initial.exchange_rates && !initial.auto_theme && !initial.game_mode);
+    let cfg=validate_and_sanitize_config(&serde_json::json!({"auto_theme":true,"game_mode":true,"exchange_rates":true}));
+    assert!(cfg.auto_theme && cfg.game_mode && cfg.exchange_rates);
+}
+#[test]
+fn appearance_defaults_limits_and_palette_restore() {
+    let old = parse_config("idle_width = 150");
+    assert!(old.hover_type_search);
+    assert_eq!(old.fullscreen_peek_ms, 500);
+    assert_eq!(old.island_style, "classic");
+    let cfg = parse_config(
+        "spectrum_shape='wave'\nspectrum_width=0\nspectrum_height=500\nspectrum_gain=201\n\
+         fullscreen_peek_ms=9000\nhover_type_search=false\nisland_style='hyper'\nbg_color='#112233'",
+    );
+    assert!(!cfg.hover_type_search);
+    assert_eq!(cfg.spectrum_shape, "wave");
+    assert_eq!((cfg.spectrum_width, cfg.spectrum_height, cfg.spectrum_gain), (15, 100, 200));
+    assert_eq!(cfg.fullscreen_peek_ms, 3000);
+    assert_eq!(cfg.island_palette(&cfg.island_style)[0], "#14171f");
+    assert_eq!(cfg.island_palette("classic")[0], "#112233");
+    let backup = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(validate_and_sanitize_config(&backup), cfg);
+    let invalid = parse_config("spectrum_shape='other'\nisland_style='other'\nfullscreen_peek_ms=-3");
+    assert_eq!(invalid.spectrum_shape, "bars");
+    assert_eq!(invalid.island_style, "classic");
+    assert_eq!(invalid.fullscreen_peek_ms, 0);
 }
 
 #[test]
@@ -1516,4 +2113,17 @@ fn disk_config_and_backup_share_bounds() {
     assert_eq!(cfg.monitor_follow, "primary");
     assert_eq!(cfg.accent_color, DynaisConfig::default().accent_color);
     assert_eq!(cfg.bg_opacity, DynaisConfig::default().bg_opacity);
+}
+
+#[test]
+fn glass_is_opt_in_and_preserves_retired_palette() {
+    let old = parse_config("bg_color='#0f172a'\naccent_color='#38bdf8'\ntext_color='#f1f5f9'\nbg_opacity=0.82");
+    assert!(!old.liquid_glass);
+    assert_eq!(old.active_palette(), ["#0f172a", "#38bdf8", "#f1f5f9"]);
+    assert!((old.active_opacity() - 0.82).abs() < 0.001);
+    let enabled = parse_config("liquid_glass=true");
+    assert!(enabled.liquid_glass);
+    let config = serde_json::to_value(enabled).unwrap();
+    assert!(validate_and_sanitize_config(&config).liquid_glass);
+    assert!(!parse_config("liquid_glass='bad'").liquid_glass);
 }

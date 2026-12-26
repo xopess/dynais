@@ -1,4 +1,4 @@
-//! A single one-shot deadline including suspend time. No periodic wakeups.
+//! One blocking wait for independent update and calendar deadlines. No periodic wakeups.
 use super::*;
 use dynais_core::config::{cache_dir, replace_config_file, DynaisConfig};
 use std::{os::fd::OwnedFd, sync::OnceLock};
@@ -37,6 +37,10 @@ pub fn start(eng: Arc<DynaisEngine>) {
             return;
         }
         let _timer = unsafe { OwnedFd::from_raw_fd(fd) };
+        let calendar_fd = unsafe {
+            libc::timerfd_create(libc::CLOCK_REALTIME, libc::TFD_CLOEXEC | libc::TFD_NONBLOCK)
+        };
+        let _calendar = (calendar_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(calendar_fd) });
         let path = cache_dir().join("last_update_check");
         let mut last = fs::read_to_string(&path)
             .ok()
@@ -68,12 +72,30 @@ pub fn start(eng: Arc<DynaisEngine>) {
             if unsafe { libc::timerfd_settime(fd, 0, &deadline, std::ptr::null_mut()) } != 0 {
                 return;
             }
-            let mut fds = [boundary::stop_fd(), wake, fd].map(|fd| libc::pollfd {
+            // Calendar events use absolute civil time. Reading ECANCELED after
+            // a clock correction also returns to the top and recomputes dates.
+            let next = eng.calendar_deadline(now as i64).into_iter().chain(eng.weather_deadline(now as i64)).min();
+            deadline.it_value.tv_sec = next.unwrap_or_default() as _;
+            let armed = calendar_fd >= 0
+                && unsafe {
+                    libc::timerfd_settime(
+                        calendar_fd,
+                        libc::TFD_TIMER_ABSTIME | libc::TFD_TIMER_CANCEL_ON_SET,
+                        &deadline,
+                        std::ptr::null_mut(),
+                    )
+                } == 0;
+            let timeout = if armed {
+                -1
+            } else {
+                next.map_or(-1, |ts| (ts - now as i64).clamp(1, 86_400) as i32 * 1000)
+            };
+            let mut fds = [boundary::stop_fd(), wake, fd, calendar_fd].map(|fd| libc::pollfd {
                 fd,
                 events: libc::POLLIN,
                 revents: 0,
             });
-            let n = unsafe { libc::poll(fds.as_mut_ptr(), 3, -1) };
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
             if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }

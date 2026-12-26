@@ -1,5 +1,6 @@
 extern "C" void rust_shutdown() noexcept;
 #include "bridge_shim.h"
+#include "studio.h"
 
 #ifdef DYNAIS_HAVE_OUTPUT_ORDER
 #include "output_order.h"
@@ -7,11 +8,18 @@ extern "C" void rust_shutdown() noexcept;
 
 #include <QCache>
 #include "../../bridge_lifetime.h"
+#include "../../icon_provider.h"
 #include <QLibrary>
+#include <QPainterPath>
 #ifdef DYNAIS_HAVE_XCB
 #include <xcb/xcb.h>
 #endif
 #include <memory>
+#include <chrono>
+#include "live_desktop.h"
+#include "lyric_strip.h"
+#include "productivity.h"
+#include <QTimeZone>
 #include <QDateTime>
 #include <QDir>
 #include <QSaveFile>
@@ -23,6 +31,11 @@ extern "C" void rust_shutdown() noexcept;
 #include <QClipboard>
 #include <QColor>
 #include <QCoreApplication>
+#include <QPalette>
+#include <QStyleHints>
+#include <QDesktopServices>
+#include <QRegularExpression>
+#include <QJsonArray>
 #include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
@@ -140,7 +153,13 @@ public:
         if (!url.isLocalFile()) return {};
         const int edge = requestedSize.isEmpty() ? 96 : requestedSize.width();
         const QImage thumb = readCover(url.toLocalFile(), edge).rounded;
-        if (thumb.isNull()) return {};
+        if (thumb.isNull()) {
+            // A browser can unlink temporary artwork between lookup and decode.
+            QImage empty(1, 1, QImage::Format_ARGB32_Premultiplied);
+            empty.fill(Qt::transparent);
+            if (size) *size = empty.size();
+            return empty;
+        }
         if (size) *size = QSize(edge, edge);
         return thumb.width() == edge ? thumb : thumb.scaled(edge, edge, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
     }
@@ -249,12 +268,32 @@ void DynaisQtBridge::refreshMutterRate() {
     });
 }
 
+bool DynaisQtBridge::autoLight() const {
+    if (!autoTheme()) {
+        const QColor c(strProp(QStringLiteral("bgColor"), QStringLiteral("#0d0e13")));
+        if (!c.isValid()) return false;
+        const auto ch = [](double v) { return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); };
+        const double lum = 0.2126 * ch(c.redF()) + 0.7152 * ch(c.greenF()) + 0.0722 * ch(c.blueF());
+        return lum > 0.42;
+    }
+#if QT_VERSION >= QT_VERSION_CHECK(6,5,0)
+    const auto scheme=QGuiApplication::styleHints()->colorScheme();
+    if(scheme!=Qt::ColorScheme::Unknown) return scheme==Qt::ColorScheme::Light;
+#endif
+    return QGuiApplication::palette().color(QPalette::Window).lightness()>127;
+}
+
 DynaisQtBridge::DynaisQtBridge(void *rustCtx, bool useLayerShell, QObject *parent)
     : QObject(parent), m_rust(rustCtx), m_useLayerShell(useLayerShell) {
     m_gamescopeInputWatchdog.setSingleShot(true);
     connect(&m_gamescopeInputWatchdog, &QTimer::timeout, this, &DynaisQtBridge::stopGamescopeInput);
     updateScreenRefreshRate();
     if (auto *app = qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
+#if QT_VERSION >= QT_VERSION_CHECK(6,5,0)
+        connect(app->styleHints(),&QStyleHints::colorSchemeChanged,this,[this]{if(autoTheme())emit configChanged();});
+#else
+        connect(app,&QGuiApplication::paletteChanged,this,[this]{if(autoTheme())emit configChanged();});
+#endif
         auto watch = [this](QScreen *scr) {
             if (!scr) return;
             connect(scr, &QScreen::refreshRateChanged, this, &DynaisQtBridge::updateScreenRefreshRate, Qt::UniqueConnection);
@@ -541,6 +580,8 @@ void DynaisQtBridge::applyPatch(uint32_t sigMask, int taskSwitchDir, const QByte
             auto patch = doc.object().toVariantMap();
             // A queued worker result can arrive after a newer synchronous
             // keystroke or dismissal even when Rust validated its generation.
+            if (patch.contains("timing") && patch.value("timing").toMap().value("revision").toULongLong()
+                    < timing().value("revision").toULongLong()) patch.remove("timing");
             const auto generation = patch.constFind("searchGeneration");
             if (generation != patch.cend()) {
                 const auto current = m_props.value("searchGeneration").toULongLong();
@@ -574,6 +615,9 @@ void DynaisQtBridge::applyPatch(uint32_t sigMask, int taskSwitchDir, const QByte
     if (hasChanged(&DynaisQtBridge::shortcutsChanged)) emit shortcutsChanged();
     if (hasChanged(&DynaisQtBridge::ccLayoutChanged)) emit ccLayoutChanged();
     if (hasChanged(&DynaisQtBridge::systemChanged)) emit systemChanged();
+    if (hasChanged(&DynaisQtBridge::pulseCaptureChanged)) emit pulseCaptureChanged();
+    if (hasChanged(&DynaisQtBridge::toolsChanged)) emit toolsChanged();
+    if (hasChanged(&DynaisQtBridge::timingChanged)) emit timingChanged();
     if (hasChanged(&DynaisQtBridge::progressChanged)) emit progressChanged();
     if (hasChanged(&DynaisQtBridge::mediaChanged)) emit mediaChanged();
     if (hasChanged(&DynaisQtBridge::mediaProgressChanged)) emit mediaProgressChanged();
@@ -607,6 +651,7 @@ void DynaisQtBridge::applyPatch(uint32_t sigMask, int taskSwitchDir, const QByte
 namespace {
 QMutex mediaNamesMutex;
 QStringList mediaNames;
+QHash<QString, QString> mediaOwners;
 bool mediaNamesKnown = false;
 constexpr int periodicTimer = 3;
 constexpr int mediaRefreshTimer = 13;
@@ -649,7 +694,12 @@ void DynaisQtBridge::mediaOwnerChanged(const QString &name, const QString &, con
     {
         QMutexLocker guard(&mediaNamesMutex);
         mediaNames.removeAll(name);
-        if (!owner.isEmpty()) mediaNames.append(name);
+        if (owner.isEmpty()) {
+            mediaOwners.remove(name);
+        } else {
+            mediaNames.append(name);
+            mediaOwners.insert(name, owner);
+        }
     }
     syncMediaTimer();
     mediaUpdated();
@@ -694,6 +744,12 @@ void DynaisQtBridge::callRust(const char *method, const QVariantList &args) {
     if (!m_rust) return;
     QByteArray json = QJsonDocument(QJsonArray::fromVariantList(args)).toJson(QJsonDocument::Compact);
     rust_dynais_on_slot(m_rust, method, json.constData());
+    if (std::strcmp(method, "submitSudoPassword") == 0) {
+        // The FFI parser has consumed this buffer. Do not leave our UTF-8
+        // copy in the allocator until the next allocation.
+        volatile char *p = json.data();
+        for (qsizetype i = 0; i < json.size(); ++i) p[i] = 0;
+    }
 }
 
 static void collectAndTrimQmlCache() {
@@ -710,6 +766,24 @@ void DynaisQtBridge::trimClosedCenter() {
             collectAndTrimQmlCache();
         }
     });
+}
+
+void DynaisQtBridge::setGlassBlur(const QRectF &bounds, qreal radius) {
+    if (!m_window) return;
+    const auto platform = QGuiApplication::platformName();
+    if (!platform.startsWith(QStringLiteral("wayland")) && platform != QStringLiteral("xcb")) return;
+    // Keep KF6 optional on non-KDE installations. This is the Linux C++ ABI
+    // for KWindowEffects::enableBlurBehind(QWindow*, bool, const QRegion&).
+    using BlurBehind = void (*)(QWindow *, bool, const QRegion &);
+    static QLibrary effects(QStringLiteral("libKF6WindowSystem.so.6"));
+    static const auto blur = reinterpret_cast<BlurBehind>(
+        effects.resolve("_ZN14KWindowEffects16enableBlurBehindEP7QWindowbRK7QRegion"));
+    if (!blur) return;
+    QPainterPath path;
+    if (!bounds.isEmpty()) path.addRoundedRect(bounds, radius, radius);
+    const QRegion region(path.toFillPolygon().toPolygon());
+    // An enabled empty region would blur the entire transparent overlay.
+    blur(m_window, !region.isEmpty(), region);
 }
 
 void DynaisQtBridge::setInputRegion(int x, int y, int w, int h) {
@@ -903,6 +977,13 @@ void DynaisQtBridge::onGnomePowerPropsChanged(const QString &iface, const QVaria
 void DynaisQtBridge::setSearchQuery(const QString &q) { callRust("setSearchQuery", {q}); }
 void DynaisQtBridge::clearSearch() { callRust("clearSearch"); }
 void DynaisQtBridge::executeSearchResult(const QString &cmd) { callRust("executeSearchResult", {cmd}); }
+void DynaisQtBridge::progressAction(const QString &key, uint ticket, const QString &action) {
+    callRust("progressAction", {key, ticket, action});
+}
+void DynaisQtBridge::copyShelfFile(const QString &source, const QString &target,
+                                   const QString &sourceId, const QString &targetId) {
+    callRust("copyShelfFile", {source, target, sourceId, targetId});
+}
 void DynaisQtBridge::swapActiveTask() { callRust("swapActiveTask"); }
 void DynaisQtBridge::cycleTask(int delta) { callRust("cycleTask", {delta}); }
 void DynaisQtBridge::selectTask(const QString &key) { callRust("selectTask", {key}); }
@@ -916,12 +997,61 @@ void DynaisQtBridge::setAppNotifRule(const QString &appKey, const QString &appLa
 }
 void DynaisQtBridge::invokeCurrentNotificationAction(const QString &actionKey) { callRust("invokeCurrentNotificationAction", {actionKey}); }
 void DynaisQtBridge::activateCurrentNotification() { callRust("activateCurrentNotification"); }
+void DynaisQtBridge::replyHistory(int id,const QString &text){callRust("replyHistory",{id,text});}
+QString DynaisQtBridge::notificationLink(const QString &body) const {
+    static const QRegularExpression link(QStringLiteral(R"rx(https?://[^\s<>"']+)rx"),QRegularExpression::CaseInsensitiveOption);
+    QString value=link.match(body).captured();
+    while (!value.isEmpty() && QStringLiteral(".,;!?").contains(value.back())) value.chop(1);
+    if (value.isEmpty() || value.size()>4096) return {};
+    const QUrl url(value,QUrl::StrictMode);
+    if (!url.isValid() || url.host().isEmpty() || !url.userInfo().isEmpty() ||
+        (url.scheme()!="http" && url.scheme()!="https")) return {};
+    return url.toString(QUrl::FullyEncoded);
+}
+void DynaisQtBridge::openNotificationLink(const QString &body){
+    const auto link=notificationLink(body);
+    if (!link.isEmpty()) QDesktopServices::openUrl(QUrl(link,QUrl::StrictMode));
+}
+static bool ownsDesktopId(const QString &app,const QString &owner){
+    static const QRegularExpression valid(QStringLiteral(R"(^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)+$)"));
+    if (!owner.startsWith(':') || app.size()>255 || !valid.match(app).hasMatch()) return false;
+    auto *bus=QDBusConnection::sessionBus().interface();
+    return bus && bus->serviceOwner(app).value()==owner;
+}
+extern "C" bool qt_notification_owner(const uint8_t *app,size_t n,const uint8_t *owner,size_t m) noexcept try{
+    return ownsDesktopId(QString::fromUtf8(reinterpret_cast<const char*>(app),n),QString::fromUtf8(reinterpret_cast<const char*>(owner),m));
+}catch(...){return false;}
+extern "C" void qt_notification_reply(const uint8_t *json,size_t n) noexcept try{
+    const auto args=QJsonDocument::fromJson(QByteArray::fromRawData(reinterpret_cast<const char*>(json),n)).array();
+    if(args.size()!=5) return;
+    QString app=args[0].toString();
+    const QString owner=args[1].toString();
+    if(!ownsDesktopId(app,owner)) return;
+    auto msg=QDBusMessage::createMethodCall(owner,QStringLiteral("/")+app.replace('.','/').replace('-','_'),
+        QStringLiteral("org.freedesktop.Application"),QStringLiteral("ActivateAction"));
+    msg.setAutoStartService(false);
+    msg<<args[2].toString()<<QVariantList{args[3].toString(),args[4].toString()}<<QVariantMap{};
+    QDBusConnection::sessionBus().send(msg);
+}catch(...){}
 void DynaisQtBridge::invokeHistoryNotificationAction(int histId, const QString &actionKey) { callRust("invokeHistoryNotificationAction", {histId, actionKey}); }
 void DynaisQtBridge::activateHistoryNotification(int histId) { callRust("activateHistoryNotification", {histId}); }
 void DynaisQtBridge::removeNotification(int notifId) { callRust("removeNotification", {notifId}); }
 void DynaisQtBridge::clearNotifications() { callRust("clearNotifications"); }
 void DynaisQtBridge::submitSudoPassword(const QString &password) { callRust("submitSudoPassword", {password}); }
 void DynaisQtBridge::cancelSudoPrompt() { callRust("cancelSudoPrompt"); }
+
+#include <QTimeZone>
+extern "C" bool qt_calendar_local(const uint8_t *raw, const char *zone, uint8_t *out) noexcept try {
+    const QTimeZone tz{QByteArray(zone)};
+    if (!tz.isValid()) return false;
+    const auto input = QString::fromLatin1(reinterpret_cast<const char *>(raw), 15);
+    const QDateTime dt(QDate::fromString(input.left(8), "yyyyMMdd"), QTime::fromString(input.right(6), "hhmmss"), tz);
+    if (!dt.isValid()) return false;
+    const auto local = dt.toLocalTime().toString("yyyy-MM-dd hh:mm").toLatin1();
+    if (local.size() != 16) return false;
+    std::copy_n(local.constData(), 16, out);
+    return true;
+} catch (...) { return false; }
 
 void DynaisQtBridge::calChangeMonth(int delta) { callRust("calChangeMonth", {delta}); }
 void DynaisQtBridge::calSelectDate(const QString &dateStr) { callRust("calSelectDate", {dateStr}); }
@@ -1004,6 +1134,22 @@ void DynaisQtBridge::toggleAirplaneMode() { callRust("toggleAirplaneMode"); }
 void DynaisQtBridge::toggleDnd() { callRust("toggleDnd"); }
 
 void DynaisQtBridge::setTaskManagerActive(bool active) { callRust("setTaskManagerActive", {active}); }
+void DynaisQtBridge::taskSearch(const QString &query){callRust("taskSearch",{query});}
+void DynaisQtBridge::taskLocation(const QString &path){
+    if(!QDir::isAbsolutePath(path)) return;
+    for(const auto &task: taskList()){
+        if(task.toMap().value("executable").toString()!=path) continue;
+        auto msg=QDBusMessage::createMethodCall("org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1","org.freedesktop.FileManager1","ShowItems");
+        msg<<QStringList{QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded)}<<QString();
+        auto *watcher=new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(msg),this);
+        connect(watcher,&QDBusPendingCallWatcher::finished,this,[watcher,path]{
+            watcher->deleteLater();
+            if(watcher->isError()) QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+        });
+        return;
+    }
+}
 void DynaisQtBridge::setTaskSort(const QString &sortKey) { callRust("setTaskSort", {sortKey}); }
 void DynaisQtBridge::refreshTaskManager() { callRust("refreshTaskManager"); }
 void DynaisQtBridge::taskAction(const QString &pidsCsv, const QString &action) { callRust("taskAction", {pidsCsv, action}); }
@@ -1126,6 +1272,46 @@ void qt_focus_point(int x, int y, bool nativePixels) noexcept try {
     }, Qt::QueuedConnection);
 } catch (...) {}
 
+void qt_cards_changed(bool widgets, const uint8_t *data, size_t len) noexcept try {
+    dynais::Lease lease;
+    if (!lease.valid || !g_bridge || !data || len > 65536) return;
+    // Coalesce bursts of IPC updates while the scene thread is busy.
+    static std::mutex mutex;
+    static QByteArray pending[2];
+    std::lock_guard lock(mutex);
+    const bool queued = !pending[widgets].isEmpty();
+    pending[widgets] = QByteArray(reinterpret_cast<const char *>(data), qsizetype(len));
+    if (queued) return;
+    QMetaObject::invokeMethod(g_bridge, [widgets] {
+        QByteArray bytes;
+        {
+            std::lock_guard lock(mutex);
+            bytes.swap(pending[widgets]);
+        }
+        if (g_bridge)
+            emit g_bridge->cardsChanged(widgets, QJsonDocument::fromJson(bytes).array().toVariantList());
+    }, Qt::QueuedConnection);
+} catch (...) {}
+
+void qt_watch_event(uint64_t id, const uint8_t *name, size_t len, uint8_t kind, uint8_t code, uint64_t elapsed) noexcept try {
+    dynais::Lease lease;
+    if (!lease.valid || !g_bridge || !name || len > 96 || kind > 4) return;
+    const auto label = QString::fromUtf8(reinterpret_cast<const char *>(name), len);
+    QMetaObject::invokeMethod(g_bridge, [id, label, kind, code, elapsed] {
+        if (g_bridge) emit g_bridge->watchEvent(id, label, kind, code, elapsed);
+    }, Qt::QueuedConnection);
+} catch (...) {}
+
+void qt_phone_event(const uint8_t *owner, size_t n, const uint8_t *device, size_t m, bool call) noexcept try {
+    dynais::Lease lease;
+    if (!lease.valid || !g_bridge || !owner || !device || n > 128 || m > 160) return;
+    const auto service = QString::fromUtf8(reinterpret_cast<const char *>(owner), n);
+    const auto id = QString::fromUtf8(reinterpret_cast<const char *>(device), m);
+    QMetaObject::invokeMethod(g_bridge, [service, id, call] {
+        if (g_bridge) emit g_bridge->phoneEvent(service, id, call);
+    }, Qt::QueuedConnection);
+} catch (...) {}
+
 void qt_bridge_push_patch(uint32_t sig_mask, int task_switch_dir, const char *json_ptr, size_t json_len) noexcept try {
     dynais::Lease lease;
     if (!lease.valid) return;
@@ -1179,6 +1365,40 @@ void qt_bridge_stop_timer(int timer_id) noexcept try {
         );
     }
 } catch (...) { return; }
+
+// Worker-only lookup. Never change the process timezone.
+size_t qt_zone_time(const char *query, int64_t epoch, char *out, size_t cap) noexcept try {
+    if (!query || !out || !cap) return 0;
+    auto name = QString::fromUtf8(query).trimmed().toLower();
+    if (name.endsWith(" time") || name.endsWith(" saat")) name.chop(5);
+    else if (name != "utc" && name != "gmt") return 0;
+    name.replace("i̇","i").replace(' ', '_');
+    if (name == "nyc") name = "new_york";
+    if (name == "londra") name = "london";
+    if (name == "san_francisco") name = "los_angeles";
+    if (name == "delhi" || name == "mumbai") name = "kolkata";
+    if (name == "beijing") name = "shanghai";
+    QByteArray id;
+    if (name == "utc" || name == "gmt") id = "UTC";
+    else {
+        const auto key = name.toUtf8();
+        static const auto zones = QTimeZone::availableTimeZoneIds();
+        for (const auto &z : zones) {
+            if (z.toLower() == key) { id = z; break; }
+            if (z.toLower().endsWith("/" + key)) {
+                if (!id.isEmpty()) return 0;
+                id = z;
+            }
+        }
+    }
+    if (id.isEmpty()) return 0;
+    const auto tz = id == "UTC" ? QTimeZone::utc() : QTimeZone(id);
+    if (!tz.isValid()) return 0;
+    const auto value = QDateTime::fromSecsSinceEpoch(epoch, tz).toString(QStringLiteral("yyyy-MM-dd HH:mm ")).toUtf8() + id;
+    if (size_t(value.size()) >= cap) return 0;
+    std::memcpy(out, value.constData(), value.size());
+    return size_t(value.size());
+} catch (...) { return 0; }
 
 void qt_set_clipboard_text(const char *txt_utf8) noexcept try {
     dynais::Lease lease;
@@ -1530,6 +1750,23 @@ bool qt_set_brightness(bool kde, int value) noexcept try {
     return bus.call(set, QDBus::Block, 600).type() == QDBusMessage::ReplyMessage;
 } catch (...) { return false; }
 
+bool qt_handoff(const char *previous, const char *target) noexcept try {
+    dynais::Lease lease;
+    if(!lease.valid) return false;
+    auto send=[](const char *owner, const char *method){
+        if(!owner || *owner!=':')return false;
+        auto msg=QDBusMessage::createMethodCall(QString::fromUtf8(owner),"/org/mpris/MediaPlayer2",
+                                               "org.mpris.MediaPlayer2.Player",QString::fromLatin1(method));
+        msg.setAutoStartService(false);
+        return QDBusConnection::sessionBus().call(msg,QDBus::Block,1200).type()==QDBusMessage::ReplyMessage;
+    };
+    const bool pause=previous && *previous;
+    if(pause && !send(previous,"Pause"))return false;
+    if(send(target,"Play"))return true;
+    if(pause)send(previous,"Play");
+    return false;
+} catch (...) {return false;}
+
 void qt_send_mpris_method(const char *service, const char *method) noexcept try {
     dynais::Lease lease;
     if (!lease.valid) return;
@@ -1590,21 +1827,39 @@ size_t qt_mpris_poll_json(bool fetch_pos, char *out_buf, size_t out_cap, bool ca
         const auto playerIface = QStringLiteral("org.mpris.MediaPlayer2.Player");
         const auto rootIface = QStringLiteral("org.mpris.MediaPlayer2");
         QString owner;
+        // A GetAll reply can omit its sender, and some players only serve
+        // individual properties. Resolve once on the media worker and follow
+        // NameOwnerChanged to keep a snapshot tied to one player instance.
+        {
+            QMutexLocker guard(&mediaNamesMutex);
+            owner = mediaOwners.value(srv);
+        }
+        if (owner.isEmpty()) {
+            auto reply = bus.interface()->serviceOwner(srv);
+            if (reply.isValid()) {
+                owner = reply.value();
+                QMutexLocker guard(&mediaNamesMutex);
+                if (mediaNamesKnown && mediaNames.contains(srv) && !mediaOwners.contains(srv))
+                    mediaOwners.insert(srv, owner);
+            }
+        }
+        const auto destination = owner.isEmpty() ? srv : owner;
         const auto getAll = [&](const QString &iface) {
-            auto msg = QDBusMessage::createMethodCall(srv, path, QStringLiteral("org.freedesktop.DBus.Properties"),
+            auto msg = QDBusMessage::createMethodCall(destination, path, QStringLiteral("org.freedesktop.DBus.Properties"),
                                                        QStringLiteral("GetAll"));
             msg << iface;
             const auto reply = bus.call(msg, QDBus::Block, 600);
-            if (iface==playerIface && reply.type()==QDBusMessage::ReplyMessage)
-                owner=reply.service();
+            if (owner.isEmpty() && iface == playerIface && reply.type() == QDBusMessage::ReplyMessage)
+                owner = reply.service();
             return reply.type() == QDBusMessage::ReplyMessage ? decodeDbusVarMap(reply.arguments().value(0)) : QVariantMap();
         };
         const auto property = [&](const QVariantMap &values, const QString &iface, const QString &key) {
             // Some players expose a property through Get only.
             const auto it = values.constFind(key);
-            return it != values.cend() ? unwrapDbusVariant(*it) : dbusGetProperty(bus, srv, path, iface, key);
+            return it != values.cend() ? unwrapDbusVariant(*it) : dbusGetProperty(bus, destination, path, iface, key);
         };
         const auto player = getAll(playerIface);
+        auto stamp = std::chrono::steady_clock::now();
         const auto status = property(player, playerIface, QStringLiteral("PlaybackStatus")).toString();
         if (status.isEmpty()) queryFailed=true;
         if (status != QLatin1String("Playing") && status != QLatin1String("Paused")) continue;
@@ -1638,7 +1893,10 @@ size_t qt_mpris_poll_json(bool fetch_pos, char *out_buf, size_t out_cap, bool ca
         qint64 lenUs = unwrapDbusVariant(meta.value(QStringLiteral("mpris:length"))).toLongLong();
         qint64 posUs = 0;
         if (fetch_pos) {
-            posUs = property(player, playerIface, QStringLiteral("Position")).toLongLong();
+            bool valid = false;
+            posUs = property(player, playerIface, QStringLiteral("Position")).toLongLong(&valid);
+            if (!player.contains(QStringLiteral("Position"))) stamp = std::chrono::steady_clock::now();
+            if (!valid) posUs = -1;
         }
 
         QJsonObject obj;
@@ -1665,6 +1923,10 @@ size_t qt_mpris_poll_json(bool fetch_pos, char *out_buf, size_t out_cap, bool ca
         obj.insert(QStringLiteral("art_url"), artUrl);
         obj.insert(QStringLiteral("track_id"), trackId.left(4096));
         obj.insert(QStringLiteral("len_us"), static_cast<qint64>(std::max<qint64>(0, lenUs)));
+        obj.insert(QStringLiteral("album"), unwrapDbusVariant(meta.value(QStringLiteral("xesam:album"))).toString().left(4096));
+        obj.insert(QStringLiteral("rate"), unwrapDbusVariant(player.value(QStringLiteral("Rate"), 1.0)).toDouble());
+        obj.insert(QStringLiteral("stamp"), fetch_pos && posUs >= 0 ?
+                   qint64(std::chrono::duration_cast<std::chrono::microseconds>(stamp.time_since_epoch()).count()) : qint64(0));
         obj.insert(QStringLiteral("pos_us"), static_cast<qint64>(std::max<qint64>(0, posUs)));
         arr.append(obj);
     }
@@ -2688,8 +2950,7 @@ int qt_run_daemon_app(
     char **argv,
     const char *version_utf8,
     void *rust_ctx,
-    const char *initial_json_ptr,
-    size_t initial_json_len,
+    dynais::InitialJson snapshot,
     bool use_layer_shell,
     int wake,
     void (*on_ready_cb)(void *)
@@ -2704,8 +2965,10 @@ int qt_run_daemon_app(
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
     }
 
-    auto initial=dynais::copyBytes(initial_json_ptr, initial_json_len);
+    auto initial=snapshot.copy();
     if(!initial || initial->isEmpty() || argc<=0 || !argv || argv[argc]) return 1;
+    dynais::installPortalDiagnostics();
+    QGuiApplication::setDesktopFileName(QStringLiteral("dev.dynais.Overlay"));
     QGuiApplication app(argc, argv);
     dynais::observeShutdown(app,wake);
     // KWin can close the layer surface when its output becomes a mirror.
@@ -2719,20 +2982,44 @@ int qt_run_daemon_app(
     }
     QPixmapCache::setCacheLimit(4096);
     app.setApplicationName(QStringLiteral("dynais"));
-    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : "4.0.0"));
-    app.setDesktopFileName(QStringLiteral("dev.dynais.Overlay"));
+    app.setApplicationVersion(QString::fromUtf8(version_utf8 ? version_utf8 : ""));
 
     DynaisQtBridge bridge(rust_ctx, use_layer_shell);
     g_bridge = &bridge;
     bridge.applyPatch(0, 0, *initial);
     initial.reset();
 
+    LiveDesktop live(bridge);
+    LyricStrip lyrics;
+    auto syncLyrics = [&bridge, &lyrics] {
+        const bool enabled = bridge.syncedLyrics();
+        lyrics.update(enabled, enabled && bridge.hasMedia() ? bridge.playback() : QVariantMap{});
+    };
+    QObject::connect(&bridge, &DynaisQtBridge::mediaProgressChanged, &lyrics, syncLyrics);
+    QObject::connect(&bridge, &DynaisQtBridge::mediaChanged, &lyrics, syncLyrics);
+    QObject::connect(&bridge, &DynaisQtBridge::configChanged, &lyrics, syncLyrics);
+    syncLyrics();
+    FileShelf shelf(live);
+    QObject::connect(&shelf, &FileShelf::copyRequested, &bridge, &DynaisQtBridge::copyShelfFile);
+    ClipboardHistory clips(bridge, live);
+    Connections links(live, bridge);
+    Studio studio;
+    QObject::connect(&live,&LiveDesktop::exposureChanged,&studio,[&]{
+        if(live.isLocked()) studio.lock();
+    });
     QQmlApplicationEngine engine;
+    engine.addImageProvider(QStringLiteral("dynais-icon"), new dynais::IconProvider);
+    engine.rootContext()->setContextProperty(QStringLiteral("Studio"), &studio);
     engine.addImageProvider(QStringLiteral("media-cover"), new MediaCoverProvider);
     g_qml_engine = &engine;
     struct Reset { ~Reset(){g_qml_engine=nullptr; g_bridge=nullptr;} } reset;
     dynais::Lifetime lifetime;
     engine.rootContext()->setContextProperty(QStringLiteral("Bridge"), &bridge);
+    engine.rootContext()->setContextProperty(QStringLiteral("Live"), &live);
+    engine.rootContext()->setContextProperty(QStringLiteral("Lyrics"), &lyrics);
+    engine.rootContext()->setContextProperty(QStringLiteral("Shelf"), &shelf);
+    engine.rootContext()->setContextProperty(QStringLiteral("Clips"), &clips);
+    engine.rootContext()->setContextProperty(QStringLiteral("Links"), &links);
 
     const QUrl qmlUrl(use_layer_shell ? QStringLiteral("qrc:/dynais/main.qml")
                                     : QStringLiteral("qrc:/dynais/fallback.qml"));
@@ -2757,6 +3044,13 @@ int qt_run_daemon_app(
             }, Qt::QueuedConnection);
         }
         bridge.attachWindow(win);
+        live.setWindow(win);
+        // Startup bindings and image decoding keep temporary objects alive until the first frame.
+        QObject::connect(win, &QQuickWindow::frameSwapped, &engine, [&engine] {
+            engine.collectGarbage();
+            engine.trimComponentCache();
+            dynais::releaseStartupPages();
+        }, Qt::ConnectionType(Qt::QueuedConnection | Qt::SingleShotConnection));
     }
 
     // Native D-Bus brightness signal subscription (eliminates 6.5 MB external gdbus subprocess!)
@@ -2791,6 +3085,7 @@ int qt_run_daemon_app(
         }
     } cleanup;
     if (on_ready_cb) on_ready_cb(rust_ctx);
+    dynais::releaseStartupPages();
     return app.exec();
 } catch (...) { return 1; }
 

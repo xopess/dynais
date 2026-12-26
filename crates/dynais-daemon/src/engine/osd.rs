@@ -266,7 +266,7 @@ impl DynaisEngine {
                     let c1 = if arg1.starts_with('#') && arg1.len() >= 4 {
                         arg1.to_string()
                     } else {
-                        st.cfg.accent_color.clone()
+                        st.cfg.active_palette()[1].to_owned()
                     };
                     let c2 = if arg2.starts_with('#') && arg2.len() >= 4 {
                         arg2.to_string()
@@ -299,7 +299,7 @@ impl DynaisEngine {
                     });
                     let glow = st.cfg.dnd_glow_effect != "none";
                     if glow {
-                        st.dnd_glow_color1 = st.cfg.accent_color.clone();
+                        st.dnd_glow_color1 = st.cfg.active_palette()[1].to_owned();
                         st.dnd_glow_color2 = "#cba6f7".to_string();
                     }
                     if !st.can_show_notification_popup() {

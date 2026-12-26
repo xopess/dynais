@@ -11,24 +11,34 @@ Item {
     property bool fontStrikeout: false
     property string fontFamily: hostWindow.defaultFontFamily
     property int horizontalAlignment: Text.AlignLeft
+    readonly property real origin: Bridge.rtl && shouldAnimate ? width - metrics.advanceWidth : 0
+    readonly property real end: Bridge.rtl ? 0 : -travelPx
 
-    implicitWidth: mqTxt.implicitWidth
+    // Measure independently. Changing elide or width from implicitWidthChanged
+    // can re-enter Qt's line layout while it is still shaping the text.
+    TextMetrics {
+        id: metrics
+        font: mqTxt.font
+        text: mqTxt.text
+    }
+    implicitWidth: metrics.advanceWidth
     implicitHeight: mqTxt.implicitHeight
     height: mqTxt.implicitHeight
     clip: mq.overflows
 
-    readonly property real travelPx: Math.max(0, mqTxt.implicitWidth - mq.width + 4 * hostWindow.s)
-    readonly property bool overflows: mq.visible && mq.width > 6 && (mqTxt.implicitWidth > mq.width + 1.5)
+    readonly property real travelPx: Math.max(0, metrics.advanceWidth - mq.width + 4 * hostWindow.s)
+    readonly property bool overflows: mq.visible && mq.width > 6 && (metrics.advanceWidth > mq.width + 1.5)
     readonly property bool shouldAnimate: mq.overflows
         && !Bridge.reduceMotion
-        && hostWindow.mode !== "hidden"
+        && hostWindow.effectsVisible && Live.exposed && hostWindow.mode !== "hidden"
         && !hostWindow.fsMasked
 
     Text {
+        textFormat: Text.PlainText
         id: mqTxt
-        x: 0
+        x: mq.origin
         y: Math.round((mq.height - implicitHeight) * 0.5)
-        width: mq.overflows ? implicitWidth : mq.width
+        width: mq.shouldAnimate ? Math.ceil(metrics.advanceWidth) : Math.max(0, mq.width)
         text: mq.text
         color: mq.color
         font.family: mq.fontFamily
@@ -42,15 +52,15 @@ Item {
 
     SequentialAnimation {
         id: mqAnim
-        running: mq.shouldAnimate
+        running: false
         loops: Animation.Infinite
 
         PauseAnimation { duration: 1100 }
         NumberAnimation {
             target: mqTxt
             property: "x"
-            from: 0
-            to: -mq.travelPx
+            from: mq.origin
+            to: mq.end
             duration: Math.max(900, Math.round((mq.travelPx / Math.max(12, 28 * hostWindow.s)) * 1000))
             easing.type: Easing.InOutSine
         }
@@ -58,27 +68,20 @@ Item {
         NumberAnimation {
             target: mqTxt
             property: "x"
-            from: -mq.travelPx
-            to: 0
+            from: mq.end
+            to: mq.origin
             duration: Math.max(800, Math.round((mq.travelPx / Math.max(12, 34 * hostWindow.s)) * 1000))
             easing.type: Easing.InOutSine
         }
     }
 
-    onTextChanged: {
-        mqTxt.x = 0;
-        if (mq.shouldAnimate) {
-            mqAnim.restart();
-        }
+    function restartScroll() {
+        mqAnim.stop()
+        mqTxt.x = mq.origin
+        if (mq.shouldAnimate) mqAnim.start()
     }
-    onShouldAnimateChanged: {
-        if (!mq.shouldAnimate) {
-            mqTxt.x = 0;
-        }
-    }
-    onWidthChanged: {
-        if (!mq.overflows) {
-            mqTxt.x = 0;
-        }
-    }
+    onTextChanged: Qt.callLater(restartScroll)
+    onShouldAnimateChanged: Qt.callLater(restartScroll)
+    onOriginChanged: Qt.callLater(restartScroll)
+    onWidthChanged: Qt.callLater(restartScroll)
 }

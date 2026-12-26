@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "4.1.0"
+version = "5.0.0-beta.1"
 edition = "2021"
 license = "MIT"
 
@@ -17,4 +17,14 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "unwind"
+strip = "symbols"
+
+# Limit resident code in the two Qt frontends, including the C++ bridges.
+# Keep the workspace speed profile for libraries and the command-line client.
+[profile.release.package.dynais-daemon]
+opt-level = "s"
+strip = "symbols"
+
+[profile.release.package.dynais-settings]
+opt-level = "s"
 strip = "symbols"

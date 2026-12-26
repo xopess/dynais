@@ -22,8 +22,11 @@ impl DynaisEngine {
                 stop_qt_timer(TIMER_TM_DEBOUNCE);
                 stop_qt_timer(TIMER_TM_WARMUP);
                 stop_qt_timer(TIMER_TM_LIVE);
-                let changed = !st.task_list.is_empty() || st.net_total_text != "—";
+                let changed = !st.task_list.is_empty() || !st.gpu_text.is_empty() || st.net_total_text != "—";
+                st.tm_pending = false;
                 st.task_list = Vec::new();
+                st.task_query.clear();
+                st.gpu_text.clear();
                 st.net_total_text = "—".into();
                 changed
             }
@@ -51,17 +54,27 @@ impl DynaisEngine {
     }
 
     pub(super) fn poll_task_manager_async(self: &Arc<Self>) {
-        let (sort_key, session, lang) = {
+        let (sort_key, session, lang, query) = {
             let mut st = self.state.state_guard();
-            if st.tm_busy || !st.tm_active || st.mode != "control_center" {
+            if !st.tm_active || st.mode != "control_center" {
+                return;
+            }
+            if st.tm_busy {
+                st.tm_pending = true;
                 return;
             }
             st.tm_busy = true;
-            (st.task_sort.clone(), st.tm_session, st.cfg.language.clone())
+            st.tm_pending = false;
+            (
+                st.task_sort.clone(),
+                st.tm_session,
+                st.cfg.language.clone(),
+                st.task_query.clone(),
+            )
         };
         let eng = Arc::clone(self);
         DESKTOP.run(move || {
-            let (mut rows, net_str) = {
+            let (mut rows, net_str, gpu) = {
                 let mut sampler = eng.tm_sampler.state_guard();
                 let current = || {
                     let st = eng.state.state_guard();
@@ -69,14 +82,14 @@ impl DynaisEngine {
                 };
                 if current() {
                     sampler.begin_session(session);
-                    let result = sampler.sample(&sort_key, &lang);
+                    let result = sampler.sample(&sort_key, &lang, &query);
                     if !current() {
                         *sampler = TaskManagerSampler::default();
                     }
                     result
                 } else {
                     *sampler = TaskManagerSampler::default();
-                    (Vec::new(), String::new())
+                    (Vec::new(), String::new(), String::new())
                 }
             };
             for r in &mut rows {
@@ -88,24 +101,33 @@ impl DynaisEngine {
                     obj.insert("iconUrl".to_string(), Value::String(ic));
                 }
             }
-            let changed = {
+            let (changed, repoll) = {
                 let mut st = eng.state.state_guard();
                 st.tm_busy = false;
-                if !st.tm_active
+                let stale = st.task_sort != sort_key || st.task_query != query || st.cfg.language != lang;
+                let repoll = st.tm_active
+                    && st.mode == "control_center"
+                    && st.tm_session == session
+                    && (std::mem::take(&mut st.tm_pending) || stale);
+                let changed = if !st.tm_active
                     || st.tm_session != session
-                    || st.cfg.language != lang
-                    || st.task_sort != sort_key
-                    || (st.task_list == rows && st.net_total_text == net_str)
+                    || stale
+                    || (st.gpu_text == gpu && st.task_list == rows && st.net_total_text == net_str)
                 {
                     false
                 } else {
                     st.task_list = rows;
+                    st.gpu_text = gpu;
                     st.net_total_text = net_str;
                     true
-                }
+                };
+                (changed, repoll)
             };
             if changed {
                 eng.emit_groups(SIG_TASK_LIST, 0);
+            }
+            if repoll {
+                eng.poll_task_manager_async();
             }
         });
     }

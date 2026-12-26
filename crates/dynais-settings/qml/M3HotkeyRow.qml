@@ -12,8 +12,8 @@ Rectangle {
     signal shortcutPicked(string sc)
 
     Layout.fillWidth: true
-    implicitHeight: Math.max(46, hotkeyLayout.implicitHeight + 8)
-    radius: 8
+    implicitHeight: Math.max(hostWindow.design.rowHeight, hotkeyLayout.implicitHeight + 8)
+    radius: Math.min(height / 2, hostWindow.design.controlRadius)
     color: hkRow.recording ? hostWindow.selectionColor : "transparent"
 
     function keyToName(key) {
@@ -76,15 +76,16 @@ Rectangle {
     RowLayout {
         id: hotkeyLayout
         anchors.fill: parent
-        anchors.leftMargin: 10
-        anchors.rightMargin: 10
-        spacing: 8
+        anchors.leftMargin: 10 * hostWindow.s
+        anchors.rightMargin: 10 * hostWindow.s
+        spacing: 8 * hostWindow.s
 
         Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
             text: hkRow.label
             color: hostWindow.textColor
-            font.pixelSize: 13
+            font.pixelSize: hostWindow.design.body
             wrapMode: Text.WordWrap
         }
 

@@ -146,45 +146,30 @@ pub fn radio_state(kind: &str) -> Option<bool> {
     enabled
 }
 
-pub fn toggle_wired() {
+pub fn set_wired(interface: &str, connected: bool) -> WifiResult {
     let adapters = Adapters::read();
-    if adapters.ethernet.is_empty() {
-        return;
+    // The network may have changed since the user pressed Connect/Disconnect.
+    if interface.is_empty() || adapters.ethernet != interface {
+        return Err("wifi_service_error");
+    }
+    if adapters.wired == connected {
+        return Ok(());
     }
     let mut cmd = if adapters.managed {
-        let Some(bin) = which_bin("nmcli") else {
-            return;
-        };
-        let mut cmd = Command::new(bin);
-        cmd.args([
-            "--wait",
-            "15",
-            "device",
-            if adapters.wired {
-                "disconnect"
-            } else {
-                "connect"
-            },
-            &adapters.ethernet,
-        ]);
+        let mut cmd = Command::new(which_bin("nmcli").ok_or("wifi_service_error")?);
+        cmd.args(["--wait", "15", "device", if connected { "connect" } else { "disconnect" }, interface]);
         cmd
     } else if let (Some(pkexec), Some(ip)) = (
         crate::distro_update::trusted("pkexec"),
         crate::distro_update::trusted("ip"),
     ) {
         let mut cmd = Command::new(pkexec);
-        cmd.arg(ip).args([
-            "link",
-            "set",
-            "dev",
-            &adapters.ethernet,
-            if adapters.wired { "down" } else { "up" },
-        ]);
+        cmd.arg(ip).args(["link", "set", "dev", interface, if connected { "up" } else { "down" }]);
         cmd
     } else {
-        return;
+        return Err("wifi_service_error");
     };
-    let _ = cmd.output();
+    nm_result(cmd.output())
 }
 
 type WifiResult = Result<(), &'static str>;

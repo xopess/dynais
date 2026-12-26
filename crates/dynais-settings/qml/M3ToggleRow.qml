@@ -1,9 +1,9 @@
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Templates as T
 import QtQuick.Layouts
 import QtQuick.Window
 
-Switch {
+T.Switch {
     required property var hostWindow
     id: toggle
     property string label: ""
@@ -12,47 +12,61 @@ Switch {
     text: label
     hoverEnabled: true
     focusPolicy: Qt.StrongFocus
-    verticalPadding: 8
-    leftPadding: 12
-    rightPadding: 12
-    spacing: 12
-    implicitHeight: Math.max(44, implicitContentHeight + topPadding + bottomPadding)
+    verticalPadding: 8 * hostWindow.s
+    leftPadding: 12 * hostWindow.s
+    rightPadding: 12 * hostWindow.s
+    spacing: 12 * hostWindow.s
+    implicitHeight: Math.max(hostWindow.design.rowHeight, implicitContentHeight + topPadding + bottomPadding)
 
     HoverHandler { cursorShape: Qt.PointingHandCursor }
 
     contentItem: Text {
-        rightPadding: toggle.indicator.width + toggle.spacing
+        textFormat: Text.PlainText
+        leftPadding: toggle.mirrored ? toggle.indicator.width + toggle.spacing : 0
+        rightPadding: toggle.mirrored ? 0 : toggle.indicator.width + toggle.spacing
         text: toggle.text
         color: hostWindow.textColor
-        font.pixelSize: 13
+        font.pixelSize: hostWindow.design.body
         verticalAlignment: Text.AlignVCenter
         wrapMode: Text.WordWrap
     }
 
     indicator: Rectangle {
-        width: 40
-        height: 22
-        x: toggle.width - width - toggle.rightPadding
+        width: hostWindow.design.switchWidth
+        height: hostWindow.design.switchHeight
+        x: toggle.mirrored ? toggle.leftPadding : toggle.width - width - toggle.rightPadding
         y: (toggle.height - height) / 2
-        radius: height / 2
-        color: toggle.checked ? hostWindow.accentColor : hostWindow.fieldColor
+        radius: hostWindow.look.win10 ? 0 : height / 2
+        color: toggle.checked ? hostWindow.look.glassTint(hostWindow.accentColor, 0.86) : (hostWindow.look.glass ? hostWindow.look.glassTrack : hostWindow.fieldColor)
         Behavior on color { enabled: !Settings.cfg.reduce_motion; ColorAnimation { duration: 140; easing.type: Easing.OutCubic } }
-        border.width: 1
-        border.color: toggle.checked ? hostWindow.accentColor : "#3a4659"
+        border.width: 1 * hostWindow.s
+        border.color: hostWindow.look.glass ? hostWindow.look.glassRim : (toggle.checked ? hostWindow.accentColor : hostWindow.design.outline)
 
         Rectangle {
-            width: 16
-            height: 16
-            x: toggle.checked ? parent.width - width - 3 : 3
+            anchors.fill: parent
+            visible: toggle.hostWindow.look.glass
+            radius: parent.radius
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: toggle.hostWindow.look.glassTopSheen }
+                GradientStop { position: 0.45; color: "transparent" }
+                GradientStop { position: 1.0; color: toggle.hostWindow.look.glassBottomSheen }
+            }
+        }
+
+        Rectangle {
+            width: hostWindow.design.knobSize
+            height: width
+            readonly property real pad: (parent.height - height) / 2
+            x: toggle.checked !== toggle.mirrored ? parent.width - width - pad : pad
             anchors.verticalCenter: parent.verticalCenter
-            radius: width / 2
-            color: toggle.checked ? "#0d1320" : "#cbd5e1"
-            Behavior on x { enabled: !Settings.cfg.reduce_motion; NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+            radius: hostWindow.look.win10 ? 0 : width / 2
+            color: toggle.checked ? hostWindow.look.inkOn(hostWindow.accentColor) : hostWindow.mutedColor
+            Behavior on x { enabled: toggle.hostWindow.motionAllowed; NumberAnimation { duration: 155; easing.type: toggle.hostWindow.look.classic ? Easing.OutBack : Easing.OutCubic; easing.overshoot: .55 } }
         }
     }
 
     background: Rectangle {
-        radius: 10
+        radius: hostWindow.design.controlRadius
         color: toggle.hovered ? hostWindow.hoverColor : "transparent"
         Behavior on color { enabled: !Settings.cfg.reduce_motion; ColorAnimation { duration: 100 } }
         border.width: toggle.visualFocus ? 1 : 0

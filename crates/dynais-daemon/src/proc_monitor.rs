@@ -1,4 +1,6 @@
 mod diag;
+mod details;
+use details::ProcessTree;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString};
@@ -20,6 +22,7 @@ const PSS_REFRESH: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub struct TaskManagerSampler {
     session: Option<u64>,
+    gpu:Option<(Instant,String)>,
     language:String,
     prev_cpu_ticks: Option<u64>,
     prev_proc: HashMap<u32, ProcessSample>,
@@ -175,6 +178,7 @@ fn memory_pct(meminfo: &str) -> Option<i32> {
 }
 
 pub fn read_battery_power_state() -> Option<(i32, bool)> {
+    if !dynais_core::hardware::hardware().has_battery { return None; }
     battery_state(Path::new("/sys/class/power_supply")).or_else(|| {
         let mut plugged = false;
         let pct = unsafe { crate::ffi::qt_upower_display(&mut plugged) };
@@ -196,9 +200,7 @@ fn battery_state(root: &Path) -> Option<(i32, bool)> {
             plugged |= number("online") == Some(1.0);
             continue;
         }
-        if (kind != "battery" && !entry.file_name().as_bytes().starts_with(b"BAT"))
-            || number("present") == Some(0.0)
-            || read("scope").is_some_and(|v|v.trim().eq_ignore_ascii_case("device")) {continue;}
+        if !dynais_core::hardware::system_battery(&path) { continue; }
         plugged |= read("status").is_some_and(|v|v.trim().eq_ignore_ascii_case("charging"));
         let pair = |now, full| Some((number(now)?, number(full).filter(|&n| n > 0.0)?));
         let (now, full, unit) = if let Some((n,f)) = pair("energy_now","energy_full") {
@@ -234,6 +236,7 @@ fn batteries_are_weighted_in_common_units() {
     let pack = |name:&str, keys:&[(&str,&str)]| {
         let dir = root.join(name);
         fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("type"), "Battery").unwrap();
         for (k,v) in keys {fs::write(dir.join(k), v).unwrap();}
     };
     pack("BAT0",&[("energy_now","10000000"),("energy_full","20000000")]);
@@ -331,18 +334,19 @@ fn read_into(path: &Path, buffer: &mut String) -> std::io::Result<()> {
     Ok(())
 }
 
-fn process_stat(text: &str) -> Option<(&str, u64, u64, u64)> {
+fn process_stat(text: &str) -> Option<(&str, u64, u64, u64, u32)> {
     let (before, fields) = text.rsplit_once(')')?;
     let comm = before.split_once('(')?.1;
     let mut fields = fields.split_whitespace();
     if fields.next()? == "Z" {
         return None;
     }
-    let utime: u64 = fields.nth(10)?.parse().ok()?; // /proc/PID/stat field 14
+    let parent:u32=fields.next()?.parse().ok()?;
+    let utime: u64 = fields.nth(9)?.parse().ok()?; // /proc/PID/stat field 14
     let stime: u64 = fields.next()?.parse().ok()?; // 15
     let start = fields.nth(6)?.parse().ok()?; // 22
     let rss = fields.nth(1)?.parse::<i64>().ok()?.max(0) as u64; // 24
-    Some((comm, start, utime.saturating_add(stime), rss))
+    Some((comm, start, utime.saturating_add(stime), rss,parent))
 }
 
 fn disk_counters(text: &str) -> Option<DiskCounters> {
@@ -359,7 +363,9 @@ impl TaskManagerSampler {
         }
     }
 
-    pub fn sample(&mut self, sort_key: &str,lang:&str) -> (Vec<Value>, String) {
+    pub fn sample(&mut self, sort_key: &str,lang:&str,query:&str) -> (Vec<Value>, String,String) {
+        let mut tree=ProcessTree::default();
+        let query=query.trim().to_lowercase();
         let desktop_apps = shared_desktop_apps(lang);
         if self.language!=lang { self.pid_meta.clear();lang.clone_into(&mut self.language); }
         let my_uid = unsafe { libc::getuid() };
@@ -402,7 +408,8 @@ impl TaskManagerSampler {
                 if read_into(&path, &mut stat).is_err() {
                     continue;
                 }
-                let Some((comm, start_ticks, cpu_ticks, rss_pages)) = process_stat(&stat) else { continue };
+                let Some((comm, start_ticks, cpu_ticks, rss_pages,parent)) = process_stat(&stat) else { continue };
+                tree.add(pid,parent,comm);
                 let previous = self.prev_proc.get(&pid).filter(|sample| sample.start_ticks == start_ticks);
                 let cpu = previous
                     .zip(elapsed_ticks)
@@ -526,7 +533,15 @@ impl TaskManagerSampler {
                 .then_with(|| key_a.cmp(key_b))
         });
 
-        let rows = items.into_iter().take(15).map(|(app_key, group)| {
+        let rows = items.into_iter().filter(|(key,g)|query.is_empty() || key.to_lowercase().contains(&query) ||
+            g.name.to_lowercase().contains(&query) || g.command.to_lowercase().contains(&query) ||
+            tree.matches(&g.pids,&query)).take(15).map(|(app_key,mut group)| {
+            group.pids.sort_unstable();
+            let pid=group.pids[0];
+            let executable=fs::read_link(format!("/proc/{pid}/exe")).ok()
+                .filter(|p| p.is_absolute() && p.is_file() && fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+                    .and_then(|s|process_stat(&s).map(|v|v.1))==Some(self.prev_proc[&pid].start_ticks))
+                .and_then(|p|p.into_os_string().into_string().ok()).unwrap_or_default();
             let pids_csv = group.pids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
             let mem_text = fmt_mem(group.memory_kib);
             json!({
@@ -534,6 +549,7 @@ impl TaskManagerSampler {
                 "app_key": app_key,
                 "cmd": group.command,
                 "pidsCsv": pids_csv,
+                "tree":tree.describe(&group.pids),"executable":executable,
                 "procCount": group.pids.len(),
                 "iconUrl": "",
                 "cpuText": group.cpu.text(|value| format!("{:.1}%", value.min(100.0))),
@@ -543,7 +559,10 @@ impl TaskManagerSampler {
             })
         }).collect();
 
-        (rows, net_total)
+        if self.gpu.as_ref().is_none_or(|(at,_)|at.elapsed()>=Duration::from_secs(3)){
+            self.gpu=Some((Instant::now(),details::gpu()));
+        }
+        (rows, net_total,self.gpu.as_ref().unwrap().1.clone())
     }
 }
 
@@ -658,7 +677,7 @@ mod metric_tests {
     #[test]
     fn process_snapshot_reads_start_ticks_and_resident_pages() {
         let stat = "42 (worker) helper) S 0 0 0 0 0 0 0 0 0 0 340 12 0 0 0 0 0 0 555 1000000 19";
-        assert_eq!(process_stat(stat), Some(("worker) helper", 555, 352, 19)));
+        assert_eq!(process_stat(stat), Some(("worker) helper", 555, 352, 19,0)));
     }
 
     #[test]

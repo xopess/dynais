@@ -8,12 +8,19 @@ Column {
     spacing: 4 * hostWindow.s
     visible: Bridge.searchResults.length > 0
 
+    Loader {
+        active: hostWindow.slashSearch
+        visible: active
+        width: srCol.width
+        sourceComponent: SlashResults { hostWindow: srCol.hostWindow }
+    }
+
     Repeater {
-        model: Bridge.searchResults
+        model: hostWindow.slashSearch ? [] : Bridge.searchResults
         Rectangle {
             width: srCol.width
             height: 32 * hostWindow.s
-            radius: 9 * hostWindow.s
+            radius: hostWindow.look.win10 ? 0 : 9 * hostWindow.s
             property bool isSel: index === hostWindow.searchSelIdx || index === hostWindow.ctxSearchIdx
             color: isSel ? Qt.rgba(hostWindow.accentCol.r, hostWindow.accentCol.g, hostWindow.accentCol.b, 0.24) : Qt.rgba(1, 1, 1, 0.06)
             border.width: isSel ? 1 : 0
@@ -70,12 +77,13 @@ Column {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     id: srSubTxt
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
                     width: Math.min(implicitWidth, parent.width * 0.42)
                     text: modelData.sub || ""
-                    color: "#94a3b8"
+                    color: Bridge.autoLight ? "#43546a" : "#94a3b8"
                     font.pixelSize: 9 * hostWindow.s
                     elide: Text.ElideRight
                     horizontalAlignment: Text.AlignRight
@@ -125,7 +133,7 @@ Column {
         active: hostWindow.ctxSearchIdx >= 0 && hostWindow.ctxSearchActions.length > 0
         sourceComponent: Rectangle {
             height: (hostWindow.ctxSearchActions.length * 28 + 28) * hostWindow.s
-            radius: 10 * hostWindow.s
+            radius: hostWindow.look.win10 ? 0 : 10 * hostWindow.s
             color: Qt.rgba(1, 1, 1, 0.09)
             border.width: 1
             border.color: Qt.rgba(hostWindow.accentCol.r, hostWindow.accentCol.g, hostWindow.accentCol.b, 0.42)
@@ -160,6 +168,7 @@ Column {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             text: hostWindow.ctxSearchName + " " + (Bridge.tr.options_suffix || "Seçenekleri")
                             color: hostWindow.accentCol
                             font.pixelSize: 9.5 * hostWindow.s
@@ -171,7 +180,7 @@ Column {
                     Rectangle {
                         width: 16 * hostWindow.s
                         height: 16 * hostWindow.s
-                        radius: 8 * hostWindow.s
+                        radius: hostWindow.look.win10 ? 0 : 8 * hostWindow.s
                         color: Qt.rgba(1, 1, 1, 0.14)
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
@@ -195,7 +204,7 @@ Column {
                     Rectangle {
                         width: parent.width
                         height: 25 * hostWindow.s
-                        radius: 7 * hostWindow.s
+                        radius: hostWindow.look.win10 ? 0 : 7 * hostWindow.s
                         color: srActHover.containsMouse
                             ? Qt.rgba(hostWindow.accentCol.r, hostWindow.accentCol.g, hostWindow.accentCol.b, 0.26)
                             : Qt.rgba(1, 1, 1, 0.05)

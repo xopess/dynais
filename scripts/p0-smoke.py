@@ -39,13 +39,14 @@ def run(bindir, home):
         env.update(QT_QPA_PLATFORM="offscreen", DYNAIS_FORCE_XDG="1", XDG_SESSION_TYPE="tty")
     cfg = home/"config/dynais"
     cfg.mkdir(parents=True)
-    (cfg/"config.toml").write_text("auto_update = false\n")
+    (cfg/"config.toml").write_text("auto_update = false\nisland_sudo_prompt = false\n")
     d, s = home/"dynais.sock", home/"dynais-settings.sock"
     procs = []
     try:
         for exe in ("dynais", "dynais-settings"):
             procs.append(subprocess.Popen([bindir/exe], env=env))
         version = ready(d, b"VERSION")
+        assert request(d, b"OPEN_SUDO_UPDATE") == b"ERR"
         assert ready(s, b"RAISE:") == b"OK"
         assert request(s, b"RESTART") == b"ERR"
         with socket.socket(socket.AF_UNIX) as slow:

@@ -1,11 +1,14 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, Stdio};
 
-use crate::progress::Task;
+use crate::progress::{Action, Job, Task};
 use crate::progress_proc::Update;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DistroUpdatePlan {
@@ -425,7 +428,13 @@ pub fn is_update_action(action_key: &str, action_label: &str) -> bool {
         return true;
     }
     const UPDATE_WORDS: &[&str] = &[
-        "update", "upgrade", "install", "apply", "güncelle", "yükle", "kur",
+        "update",
+        "upgrade",
+        "install",
+        "apply",
+        "güncelle",
+        "yükle",
+        "kur",
     ];
     UPDATE_WORDS.iter().any(|w| combined.contains(w))
 }
@@ -511,7 +520,67 @@ fn open_private_update_log() -> Result<fs::File, String> {
     Err("Could not allocate private update log".into())
 }
 
-pub fn run_background_update(plan: &DistroUpdatePlan, password: &str) -> Result<bool, String> {
+// Never infer permission to interrupt a child from its stdout, process
+// name, percentage or package cache. Only these explicit plans qualify.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Step {
+    Refresh,
+    Fetch,
+    Apply,
+}
+
+fn fetch_args(plan: &DistroUpdatePlan) -> Option<Vec<String>> {
+    let mut args = plan.args.clone();
+    match plan.manager {
+        "pacman" | "dnf" | "dnf5" => args.push("--downloadonly".into()),
+        "apt-get" => args.insert(0, "--download-only".into()),
+        "zypper" => args.push("--download-only".into()),
+        _ => return None,
+    }
+    Some(args)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Completed(bool),
+    Cancelled,
+}
+
+pub fn run_background_update(
+    plan: &DistroUpdatePlan,
+    password: &str,
+    job: &mut Job,
+) -> Result<Outcome, String> {
+    let result = run_package_steps(plan, password, job)?;
+    if result == Outcome::Cancelled {
+        return Ok(result);
+    }
+    if let Some(fp) = trusted("flatpak") {
+        let log = open_private_update_log()?;
+        let observer = Update::managed(
+            "flatpak",
+            &[],
+            log.try_clone().map_err(|e| e.to_string())?,
+            0,
+        );
+        let child = Command::new(fp)
+            .args(["update", "-y", "--noninteractive"])
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(|e| e.to_string())?)
+            .stderr(log)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        follow_child(child, observer, "flatpak", Step::Apply, job, None)
+            .map_err(|e| format!("System updated, Flatpak failed: {e}"))?;
+    }
+    Ok(result)
+}
+
+pub(crate) fn run_package_steps(
+    plan: &DistroUpdatePlan,
+    password: &str,
+    job: &mut Job,
+) -> Result<Outcome, String> {
     if plan.needs_sudo && !password.is_empty() && password.contains(['\r', '\n', '\0']) {
         return Err("Invalid password".into());
     }
@@ -522,88 +591,252 @@ pub fn run_background_update(plan: &DistroUpdatePlan, password: &str) -> Result<
         None
     };
 
-    let run_step = |args: &[String], track_changes: bool| -> Result<bool, String> {
-        let log = open_private_update_log()?;
-        let log_out = log.try_clone().map_err(|e| e.to_string())?;
-        let log_err = log.try_clone().map_err(|e| e.to_string())?;
-        let mut cmd = if let Some(ref sudo) = sudo_bin {
-            let mut c = Command::new(sudo);
-            c.env_clear()
-                .env("PATH", SYSTEM_PATH)
-                .env("LC_ALL", "C")
-                .current_dir("/");
-            if password.is_empty() {
-                c.args(["-n", "--", &plan.program]).stdin(Stdio::null());
-            } else {
-                c.args(["-S", "-k", "-p", "", "--", &plan.program])
-                    .stdin(Stdio::piped());
-            }
-            c
-        } else {
-            let mut c = Command::new(&plan.program);
-            c.stdin(Stdio::null());
-            c
+    let run_step = |step: Step, job: &mut Job| -> Result<Outcome, String> {
+        let args = match step {
+            Step::Refresh => vec!["update".to_owned()],
+            Step::Fetch => fetch_args(plan).ok_or("Unsupported download phase")?,
+            Step::Apply => plan.args.clone(),
         };
-        cmd.args(args).stdout(log_out).stderr(log_err);
-        let observer = Update::managed(plan.manager, &[], log, 0);
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-        if sudo_bin.is_some() && !password.is_empty() {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = writeln!(stdin, "{password}");
-                let _ = stdin.flush();
+        loop {
+            let log = open_private_update_log()?;
+            let log_out = log.try_clone().map_err(|e| e.to_string())?;
+            let log_err = log.try_clone().map_err(|e| e.to_string())?;
+            let mut pty_master: Option<fs::File> = None;
+            let mut cmd = if let Some(ref sudo) = sudo_bin {
+                let mut c = Command::new(sudo);
+                c.env_clear()
+                    .env("PATH", SYSTEM_PATH)
+                    .env("LC_ALL", "C")
+                    .current_dir("/");
+                let pty = if step == Step::Fetch {
+                    open_fetch_pty()
+                } else {
+                    None
+                };
+                if password.is_empty() {
+                    c.args(["-n", "--", &plan.program]);
+                } else {
+                    c.args(["-S", "-k", "-p", "", "--", &plan.program]);
+                }
+                if let Some((master, slave)) = pty {
+                    c.stdin(Stdio::from(slave));
+                    // SAFETY: setsid and TIOCSCTTY are async-signal-safe in pre_exec.
+                    unsafe {
+                        c.pre_exec(|| {
+                            libc::setsid();
+                            libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                            Ok(())
+                        });
+                    }
+                    pty_master = Some(master);
+                } else if password.is_empty() {
+                    c.stdin(Stdio::null());
+                } else {
+                    c.stdin(Stdio::piped());
+                }
+                c
+            } else {
+                let mut c = Command::new(&plan.program);
+                c.stdin(Stdio::null());
+                c
+            };
+            cmd.args(&args).stdout(log_out).stderr(log_err);
+            let observer = Update::managed(plan.manager, &args, log, 0);
+            let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+            if sudo_bin.is_some() && !password.is_empty() {
+                if let Some(ref mut master) = pty_master {
+                    let _ = writeln!(master, "{password}");
+                    let _ = master.flush();
+                } else if let Some(mut stdin) = child.stdin.take() {
+                    let _ = writeln!(stdin, "{password}");
+                    let _ = stdin.flush();
+                }
+            }
+            match follow_child(child, observer, plan.manager, step, job, pty_master)? {
+                StepResult::Done(restart) => return Ok(Outcome::Completed(restart)),
+                StepResult::Cancel => return Ok(Outcome::Cancelled),
+                StepResult::Pause => {
+                    // No process is left suspended holding the package database lock.
+                    job.task.rate = None;
+                    job.task.eta = None;
+                    job.stage("paused", "paused");
+                    if job.wait(Duration::from_secs(300)) != Some(Action::Resume) {
+                        return Ok(Outcome::Cancelled);
+                    }
+                }
             }
         }
-        let (status, changed) = follow_child(child, observer, plan.manager)?;
-        if !status.success() && !(plan.manager == "zypper" && status.code() == Some(102)) {
-            return Err(format!("{}: {status}", plan.manager));
-        }
-        Ok(track_changes && changed)
     };
 
     if plan.manager == "apt-get" {
-        run_step(&["update".into()], false)?;
+        run_step(Step::Refresh, job)?;
     }
-    let restart = run_step(&plan.args, true)?;
-    if let Some(fp) = trusted("flatpak") {
-        let status = Command::new(fp)
-            .args(["update", "-y", "--noninteractive"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!("System updated, Flatpak failed: {status}"));
-        }
+    if fetch_args(plan).is_some() && run_step(Step::Fetch, job)? == Outcome::Cancelled {
+        return Ok(Outcome::Cancelled);
     }
-    Ok(restart)
+    run_step(Step::Apply, job)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StepResult {
+    Done(bool),
+    Pause,
+    Cancel,
+}
+
+// The engine serializes managed updates. Only suppress this child (and
+// its descendants) in the observer, never an independently launched terminal.
+static MANAGED_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) fn owns_process(pid: i32) -> bool {
+    pid > 0 && MANAGED_PID.load(std::sync::atomic::Ordering::Relaxed) == pid as u32
+}
+struct ManagedChild(u32);
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = MANAGED_PID.compare_exchange(self.0, 0, Relaxed, Relaxed);
+    }
+}
+
+fn open_fetch_pty() -> Option<(fs::File, fs::File)> {
+    // SAFETY: standard POSIX PTY allocation with CLOEXEC and NOCTTY.
+    let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    if master_fd < 0 {
+        return None;
+    }
+    // SAFETY: master_fd is a newly allocated owned file descriptor.
+    let master = unsafe { fs::File::from_raw_fd(master_fd) };
+    // SAFETY: master_fd is valid and open for the lifetime of `master`.
+    if unsafe { libc::grantpt(master_fd) } != 0 || unsafe { libc::unlockpt(master_fd) } != 0 {
+        return None;
+    }
+    let mut name_buf = [0 as libc::c_char; 128];
+    // SAFETY: ptsname_r writes a NUL-terminated slave path into `name_buf`.
+    if unsafe { libc::ptsname_r(master_fd, name_buf.as_mut_ptr(), name_buf.len()) } != 0 {
+        return None;
+    }
+    // SAFETY: ptsname_r succeeded and NUL-terminated `name_buf`.
+    let slave_path = unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) }.to_str().ok()?;
+    let slave = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(slave_path)
+        .ok()?;
+    let slave_fd = slave.as_raw_fd();
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: slave_fd is a valid PTY slave fd.
+    if unsafe { libc::tcgetattr(slave_fd, &mut termios) } == 0 {
+        termios.c_lflag &= !libc::ECHO;
+        termios.c_lflag |= libc::ISIG;
+        termios.c_cc[libc::VINTR] = 0x03;
+        unsafe { libc::tcsetattr(slave_fd, libc::TCSANOW, &termios) };
+    }
+    Some((master, slave))
 }
 
 fn follow_child(
     mut child: Child,
     mut update: Update,
     manager: &str,
-) -> Result<(ExitStatus, bool), String> {
-    let mut task = Task {
-        key: format!("managed:{}", child.id()),
+    step: Step,
+    job: &mut Job,
+    mut pty_master: Option<fs::File>,
+) -> Result<StepResult, String> {
+    let _managed = ManagedChild(child.id());
+    MANAGED_PID.store(child.id(), std::sync::atomic::Ordering::Relaxed);
+    let key = job.task.key.clone();
+    job.task = Task {
+        key,
         kind: "update".into(),
         manager: Some(manager.into()),
-        phase: "update".into(),
         ..Task::default()
     };
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let (committed, changed) = update.finish(&mut task);
-    // ZYPPER_EXIT_INF_REBOOT_NEEDED is a successful transaction.
+    let fetch = step == Step::Fetch;
+    if fetch {
+        job.stage("download", "running")
+    } else {
+        job.stage("update", "")
+    };
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        update.sample(child.id() as i32, &mut job.task);
+        if fetch {
+            job.task.phase = "download".into();
+        }
+        job.report();
+        let request = job.wait(Duration::from_millis(350));
+        if fetch && matches!(request, Some(Action::Pause | Action::Cancel)) {
+            // This worker is the sole reaper. Writing Ctrl+C to our PTY master lets
+            // the kernel TTY driver deliver SIGINT even to setuid-root sudo without EPERM.
+            job.stage("stopping", "");
+            let interrupt_err = if let Some(ref mut master) = pty_master {
+                master
+                    .write_all(&[0x03])
+                    .and_then(|()| master.flush())
+                    .err()
+            } else {
+                let signal = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+                let err = std::io::Error::last_os_error();
+                if signal != 0 && err.raw_os_error() != Some(libc::ESRCH) {
+                    Some(err)
+                } else {
+                    None
+                }
+            };
+            if let Some(err) = interrupt_err {
+                return Err(err.to_string());
+            }
+            child.wait().map_err(|e| e.to_string())?;
+            return Ok(if request == Some(Action::Pause) {
+                StepResult::Pause
+            } else {
+                StepResult::Cancel
+            });
+        }
+    };
+    let (committed, changed) = update.finish(&mut job.task);
     let reboot_required = manager == "zypper" && status.code() == Some(102);
-    Ok((
-        status,
-        reboot_required || (status.success() && (committed || changed)),
+    if !status.success() && !reboot_required {
+        return Err(format!("{manager}: {status}"));
+    }
+    Ok(StepResult::Done(
+        step == Step::Apply && (reboot_required || committed || changed),
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_is_scoped_to_explicit_download_only_invocations() {
+        for (id, manager, flag) in [
+            ("arch", "pacman", "--downloadonly"),
+            ("ubuntu", "apt-get", "--download-only"),
+            ("fedora", "dnf5", "--downloadonly"),
+            ("fedora", "dnf", "--downloadonly"),
+            ("opensuse", "zypper", "--download-only"),
+            ("alpine", "apk", ""),
+            ("void", "xbps-install", ""),
+            ("solus", "eopkg", ""),
+            ("nixos", "nixos-rebuild", ""),
+        ] {
+            let plan = build_plan_with(&parse_os_release(&format!("ID={id}")), |s| {
+                (s == manager).then(|| format!("/usr/bin/{s}"))
+            })
+            .unwrap();
+            assert!(!plan.args.iter().any(|a| a == flag));
+            if flag.is_empty() {
+                assert!(fetch_args(&plan).is_none());
+            } else {
+                assert!(fetch_args(&plan).unwrap().iter().any(|a| a == flag));
+            }
+        }
+        assert!(fetch_args(&ostree_plan("Fedora", "rpm-ostree".into())).is_none());
+    }
+
     #[test]
     fn manager_matches_os_even_if_pacman_installed() {
         let os = parse_os_release("ID=ubuntu");
@@ -649,9 +882,15 @@ mod tests {
                 .stdout(log)
                 .spawn()
                 .unwrap();
-            let (status, actual) = follow_child(child, observer, "apt-get").unwrap();
-            assert_eq!(status.code(), Some(exit));
-            assert_eq!(actual, restart, "{line}");
+            let mut job = Job::new("update");
+            let actual = follow_child(child, observer, "apt-get", Step::Apply, &mut job, None);
+            assert_eq!(actual.is_ok(), exit == 0);
+            assert_eq!(
+                matches!(actual, Ok(StepResult::Done(true))),
+                restart,
+                "{line}"
+            );
+            assert!(job.task.ticket.is_none());
         }
     }
 

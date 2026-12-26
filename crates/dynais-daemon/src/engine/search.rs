@@ -1,4 +1,44 @@
 use super::*;
+mod rates;
+
+fn copy_result(value: &str, sub: &str) -> Value {
+    json!({"name":format!("= {value}"),"sub":sub,"iconUrl":"","sysIcon":"search",
+        "cmd":format!("__copy__:{value}"),"actions":[]})
+}
+
+fn zone_time(query: &str, epoch: i64) -> Option<String> {
+    if query.len() > 80 {
+        return None;
+    }
+    let lower = query.to_ascii_lowercase();
+    if !matches!(lower.as_str(), "utc" | "gmt")
+        && !lower.ends_with(" time")
+        && !lower.ends_with(" saat")
+    {
+        return None;
+    }
+    let query = CString::new(query).ok()?;
+    let mut out = [0u8; 128];
+    // SAFETY: input is NUL terminated. The synchronous bridge writes at most cap bytes.
+    let n = unsafe { qt_zone_time(query.as_ptr(), epoch, out.as_mut_ptr().cast(), out.len()) };
+    let time = std::str::from_utf8(out.get(..n)?).ok()?;
+    (n > 0).then(|| time.to_owned())
+}
+
+#[test]
+fn zones_are_offline_and_respect_dst() {
+    assert_eq!(zone_time("utc", 0).unwrap(), "1970-01-01 00:00 UTC");
+    assert!(zone_time("../etc/passwd time", 0).is_none());
+    if std::path::Path::new("/usr/share/zoneinfo/Asia/Tokyo").exists() {
+        assert_eq!(
+            zone_time("tokyo time", 64800).unwrap(),
+            "1970-01-02 03:00 Asia/Tokyo"
+        );
+        assert!(zone_time("Europe/Berlin time", 1711846800)
+            .unwrap()
+            .contains("03:00"));
+    }
+}
 
 impl DynaisEngine {
     pub(super) fn set_desktop_focused(&self, focused: bool) {
@@ -108,7 +148,30 @@ impl DynaisEngine {
             return;
         }
 
+        let conversion = dynais_core::convert::convert(&q_clean);
+
+        if conversion.is_none() && st.cfg.exchange_rates && !st.external_search {
+            if let Some(query)=rates::Query::parse(&q_clean){
+                st.search_results=vec![query.preview(&st)];
+                let patch=st.build_patch(mask);
+                drop(st);
+                push_patch_to_qt(mask,0,&patch);
+                return;
+            }
+        }
+
+        if palette::is_query(&q_clean) {
+            st.search_results = palette::results(&st);
+            let patch = st.build_patch(mask);
+            drop(st);
+            push_patch_to_qt(mask, 0, &patch);
+            return;
+        }
+
         let mut results: Vec<Value> = Vec::new();
+        if let Some(value) = &conversion {
+            results.push(copy_result(value, &st.tr.get("calc_sub").cloned().unwrap_or_default()));
+        }
         if let Some(val) = safe_eval_math(&q_clean) {
             let val_str = format_math_value(val);
             let sub = st
@@ -146,6 +209,29 @@ impl DynaisEngine {
                     && st.cfg.language == lang
             };
             if !current(&eng.state.state_guard()) {
+                return;
+            }
+            let zone = zone_time(
+                &q_clean,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64,
+            );
+            if let Some(value) = &zone {
+                results.insert(0, copy_result(value, &tr["calc_sub"]));
+            }
+            // A complete conversion has no need for desktop enumeration,
+            // icon discovery or a command / web fallback.
+            if zone.is_some() || conversion.is_some() {
+                let mut st = eng.state.state_guard();
+                if !current(&st) {
+                    return;
+                }
+                st.search_results = results;
+                let patch = json!({"searchGeneration":generation, "searchResults":st.search_results});
+                drop(st);
+                push_patch_to_qt(SIG_SEARCH, 0, &patch);
                 return;
             }
             let apps = shared_desktop_apps(&lang);
@@ -291,10 +377,15 @@ impl DynaisEngine {
         }
     }
 
-    pub(super) fn execute_search_result(&self, cmd: &str) {
+    pub(super) fn execute_search_result(self: &Arc<Self>, cmd: &str) {
+        if cmd.starts_with("__slash__:") {
+            self.execute_palette(cmd);
+            return;
+        }
         {
             let st = self.state.state_guard();
-            if (st.external_search && cmd.starts_with("__run__:"))
+            if palette::is_query(st.search_query.trim())
+                || (st.external_search && cmd.starts_with("__run__:"))
                 || !st.search_results.iter().any(|r| {
                     r["cmd"].as_str() == Some(cmd)
                         || r["actions"]
@@ -304,6 +395,10 @@ impl DynaisEngine {
             {
                 return;
             }
+        }
+        if cmd=="__exchange__" {
+            self.request_rate();
+            return;
         }
         self.clear_search();
         if cmd.is_empty() {

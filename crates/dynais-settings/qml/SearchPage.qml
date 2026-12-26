@@ -12,6 +12,14 @@ ColumnLayout {
         hostWindow: viewRoot.hostWindow
         cardTitle: hostWindow.t("settings_desktop_search", "Masaüstü Araması")
 
+        M3ToggleRow {
+            hostWindow: viewRoot.hostWindow
+            objectName: "exchange_rates"
+            label: hostWindow.t("rates", "Döviz kurları") + " · ECB (10 USD → TRY)"
+            checked: Boolean(Settings.cfg.exchange_rates)
+            onToggled: Settings.setBoolKey("exchange_rates", checked)
+        }
+
         M3SliderRow {
             hostWindow: viewRoot.hostWindow
             label: hostWindow.t("lbl_search_w", "Arama Kutusu Uzunluğu")
@@ -29,11 +37,19 @@ ColumnLayout {
         }
         M3ToggleRow {
             hostWindow: viewRoot.hostWindow
+            label: hostWindow.t("hover_search", "İmleç adanın üzerindeyken yazarak ara")
+            checked: Settings.cfg.hover_type_search !== false
+            onToggled: Settings.setBoolKey("hover_type_search", checked)
+        }
+        M3ToggleRow {
+            hostWindow: viewRoot.hostWindow
             label: hostWindow.t("tgl_suppress_de_search", "Masaüstünde yazarken sistem aramasını gizle")
             checked: Settings.cfg.suppress_de_search !== false
             onToggled: Settings.setBoolKey("suppress_de_search", checked)
         }
     }
+
+    SlashSettings { hostWindow: viewRoot.hostWindow }
 
     M3Card {
         hostWindow: viewRoot.hostWindow

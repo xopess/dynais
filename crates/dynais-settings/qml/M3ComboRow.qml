@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 
@@ -9,6 +8,7 @@ Item {
     property string label: ""
     property var modelList: []
     property int currentIdx: 0
+    property string emptyText: ""
     signal picked(int idx, var option)
 
     readonly property bool useSegmented: comboRow.modelList && comboRow.modelList.length === 2
@@ -20,18 +20,19 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        anchors.margins: 10
+        anchors.margins: 10 * hostWindow.s
         columns: width >= 460 ? 2 : 1
-        columnSpacing: 16
-        rowSpacing: 8
+        columnSpacing: 16 * hostWindow.s
+        rowSpacing: 8 * hostWindow.s
 
-        Label {
+        Text {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
             Layout.preferredWidth: fields.columns === 2 ? fields.width * 0.44 : fields.width
+            textFormat: Text.PlainText
             text: comboRow.label
             color: hostWindow.textColor
-            font.pixelSize: 13
+            font.pixelSize: hostWindow.design.body
             wrapMode: Text.WordWrap
         }
 
@@ -41,16 +42,16 @@ Item {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
             Layout.preferredWidth: fields.columns === 2 ? fields.width * 0.56 : fields.width
-            implicitHeight: 36
-            radius: 10
+            implicitHeight: hostWindow.design.controlHeight
+            radius: Math.min(height / 2, hostWindow.design.controlRadius)
             color: hostWindow.fieldColor
-            border.width: 1
+            border.width: 1 * hostWindow.s
             border.color: hostWindow.lineColor
 
             RowLayout {
                 anchors.fill: parent
-                anchors.margins: 3
-                spacing: 3
+                anchors.margins: 3 * hostWindow.s
+                spacing: 3 * hostWindow.s
 
                 Repeater {
                     model: comboRow.useSegmented ? comboRow.modelList : []
@@ -61,16 +62,27 @@ Item {
                         readonly property bool active: comboRow.currentIdx === index
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        radius: 7
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.RadioButton
+                        Accessible.name: modelData.label
+                        Accessible.checked: active
+                        Accessible.onPressAction: comboRow.picked(index, modelData)
+                        Keys.onSpacePressed: comboRow.picked(index, modelData)
+                        Keys.onReturnPressed: comboRow.picked(index, modelData)
+                        border.width: activeFocus ? 1 : 0
+                        border.color: active ? hostWindow.look.inkOn(hostWindow.accentColor) : hostWindow.textColor
+                        radius: Math.min(height / 2, hostWindow.design.controlRadius)
+                        PointerReveal { shell: comboRow.hostWindow }
                         color: active ? hostWindow.accentColor : (segMa.containsMouse ? hostWindow.hoverColor : "transparent")
                         Behavior on color { enabled: !Settings.cfg.reduce_motion; ColorAnimation { duration: 120; easing.type: Easing.OutCubic } }
 
                         Text {
+                            textFormat: Text.PlainText
                             anchors.centerIn: parent
                             width: parent.width - 12
                             text: segBtn.modelData.label || ""
-                            color: segBtn.active ? "#0d1320" : hostWindow.textColor
-                            font.pixelSize: 12
+                            color: segBtn.active ? hostWindow.look.inkOn(hostWindow.accentColor) : hostWindow.textColor
+                            font.pixelSize: 12 * hostWindow.s
                             font.weight: segBtn.active ? Font.DemiBold : Font.Normal
                             horizontalAlignment: Text.AlignHCenter
                             elide: Text.ElideRight
@@ -88,17 +100,17 @@ Item {
             }
         }
 
-        SettingsCombo {
-            hostWindow: comboRow.hostWindow
-            visible: !comboRow.useSegmented
+        ComboLoader {
+            active: !comboRow.useSegmented
             Layout.fillWidth: true
             Layout.minimumWidth: 0
             Layout.preferredWidth: fields.columns === 2 ? fields.width * 0.56 : fields.width
-            model: comboRow.modelList
-            textRole: "label"
-            currentIndex: comboRow.currentIdx
-            Accessible.name: comboRow.label
-            onActivated: function(index) { comboRow.picked(index, comboRow.modelList[index]); }
+            hostWindow: comboRow.hostWindow
+            options: comboRow.modelList
+            selection: comboRow.currentIdx
+            label: comboRow.label
+            emptyText: comboRow.emptyText
+            onPicked: function(index) { comboRow.picked(index, comboRow.modelList[index]) }
         }
     }
 }

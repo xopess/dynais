@@ -38,7 +38,7 @@ Column {
         height: 26 * hostWindow.s
 
         Rectangle {
-            width: 58 * hostWindow.s; height: 24 * hostWindow.s; radius: 12 * hostWindow.s
+            width: 58 * hostWindow.s; height: 24 * hostWindow.s; radius: hostWindow.look.win10 ? 0 : 12 * hostWindow.s
             color: Qt.rgba(1, 1, 1, 0.10)
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
@@ -46,12 +46,14 @@ Column {
                 anchors.centerIn: parent
                 spacing: 3 * hostWindow.s
                 SysIcon {  hostWindow: hotspotCol.hostWindow; kind: "back"; iconColor: Bridge.textColor; width: 11 * hostWindow.s; height: 11 * hostWindow.s; anchors.verticalCenter: parent.verticalCenter }
-                Text { text: Bridge.tr.back || "Geri"; color: Bridge.textColor; font.pixelSize: Math.round(10 * hostWindow.s); font.bold: true; anchors.verticalCenter: parent.verticalCenter }
+                Text { textFormat: Text.PlainText; text: Bridge.tr.back || "Geri"; color: Bridge.textColor; font.pixelSize: Math.round(10 * hostWindow.s); font.bold: true; anchors.verticalCenter: parent.verticalCenter }
             }
+            PointerReveal { shell: hostWindow }
             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Bridge.closeSubMenu() }
         }
 
         Text {
+            textFormat: Text.PlainText
             anchors.centerIn: parent
             text: Bridge.tr.hotspot || "Hotspot"
             color: Bridge.textColor
@@ -60,18 +62,20 @@ Column {
         }
 
         Rectangle {
-            width: 52 * hostWindow.s; height: 24 * hostWindow.s; radius: 12 * hostWindow.s
+            width: 52 * hostWindow.s; height: 24 * hostWindow.s; radius: hostWindow.look.win10 ? 0 : 12 * hostWindow.s
             color: Bridge.hotspotOn ? hostWindow.accentCol : Qt.rgba(1, 1, 1, 0.12)
             opacity: Bridge.hotspotBusy ? 0.55 : 1.0
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             Text {
+                textFormat: Text.PlainText
                 anchors.centerIn: parent
                 text: Bridge.hotspotOn ? (Bridge.tr.on || "Açık") : (Bridge.tr.off || "Kapalı")
-                color: Bridge.hotspotOn ? "#0d0e13" : Bridge.textColor
+                color: Bridge.hotspotOn ? hostWindow.look.inkOn(hostWindow.accentCol) : Bridge.textColor
                 font.pixelSize: Math.round(10 * hostWindow.s)
                 font.bold: true
             }
+            PointerReveal { shell: hostWindow }
             MouseArea {
                 anchors.fill: parent
                 enabled: !Bridge.hotspotBusy
@@ -88,7 +92,7 @@ Column {
     Rectangle {
         width: parent.width
         height: 38 * hostWindow.s
-        radius: 11 * hostWindow.s
+        radius: hostWindow.look.win10 ? 0 : 11 * hostWindow.s
         color: Bridge.hotspotOn
             ? Qt.rgba(0.13, 0.77, 0.37, 0.14)
             : Qt.rgba(1, 1, 1, 0.06)
@@ -106,14 +110,14 @@ Column {
             spacing: 9 * hostWindow.s
 
             Rectangle {
-                width: 24 * hostWindow.s; height: 24 * hostWindow.s; radius: 12 * hostWindow.s
+                width: 24 * hostWindow.s; height: 24 * hostWindow.s; radius: hostWindow.look.win10 ? 0 : 12 * hostWindow.s
                 color: Bridge.hotspotOn ? "#22c55e" : Qt.rgba(1, 1, 1, 0.10)
                 anchors.verticalCenter: parent.verticalCenter
                 SysIcon {
                     hostWindow: hotspotCol.hostWindow
                     anchors.centerIn: parent
                     kind: "hotspot"
-                    iconColor: Bridge.hotspotOn ? "#0d0e13" : Bridge.textColor
+                    iconColor: Bridge.hotspotOn ? hostWindow.look.inkOn(parent.color) : Bridge.textColor
                     width: 13 * hostWindow.s; height: 13 * hostWindow.s
                 }
             }
@@ -123,6 +127,7 @@ Column {
                 width: parent.width - 34 * hostWindow.s
                 spacing: 1 * hostWindow.s
                 Text {
+                    textFormat: Text.PlainText
                     width: parent.width
                     elide: Text.ElideRight
                     text: Bridge.hotspotBusy
@@ -135,6 +140,7 @@ Column {
                     font.bold: true
                 }
                 Text {
+                    textFormat: Text.PlainText
                     visible: !Bridge.hotspotOn && !Bridge.hotspotBusy
                     width: parent.width
                     elide: Text.ElideRight
@@ -147,6 +153,7 @@ Column {
     }
 
     Text {
+        textFormat: Text.PlainText
         visible: Bridge.hotspotError !== ""
         width: parent.width
         wrapMode: Text.WordWrap
@@ -188,23 +195,25 @@ Column {
             readonly property bool dirty: hsSsidField.value.trim() !== Bridge.hotspotSsid || hsPassField.value !== ""
             width: hsPassField.value !== "" ? (parent.width - 6 * hostWindow.s) * 0.56 : parent.width
             height: 28 * hostWindow.s
-            radius: 9 * hostWindow.s
+            radius: hostWindow.look.win10 ? 0 : 9 * hostWindow.s
             color: (Bridge.hotspotOn && !dirty) ? Qt.rgba(0.94, 0.27, 0.27, 0.22) : hostWindow.accentCol
             border.width: (Bridge.hotspotOn && !dirty) ? 1 : 0
             border.color: Qt.rgba(0.94, 0.27, 0.27, 0.45)
             opacity: Bridge.hotspotBusy ? 0.55 : 1.0
 
             Text {
+                textFormat: Text.PlainText
                 anchors.centerIn: parent
                 text: Bridge.hotspotBusy
                     ? (Bridge.tr.hotspot_starting || "Başlatılıyor...")
                     : (Bridge.hotspotOn
                         ? (parent.dirty ? (Bridge.tr.hotspot_apply || "Güncelle") : (Bridge.tr.hotspot_stop || "Durdur"))
                         : (Bridge.tr.hotspot_start || "Hotspot Başlat"))
-                color: (Bridge.hotspotOn && !parent.dirty) ? "#fca5a5" : "#0d0e13"
+                color: (Bridge.hotspotOn && !parent.dirty) ? "#fca5a5" : hostWindow.look.inkOn(hostWindow.accentCol)
                 font.pixelSize: Math.round(10 * hostWindow.s)
                 font.bold: true
             }
+            PointerReveal { shell: hostWindow }
             MouseArea {
                 anchors.fill: parent
                 enabled: !Bridge.hotspotBusy
@@ -220,10 +229,11 @@ Column {
             visible: hsPassField.value !== ""
             width: (parent.width - 6 * hostWindow.s) * 0.44
             height: 28 * hostWindow.s
-            radius: 9 * hostWindow.s
+            radius: hostWindow.look.win10 ? 0 : 9 * hostWindow.s
             color: Qt.rgba(1, 1, 1, 0.10)
 
             Text {
+                textFormat: Text.PlainText
                 anchors.centerIn: parent
                 text: hotspotCol.copiedFlag
                     ? (Bridge.tr.hotspot_copied || "Kopyalandı")
@@ -232,6 +242,7 @@ Column {
                 font.pixelSize: Math.round(10 * hostWindow.s)
                 font.bold: true
             }
+            PointerReveal { shell: hostWindow }
             MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor

@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "id": "build-progress",
+  "version": "1.0.0",
+  "name": "Build progress",
+  "source": { "kind": "ipc", "feed": "build" },
+  "view": {
+    "template": "progress",
+    "icon": "server",
+    "color": "#38BDF8",
+    "title": "$.job",
+    "subtitle": "$.stage",
+    "badge": "$.branch",
+    "progress": "$.percent"
+  }
+}
